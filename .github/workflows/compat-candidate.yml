@@ -362,7 +362,18 @@ jobs:
           tail -n 15 "$N/plugin-tests.log" "$N/patch-tests.log"
           ok=1
           for t in plugin-tests patch-tests; do
-            out=$(node "$TRUSTED/scripts/compat.mjs" test-diff --base "$O/$t.json" --head "$N/$t.json") || ok=0
+            if ! out=$(node "$TRUSTED/scripts/compat.mjs" test-diff --base "$O/$t.json" --head "$N/$t.json"); then
+              # One more look, one test file at a time: timing tests flake when
+              # all files share the runner (drill 48811790497). A real failure
+              # fails again here and still stops the candidate.
+              echo "Running the candidate's $t again, one file at a time, to tell a timing flake from a real failure."
+              if [ "$t" = plugin-tests ]; then
+                (cd "$N/src/userplugins/vcTranslate" && ../../../node_modules/.bin/vitest run --retry=2 --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$N/$t-again.json" > "$N/$t-again.log" 2>&1) || true
+              else
+                (cd "$N/installer" && ../node_modules/.bin/vitest run tests/checkPatches.test.ts tests/upstreamPatchFixes.test.ts --retry=2 --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$N/$t-again.json" > "$N/$t-again.log" 2>&1) || true
+              fi
+              out=$(node "$TRUSTED/scripts/compat.mjs" test-diff --base "$O/$t.json" --head "$N/$t-again.json") || ok=0
+            fi
             echo "$out"
             shared=$(printf '%s\n' "$out" | grep -c '^fails on the live release too' || true)
             added=$(printf '%s\n' "$out" | grep '^NEW failure' | head -n 3 | tr '\n' ';' || true)

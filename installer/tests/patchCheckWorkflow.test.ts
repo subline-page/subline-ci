@@ -77,7 +77,7 @@ describe("the patch check workflow", () => {
     });
 
     it("starts patch-fix.yml only for a NEW failure, once per target the helper names", () => {
-        const start = step("Start a fix for a new Stable or PTB failure");
+        const start = step("Start a fix for a new failure");
         expect(start.if).toBe("always() && steps.report.outputs.state == 'new'");
         expect(start.run).toContain("node scripts/patchFix.mjs targets --dir patch-check");
         expect(start.run).toContain('gh workflow run patch-fix.yml -f target="$t"');
@@ -85,7 +85,7 @@ describe("the patch check workflow", () => {
 
     it("a NEW failure on main's Canary alone starts a fix for main with canary=true (owner decision 2026-11-24)", () => {
         expect(step("Write the report").run).toContain("--new-out patch-check/new-groups.txt");
-        const start = step("Start a fix for a new Stable or PTB failure");
+        const start = step("Start a fix for a new failure");
         expect(start.run).toContain("--canary-new patch-check/new-groups.txt");
         expect(start.run).toContain('if [ "$t" = main-canary ]; then');
         expect(start.run).toContain("gh workflow run patch-fix.yml -f target=main -f canary=true");

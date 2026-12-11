@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
 
 import { execFileSync, spawnSync } from "node:child_process";
 
-import { brief, eventPayload, failingRows, hotfixNotes, hotfixVersion, needVerdict, reuseLiterals, reuseUpstream, SURFACES_FILE, surfaceName, surfaceNames, targetsFrom } from "../../scripts/patchFix.mjs";
+import { brief, earlyScope, eventPayload, failingRows, hotfixNotes, hotfixVersion, needVerdict, reuseLiterals, reuseUpstream, SURFACES_FILE, surfaceName, surfaceNames, targetsFrom } from "../../scripts/patchFix.mjs";
 import { blankLiterals, upstreamArray } from "../../scripts/patchFixGate.mjs";
 
 const ROOT = join(import.meta.dirname, "..", "..");
@@ -39,14 +39,17 @@ describe("targets: which code needs a fix after a patch check", () => {
     it("Stable or PTB failing on live or main starts a fix there, live first", () => {
         expect(targetsFrom(checkDir({ main: { stable: "pass", ptb: "fail", canary: "fail" }, live: { stable: "fail", ptb: "pass", canary: "pass" } }), ["stable", "ptb", "canary"])).toEqual(["live", "main"]);
     });
-    it("a failure only on Canary starts nothing (Canary may never ship it)", () => {
-        expect(targetsFrom(checkDir({ main: { stable: "pass", ptb: "pass", canary: "fail" }, live: { stable: "pass", ptb: "pass", canary: "fail" } }), ["stable", "ptb", "canary"])).toEqual([]);
+    it("a failure only on Canary: a live fix (early, owner goal 2026-12-11), never main (main-canary does that)", () => {
+        expect(targetsFrom(checkDir({ main: { stable: "pass", ptb: "pass", canary: "fail" }, live: { stable: "pass", ptb: "pass", canary: "fail" } }), ["stable", "ptb", "canary"])).toEqual(["live"]);
+        expect(targetsFrom(checkDir({ main: { stable: "pass", ptb: "pass", canary: "fail" } }), ["stable", "ptb", "canary"])).toEqual([]);
     });
     it("a check that could not run starts nothing", () => {
         expect(targetsFrom(checkDir({ live: { stable: "error", ptb: "error", canary: "error" } }), ["stable", "ptb", "canary"])).toEqual([]);
     });
     it("a channel not checked this run counts for nothing", () => {
-        expect(targetsFrom(checkDir({ live: { canary: "fail" } }), ["canary"])).toEqual([]);
+        expect(targetsFrom(checkDir({ live: { canary: "fail" } }), ["ptb"])).toEqual([]);
+        // The relay's Canary-only dispatch: live failing on Canary starts the early live fix.
+        expect(targetsFrom(checkDir({ live: { canary: "fail" } }), ["canary"])).toEqual(["live"]);
     });
     it("--any-channel (the compat candidate's trigger) counts a Canary failure, never a check that could not run", () => {
         const dir = checkDir({ main: { stable: "pass", ptb: "pass", canary: "pass" }, live: { stable: "pass", ptb: "pass", canary: "fail" } });
@@ -191,7 +194,7 @@ describe("patch-fix.yml", () => {
         // read drafts there, as env (or the checkout's token), never on a command
         // line, and never the Claude step.
         const pushers = ["fix", "gate"].flatMap(job => all(job)).filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN"));
-        expect(pushers.map(st => st.name)).toEqual(["Check out", "The code to fix", "Is a fix due (Stable or PTB fails), and not waiting already", "Push the fix branch",
+        expect(pushers.map(st => st.name)).toEqual(["Check out", "The code to fix", "Is a fix due (any channel for live), and not waiting already", "Push the fix branch",
             "Check out main (the gates come from here, never from the fix)", "live (or drill): version bump and a draft release (nothing public)", "main: the fix goes onto main (restamped)"]);
         for (const st of pushers) {
             if (st.uses) { expect(st.with.token).toBe("${{ secrets.DEV_PUSH_TOKEN }}"); expect(st.with["persist-credentials"]).toBe(false); }
@@ -307,7 +310,8 @@ describe("a NEW Canary-only failure starts a fix for main only", () => {
     const all3 = ["stable", "ptb", "canary"];
     it("main failing on Canary alone, new to the issue: main-canary", () => {
         const dir = checkDir({ main: { stable: "pass", ptb: "pass", canary: "fail" }, live: { stable: "pass", ptb: "pass", canary: "fail" } });
-        expect(targetsFrom(dir, all3, { canaryNew: ["live/canary", "main/canary"] })).toEqual(["main-canary"]);
+        // live failing on Canary too: the early live fix as well (2026-12-11).
+        expect(targetsFrom(dir, all3, { canaryNew: ["live/canary", "main/canary"] })).toEqual(["live", "main-canary"]);
     });
     it("a Canary failure the issue already held starts nothing", () => {
         const dir = checkDir({ main: { stable: "pass", ptb: "pass", canary: "fail" } });
@@ -320,9 +324,9 @@ describe("a NEW Canary-only failure starts a fix for main only", () => {
         const dir = checkDir({ main: { stable: "pass", ptb: "fail", canary: "fail" } });
         expect(targetsFrom(dir, all3, { canaryNew: ["main/canary", "main/ptb"] })).toEqual(["main"]);
     });
-    it("a Canary check that could not run, or only live failing on Canary, starts nothing", () => {
+    it("a Canary check that could not run starts nothing; only live failing on Canary starts live alone (early)", () => {
         expect(targetsFrom(checkDir({ main: { stable: "pass", ptb: "pass", canary: "error" } }), all3, { canaryNew: ["main/canary"] })).toEqual([]);
-        expect(targetsFrom(checkDir({ main: { stable: "pass", ptb: "pass", canary: "pass" }, live: { canary: "fail" } }), all3, { canaryNew: ["live/canary"] })).toEqual([]);
+        expect(targetsFrom(checkDir({ main: { stable: "pass", ptb: "pass", canary: "pass" }, live: { canary: "fail" } }), all3, { canaryNew: ["live/canary"] })).toEqual(["live"]);
     });
     it("a run that checked Canary alone (the relay's Canary dispatch) still starts it", () => {
         expect(targetsFrom(checkDir({ main: { canary: "fail" } }), ["canary"], { canaryNew: ["main/canary"] })).toEqual(["main-canary"]);
@@ -366,7 +370,7 @@ describe("patch-fix.yml: the Canary run, the reuse from main, the probe", () => 
         expect([count("real"), count("drill"), count("canary"), count("probe")]).toEqual([3, 1, 2, 1]);
     });
     it("the Canary flag reaches need, the needs-a-person event and the gate's event", () => {
-        expect(byId("need").run).toContain('[ "$CANARY" = true ] && canary=(--canary)');
+        expect(byId("need").run).toContain('{ [ "$CANARY" = true ] || [ "$TARGET" = live ]; } && canary=(--canary)');
         expect(fix.find(s => s.name === "Tell the relay (needs a person)")!.run).toContain('[ "$CANARY" = true ] && scope=(--scope canary)');
         expect((wf.jobs.gate.steps as any[]).find(s => s.name === "Tell the relay")!.run).toContain('[ "$CANARY" = true ] && args+=(--scope canary)');
         // A Canary run still makes no live draft: the candidate step is live or drill only.
@@ -590,5 +594,47 @@ describe("features: the relay's names follow a changed find (0.2.15)", async () 
         const step = source.indexOf("scripts/patchFix.mjs\" features --repo . --base HEAD");
         expect(step).toBeGreaterThan(-1);
         expect(source.indexOf("git add -u -- src/userplugins/vcTranslate installer/scripts/vencordRewrites.mjs relay/src/features.ts")).toBeGreaterThan(step);
+    });
+});
+
+/* ===================================== early live fixes (2026-12-11) == */
+
+describe("early: a Canary or PTB break of the live code gets a live fix gated on all three channels", () => {
+    const row = (channel: string) => ({ channel, build: 1, plugin: "VcTranslate", find: "x", why: "", features: [] });
+    const builds = { stable: 660103, ptb: 661871, canary: 661900 };
+    it("earlyScope: early when nothing fails on a CHECKED Stable; never when Stable fails or was not checked", () => {
+        expect(earlyScope([row("canary")], builds)).toBe("early");
+        expect(earlyScope([row("ptb")], builds)).toBe("early");
+        expect(earlyScope([row("ptb"), row("canary")], builds)).toBe("early");
+        expect(earlyScope([row("stable"), row("canary")], builds)).toBeNull();
+        expect(earlyScope([row("canary")], { ptb: 1, canary: 2 })).toBeNull();
+        expect(earlyScope([], builds)).toBeNull();
+    });
+    it("the event carries scope early", () => {
+        const base = { kind: "candidate", id: "live-0.2.10-1", target: "live", runUrl: "https://github.com/surfer05/subline-dev/actions/runs/1" };
+        expect(eventPayload({ ...base, scope: "early" }).scope).toBe("early");
+    });
+    it("a fix due for live on any channel; main keeps Stable or PTB", () => {
+        expect(needVerdict([row("canary")], { canary: true })).toBe(0);
+        expect(needVerdict([row("canary")])).toBe(3);
+    });
+
+    const { wf } = load("patch-fix.yml");
+    const fix = wf.jobs.fix.steps as Array<Record<string, any>>;
+    const byId = (id: string) => fix.find(s => s.id === id)!;
+    it("patch-fix.yml: a live run counts any channel, sets scope from its own check, and drills it only by hand", () => {
+        const need = byId("need").run as string;
+        expect(need).toContain('{ [ "$CANARY" = true ] || [ "$TARGET" = live ]; } && canary=(--canary)');
+        expect(need).toContain('if [ "$TARGET" = live ] || { [ "$TARGET" = drill ] && [ "$EARLY" = true ]; }; then');
+        expect(need).toContain('scope --failing "$RUNNER_TEMP/failing.json"');
+        // No second fix while one is out or waiting: the scope is set before the waiting-draft check, which still ends the run.
+        expect(need.indexOf("scope --failing")).toBeLessThan(need.indexOf("The waiting fix $draft passes on every channel: nothing new to do."));
+        expect(wf.on.workflow_dispatch.inputs.early).toEqual(expect.objectContaining({ type: "boolean", default: false }));
+        expect(wf.jobs.fix.outputs.scope).toBe("${{ steps.need.outputs.scope }}");
+        expect(wf.jobs.gate.env.SCOPE).toBe("${{ needs.fix.outputs.scope }}");
+        expect(wf.jobs.gate.steps.find((s: any) => s.name === "Tell the relay").run).toContain('[ "$SCOPE" = early ] && args+=(--scope early)');
+        expect(fix.find(s => s.name === "Tell the relay (needs a person)")!.run).toContain('[ "$SCOPE" = early ] && scope=(--scope early)');
+        // The gate the relay counts on: every channel's bundle is checked.
+        expect(wf.jobs.gate.steps.find((s: any) => s.id === "bundle").run).toContain('--bundle "stable=$RUNNER_TEMP/b/stable" --bundle "ptb=$RUNNER_TEMP/b/ptb" --bundle "canary=$RUNNER_TEMP/b/canary"');
     });
 });

@@ -121,4 +121,12 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
         expect(sync).toContain("merge --ff-only -q FETCH_HEAD");
         expect(sync).toContain('[ -d "$OUT/relay" ] && stop');
     });
+    it("a new test failure gets one more run, one file at a time, before it refuses a fix (timing flakes, drill 48811790497)", () => {
+        for (const f of ["patch-fix.yml", "compat-candidate.yml"]) {
+            const { source } = load(f);
+            expect(source).toContain("--no-file-parallelism");
+            expect(source).toContain("-again.json");
+        }
+    });
 });
+

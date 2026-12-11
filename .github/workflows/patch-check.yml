@@ -71,7 +71,10 @@
 #   120 = about 1,830 min/month.
 #
 # A new failure on Stable or PTB (live or main) also starts patch-fix.yml (a
-# fix for live publishes itself once every check passed, relay/src/fixes.ts); a
+# fix for live publishes itself once every check passed, relay/src/fixes.ts);
+# so does a new failure of LIVE on Canary alone (owner goal 2026-12-11: the
+# live fix, scope "early", must keep Stable and PTB working and fix Canary,
+# and is out before the Discord build reaches Stable; patch-fix.yml EARLY); a
 # NEW failure on main's Canary alone starts patch-fix.yml for main with
 # canary=true (the fix lands on main, rides the next release; owner decision
 # 2026-11-24; at most 2 a UTC day, counted in patch-fix.yml);
@@ -107,7 +110,7 @@ on:
 
 permissions:
   contents: read
-  # Only to start patch-fix.yml (workflow_dispatch) for a new Stable or PTB failure.
+  # Only to start patch-fix.yml (workflow_dispatch) for a new failure (live: any channel).
   actions: write
 
 concurrency:
@@ -281,10 +284,11 @@ jobs:
           path: .patch-check-record/seen.md
           key: patch-check-seen-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Start a fix for a new Stable or PTB failure
+      - name: Start a fix for a new failure
         # patch-fix.yml writes the fix and checks it; a live fix that passes
         # every check publishes itself (the relay starts patch-fix-publish.yml,
-        # owner decision 2026-12-10). A NEW failure on main's Canary alone
+        # owner decision 2026-12-10). Live counts every channel, Canary too
+        # (scope early, owner goal 2026-12-11). A NEW failure on main's Canary alone
         # starts a fix for main only (canary=true): no live draft; when PTB or
         # Stable gets the change, the live fix reuses it.
         id: start

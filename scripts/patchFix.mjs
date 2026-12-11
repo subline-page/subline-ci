@@ -7,9 +7,12 @@
  *   targets --dir DIR --channels "stable ptb canary" [--any-channel] [--canary-new FILE]
  *       After a patch check (patch-check.yml's DIR): which code needs a fix.
  *       Prints "live" and/or "main", one per line. A branch counts only when
- *       Stable or PTB FAILS on it (a check that could not run is no reason to
- *       write a fix). A failure seen only on Canary is no reason for a LIVE
- *       fix: Canary may never ship it (owner rule).
+ *       a channel FAILS on it (a check that could not run is no reason to
+ *       write a fix): live on ANY channel, Canary included (owner goal
+ *       2026-12-11: users never meet a break; the live fix for a Canary or
+ *       PTB break must keep Stable and PTB working and fix Canary, so it is
+ *       out before the Discord build reaches them, scope "early"); main on
+ *       Stable or PTB.
  *       --canary-new FILE (the "branch/channel" groups new to the issue,
  *       patchCheckReport.mjs --new-out): a NEW failure on main's Canary, with
  *       main not already listed, also prints "main-canary": a fix for main
@@ -20,9 +23,15 @@
  *   need --dir DIR [--brief FILE] [--failing FILE] [--canary]
  *       DIR holds <channel>.json from checkPatches --json for one build.
  *       Exit 0 when Stable or PTB fails (a fix is needed), 3 when only Canary
- *       fails, 4 when nothing fails. --canary (a Canary fix run): any failing
- *       channel is exit 0. Writes the agent's brief and the failing rows
- *       (JSON, for the relay) when asked.
+ *       fails, 4 when nothing fails. --canary (a Canary fix run, and every
+ *       live run): any failing channel is exit 0. Writes the agent's brief
+ *       and the failing rows (JSON, for the relay) when asked.
+ *
+ *   scope --failing FILE [--force-early]
+ *       A live fix run: prints "early" when the failing rows are on PTB or
+ *       Canary only (Stable passes: the break has not reached Stable users),
+ *       else nothing. --force-early: the drill of that path (patch-fix.yml
+ *       target drill, early=true). See earlyScope.
  *
  *   reuse --main REF --failing FILE [--repo DIR]
  *       The live track, before it calls Claude: the fix main already has.
@@ -70,7 +79,7 @@
  *
  *   event --kind K --id ID --target T [--gate-diff F] [--gate-bundle F] [--failing F]
  *         [--version V] [--base-version V] [--branch B] [--commit SHA] [--reason TEXT]
- *         [--track patch|compat|boot|watch|site] [--gates F] [--changes F] [--scope canary]
+ *         [--track patch|compat|boot|watch|site] [--gates F] [--changes F] [--scope canary|early]
  *       --gates/--changes: JSON arrays added after the ones the gate files give
  *       (the compat track has no patchFixGate files).
  *       The JSON the relay takes at POST /v1/watch/fix (relay/src/fixes.ts).
@@ -100,7 +109,8 @@ export function targetsFrom(dir, channels, { anyChannel = false, canaryNew = nul
     const out = [];
     for (const branch of ["live", "main"]) {
         if (!existsSync(join(dir, branch))) continue;
-        if (channels.filter(c => anyChannel || c !== "canary").some(c => stateOf(dir, branch, c) === "fail")) out.push(branch);
+        // live: Canary too (owner goal 2026-12-11, the fix must be out before the build reaches Stable).
+        if (channels.filter(c => anyChannel || branch === "live" || c !== "canary").some(c => stateOf(dir, branch, c) === "fail")) out.push(branch);
     }
     // A NEW Canary failure on main (main not already being fixed): a fix for main only.
     if (canaryNew && !out.includes("main") && channels.includes("canary") && canaryNew.includes("main/canary")
@@ -109,6 +119,18 @@ export function targetsFrom(dir, channels, { anyChannel = false, canaryNew = nul
 }
 
 /* =================================================================== need == */
+
+/**
+ * The scope of a LIVE fix run, from its own check of all three channels:
+ * "early" when something fails, Stable was checked (its build read) and
+ * nothing fails there (the break is on Canary and/or PTB only). The relay publishes an early fix by itself only
+ * when its gates hold a passing patch check on Stable, PTB AND Canary
+ * (relay/src/fixes.ts autoEligible), and mails it only when it fails.
+ */
+export function earlyScope(rows, builds = {}) {
+    // Stable must have been checked (its build read): a check that could not run is no pass.
+    return rows.length > 0 && Number.isInteger(builds?.stable) && rows.every(r => r.channel !== "stable") ? "early" : null;
+}
 
 /** The failing active rows of one build's checkPatches JSON per channel. */
 export function failingRows(dir) {
@@ -223,8 +245,8 @@ export const REFUSED_STEP = "Claude refused the login (not a try)";
  *            [{ id, title, createdAt }]
  *   refused  ids of runs whose Claude login was refused (patch only)
  *   started  targets this patch check started already (its NEW step)
- * Targets as `targets` names them: live and main when Stable or PTB fails
- * there, main-canary when only main's Canary fails; compat: live when live
+ * Targets as `targets` names them: live when any channel fails there, main
+ * when Stable or PTB fails there, main-canary when only main's Canary fails; compat: live when live
  * fails on any channel. A target is tried today when a run of its title was
  * created today (UTC), except a refused run older than REFUSED_RETRY_MS.
  * patch-fix.yml's own cap (MAX_RUNS a day) still holds.
@@ -241,7 +263,7 @@ export function retryTargets({ failing = [], runs = [], refused = [], started = 
         return tried(t => t.startsWith("Compat candidate") && !t.includes("dry run")) ? [] : ["live"];
     }
     const want = [];
-    if (has("live/stable") || has("live/ptb")) want.push("live");
+    if (has("live/stable") || has("live/ptb") || has("live/canary")) want.push("live");
     if (has("main/stable") || has("main/ptb")) want.push("main");
     else if (has("main/canary")) want.push("main-canary");
     return want.filter(t => !started.includes(t) && !tried(title => title === FIX_TITLES[t]));
@@ -332,7 +354,7 @@ export function eventPayload({ kind, id, target, runUrl, version = null, baseVer
     const builds = {};
     for (const ch of CHANNELS) { const b = bundle?.channels?.[ch]?.build ?? failing?.builds?.[ch] ?? (extraGates ?? []).find(g => Number.isInteger(g.build) && g.channel === ch)?.build; if (Number.isInteger(b)) builds[ch] = b; }
     return {
-        v: 1, kind, ...(track ? { track } : {}), ...(scope === "canary" ? { scope } : {}), id, target, runUrl, version, baseVersion, branch, commit, reason,
+        v: 1, kind, ...(track ? { track } : {}), ...(scope === "canary" || scope === "early" ? { scope } : {}), id, target, runUrl, version, baseVersion, branch, commit, reason,
         failing: (failing?.rows ?? []).slice(0, 50), changes: changes.slice(0, 30), gates: gates.slice(0, 20).map(({ name, ok, detail }) => ({ name, ok, detail: detail ?? "" })), builds
     };
 }
@@ -538,6 +560,12 @@ async function main(argv) {
         console.log(v === 0 ? `A fix is due: ${f.rows.length} failing patch check(s).` : v === 3 ? "Only Canary fails: no fix yet (waits until PTB has the change)." : "Nothing fails: no fix needed.");
         return v;
     }
+    if (cmd === "scope") {
+        const f = readJson(arg("--failing"), { rows: [] });
+        const s = rest.includes("--force-early") ? "early" : earlyScope(Array.isArray(f?.rows) ? f.rows : [], f?.builds ?? {});
+        if (s) console.log(s);
+        return 0;
+    }
     if (cmd === "claude-why") {
         let messages = null;
         try { messages = JSON.parse(readFileSync(arg("--file"), "utf8")); } catch { messages = null; }
@@ -605,7 +633,7 @@ async function main(argv) {
     if (cmd === "reuse") {
         return reuseFromMain(resolve(arg("--repo") ?? "."), arg("--main") ?? "origin/main", readJson(arg("--failing"), { rows: [] }));
     }
-    console.error("usage: patchFix.mjs targets|need|reuse|features|version|notes|event ...");
+    console.error("usage: patchFix.mjs targets|need|scope|reuse|features|version|notes|event ...");
     return 2;
 }
 

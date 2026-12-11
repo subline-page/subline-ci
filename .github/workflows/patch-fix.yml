@@ -17,6 +17,19 @@
 # (fix on main, or could not fix) only 07:00-24:00 IST (event scope canary).
 # At most MAX_CANARY_RUNS such runs a UTC day, counted apart from the others.
 #
+# EARLY (owner goal 2026-12-11: users never meet a break). Discord ships a
+# build Canary -> PTB -> Stable. A failure of the LIVE code on Canary or PTB
+# alone starts target live too (patch-check.yml): when this run's own check
+# finds nothing failing on Stable, its events carry scope "early". Its gates
+# are the same (Stable's code exactly as before, every patch passes on
+# Stable, PTB AND Canary), and the relay publishes it by itself only when the
+# three channel checks are in its gates and pass (relay/src/fixes.ts
+# autoEligible): users have the fix before the Discord build reaches them.
+# The relay shows an early fix that went out on the owner page only; it mails
+# only when the machine could not fix it. A Stable failure of the same break
+# later finds the fix out (nothing fails) or its draft waiting and passing
+# (step need): no second fix. Drill it: target drill, early=true.
+#
 #   fix    builds the code, checks the three channels, and when Stable or PTB
 #          fails (any channel for a Canary run):
 #            live: first the fix main already has (patchFix.mjs reuse: main's
@@ -82,6 +95,10 @@ on:
         default: live
       canary:
         description: "main only: the failure is on Canary alone (set by the patch check). The fix lands on main; no live draft."
+        type: boolean
+        default: false
+      early:
+        description: "drill only: drill the early path (a Canary or PTB break fixed for live before Stable); the events carry scope early."
         type: boolean
         default: false
 
@@ -174,9 +191,11 @@ jobs:
       base: ${{ steps.base.outputs.sha }}
       base_version: ${{ steps.base.outputs.version }}
       branch: ${{ steps.push.outputs.branch }}
+      scope: ${{ steps.need.outputs.scope }}
     env:
       TARGET: ${{ inputs.target }}
       CANARY: ${{ inputs.canary }}
+      EARLY: ${{ inputs.early }}
     steps:
       - name: Check out
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -289,7 +308,7 @@ jobs:
             node --max-old-space-size=4096 "$TRUSTED/scripts/checkPatches.mjs" --vencord installer/build/vencord --channel "$ch" --bundle-dir "$RUNNER_TEMP/bundles/$ch" --json > "$RUNNER_TEMP/before/$ch.json" || true
           done
 
-      - name: Is a fix due (Stable or PTB fails), and not waiting already
+      - name: Is a fix due (any channel for live), and not waiting already
         id: need
         if: steps.base.outputs.sha != '' && steps.before.outputs.why == '' && !contains(steps.*.outcome, 'failure')
         continue-on-error: true
@@ -300,12 +319,20 @@ jobs:
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: |
           set +e
-          canary=(); [ "$CANARY" = true ] && canary=(--canary)
+          # live: a failure on any channel is due (EARLY above); main: Stable or PTB, or Canary for a Canary run.
+          canary=(); { [ "$CANARY" = true ] || [ "$TARGET" = live ]; } && canary=(--canary)
           node "$TRUSTED/scripts/patchFix.mjs" need --dir "$RUNNER_TEMP/before" --brief "$RUNNER_TEMP/brief.md" --failing "$RUNNER_TEMP/failing.json" --bundles "$RUNNER_TEMP/bundles" --trusted "$TRUSTED" "${canary[@]}"
           v=$?
           set -e
           [ "$v" -le 4 ] || exit 1
           [ "$v" -eq 0 ] || exit 0
+          # EARLY: nothing fails on Stable (or the drill of that path).
+          if [ "$TARGET" = live ] || { [ "$TARGET" = drill ] && [ "$EARLY" = true ]; }; then
+            force=(); [ "$TARGET" = drill ] && force=(--force-early)
+            scope=$(node "$TRUSTED/scripts/patchFix.mjs" scope --failing "$RUNNER_TEMP/failing.json" "${force[@]}")
+            echo "scope=$scope" >> "$GITHUB_OUTPUT"
+            [ -z "$scope" ] || echo "Scope $scope: the break is not on Stable; the fix must keep Stable and PTB working and fix Canary." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           # A fix for this same live version may already wait for the owner: when its
           # code passes on every channel now, there is nothing new to fix (no second mail).
           if [ "$TARGET" = live ]; then
@@ -439,6 +466,7 @@ jobs:
           WHY: ${{ steps.cap.outputs.why || steps.base.outputs.why || steps.before.outputs.why || steps.agentwhy.outputs.why || steps.push.outputs.why || 'The fix run failed. See the run log.' }}
           CAP_ID: ${{ steps.cap.outputs.id }}
           BASE_SHA: ${{ steps.base.outputs.sha }}
+          SCOPE: ${{ steps.need.outputs.scope }}
         run: |
           [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
           echo "Needs a person: $WHY" >> "$GITHUB_STEP_SUMMARY"
@@ -452,6 +480,7 @@ jobs:
             EVENT_ID="human-$TARGET-$(printf '%s\n' "$BASE_SHA" "$WHY" "$finds" | sha256sum | cut -c1-16)"
           fi
           scope=(); [ "$CANARY" = true ] && scope=(--scope canary)
+          [ "$SCOPE" = early ] && scope=(--scope early)
           node "$TRUSTED/scripts/patchFix.mjs" event --kind human --id "$EVENT_ID" --target "${TARGET/drill/live}" --reason "$WHY" "${failing[@]}" "${scope[@]}" > "$RUNNER_TEMP/event.json"
           printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @"$RUNNER_TEMP/event.json" "$RELAY_FIX_URL"
 
@@ -473,6 +502,7 @@ jobs:
       BASE: ${{ needs.fix.outputs.base }}
       BASE_VERSION: ${{ needs.fix.outputs.base_version }}
       BRANCH: ${{ needs.fix.outputs.branch }}
+      SCOPE: ${{ needs.fix.outputs.scope }}
     steps:
       - name: Check out main (the gates come from here, never from the fix)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -542,7 +572,19 @@ jobs:
           ok=1
           for t in plugin-tests patch-tests; do
             [ -s "$RUNNER_TEMP/new/$t.json" ] || { echo "No $t report for the fixed code."; ok=0; continue; }
-            node scripts/compat.mjs test-diff --base "$RUNNER_TEMP/old/$t.json" --head "$RUNNER_TEMP/new/$t.json" || ok=0
+            node scripts/compat.mjs test-diff --base "$RUNNER_TEMP/old/$t.json" --head "$RUNNER_TEMP/new/$t.json" && continue
+            # A new failure gets ONE more look, with one test file at a time:
+            # timing tests (channelSync) flake when all files share the runner
+            # (drill 48811790497 refused a good fix that way). A failure the
+            # fix really causes fails again here and still stops the fix.
+            echo "Running the fixed code's $t again, one file at a time, to tell a timing flake from a real failure."
+            if [ "$t" = plugin-tests ]; then
+              (cd "$RUNNER_TEMP/new/src/userplugins/vcTranslate" && ../../../node_modules/.bin/vitest run --retry=2 --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/new/$t-again.json" > "$RUNNER_TEMP/new/$t-again.log" 2>&1) || true
+            else
+              (cd "$RUNNER_TEMP/new/installer" && ../node_modules/.bin/vitest run tests/checkPatches.test.ts tests/upstreamPatchFixes.test.ts --retry=2 --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/new/$t-again.json" > "$RUNNER_TEMP/new/$t-again.log" 2>&1) || true
+            fi
+            [ -s "$RUNNER_TEMP/new/$t-again.json" ] || { echo "No second $t report for the fixed code."; ok=0; continue; }
+            node scripts/compat.mjs test-diff --base "$RUNNER_TEMP/old/$t.json" --head "$RUNNER_TEMP/new/$t-again.json" || ok=0
           done
           [ "$ok" = 1 ]
 
@@ -634,6 +676,8 @@ jobs:
           args=(--target "${TARGET/drill/live}" --base-version "$BASE_VERSION" --branch "$BRANCH")
           # A Canary run: the relay mails its result only 07:00-24:00 IST.
           [ "$CANARY" = true ] && args+=(--scope canary)
+          # EARLY: the relay publishes it by itself only with Stable, PTB and Canary checks in its gates, all passing.
+          [ "$SCOPE" = early ] && args+=(--scope early)
           [ -f gate/diff.json ] && args+=(--gate-diff gate/diff.json)
           [ -f gate/bundle.json ] && args+=(--gate-bundle gate/bundle.json)
           if [ "$OK" = true ] && { [ "$TARGET" = live ] || [ "$TARGET" = drill ]; }; then

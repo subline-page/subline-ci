@@ -82,6 +82,17 @@ async function settle(ms = 0) {
     for (let i = 0; i < 200; i++) await new Promise(r => setImmediate(r));
 }
 
+/**
+ * settle(), then keep letting the work run until `done()` holds (at most
+ * ~20 000 turns). A fixed number of turns was too few on a slow CI runner:
+ * the hashing and the DataStore writes took longer there, and a good fix was
+ * refused (drill 2026-12-11, run 48811790497).
+ */
+async function settleUntil(done: () => boolean, ms = 0) {
+    await settle(ms);
+    for (let i = 0; i < 20_000 && !done(); i++) await new Promise(r => setImmediate(r));
+}
+
 beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(T0);
@@ -311,7 +322,7 @@ describe("channelSync.ts", () => {
             // Persisted: a restart still has it to send.
             expect((await app.ds.get<any>(app.ch.channelsKeyFor(A))).dirty).toEqual([`dm-${mode}`]);
             relay.state.mode = "up";
-            await settle(app.sync.RETRY_LADDER_MS[0]);
+            await settleUntil(() => app.ch.channelSnapshot(A)!.dirty.length === 0, app.sync.RETRY_LADDER_MS[0]);
             expect(app.ch.channelSnapshot(A)!.dirty).toEqual([]);
             expect(app.ch.isChannelEnabled(`dm-${mode}`)).toBe(true);
         }
@@ -409,7 +420,7 @@ describe("channelSync.ts", () => {
         await app.ch.useChannelAccount(A);
         for (let i = 0; i < 120; i++) await app.ch.toggleChannel(`c${i}`);
         app.sync.beginChannelSync(A, deps(relay, A));
-        await settle();
+        await settleUntil(() => relay.state.posts >= 3 && app.ch.channelSnapshot(A)!.dirty.length === 0);
         expect(relay.state.posts).toBe(3);
         expect(Object.keys(relay.lists.get(A)!.ch)).toHaveLength(120);
         expect(app.ch.channelSnapshot(A)!.dirty).toEqual([]);
