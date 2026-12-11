@@ -1,0 +1,13 @@
+{
+    "_comment": [
+        "Discord's NoticeStore, verbatim from the web bundle: Stable and PTB 677695 (module 573318) and Canary",
+        "678791 (module 925065, the same code with other minified names), fetched 2026-11-20 with",
+        "scripts/checkPatches.mjs's fetchBundle. 'handlers': its NOTICE_SHOW, NOTICE_DISMISS and NOTICE_DISABLE",
+        "action handlers. 'recomputeHead': the start of the function that recomputes Discord's own notice",
+        "(NoticesAPI's first replacement targets its `c$=null;`), up to getPremiumSubscription(). The notice",
+        "bar renders c$ (useStateFromStores on getNotice()), and its notice-type switch has no GENERIC case",
+        "on any of the three builds: 'default: return null'. installer/tests/noticesFix.test.ts runs these."
+    ],
+    "handlers": "NOTICE_SHOW:function(e){c$=e.notice},NOTICE_DISMISS:function(e){return null!=c$&&(null==e.id||e.id===c$.id)&&(cz(c$.type,e.isTemporary,e.untilAtLeast),c6())},NOTICE_DISABLE:function(e){let{noticeType:t}=e;return cz(t),c6()}",
+    "recomputeHead": "function c6(){if(!s$.A.isConnected()){if(c$?.type===H.kqX.GLOBAL_BANNER_PREVIEW&&null==dW.Ay.getConfig()){c$=null;return}return!1}c$=null;let e=ek.default.getCurrentUser();if(null==e)return!1;let t=dI.A.getPremiumSubscription()"
+}

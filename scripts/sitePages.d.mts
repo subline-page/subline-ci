@@ -1,0 +1,24 @@
+/** Loose types for sitePages.mjs, so the installer's tests typecheck against it. */
+export const PAGE_FIELDS: string[];
+export const SLUG_MAX: number;
+export const TITLE_MAX: number;
+export const DESCRIPTION_MAX: number;
+export const MIN_WORDS: number;
+export const SHINGLE_WORDS: number;
+export const MAX_SIMILARITY: number;
+export const RESERVED_SLUGS: Set<string>;
+export const FORBIDDEN: any[];
+export const LINK_HOSTS: string[];
+export const PAGE_STYLE: string;
+export const GENERATED_MARK: string;
+export function externalLinkProblem(url: string): string | null;
+export function esc(s: string): string;
+export function parsePage(src: string, slug: string): { blocks: any[]; [k: string]: any };
+export function words(text: string): string[];
+export function shingles(text: string): Set<string>;
+export function similarity(a: any, b: any): number;
+export function checkPages(pages: any[], fixed?: any[]): any;
+export function bodyHtml(page: any): string;
+export function ctaHref(slug: string): string;
+export function renderPage(page: any, o?: any): string;
+export const LANGS: Record<string, any>;
