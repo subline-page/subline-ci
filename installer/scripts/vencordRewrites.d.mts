@@ -38,3 +38,5 @@ export const THEMES_STORE_ANCHOR: string;
 export function noUserStyles(source: string): string;
 export const CHAT_BUTTONS_FIND_ANCHOR: string;
 export const CHAT_BUTTONS_FIND_FIXED: string;
+export const BADGES_OFF_PATH_ANCHOR: string;
+export const BADGES_OFF_PATH_REMOVED: string;
