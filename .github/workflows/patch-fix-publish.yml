@@ -1,0 +1,329 @@
+# Publish a machine-made fix: a patch fix (patch-fix.yml) or a compat
+# candidate (compat-candidate.yml: the live release on a newer Vencord, the
+# draft's candidate.json says track "compat"). Started by the relay
+# (relay/src/fixes.ts dispatches it with the candidate id): BY ITSELF as soon
+# as a live candidate arrives with every gate passed (owner decision
+# 2026-12-10: a fix that only restores what worked must not wait for an owner
+# who is away; its start is retried by the relay's cron), or at the owner's
+# Publish press on the owner page (when that start failed, or with the brake
+# FIX_AUTO_PUBLISH off), or by hand with the same id. Every check below runs
+# whoever started it. Before anything public it checks again, on Discord's
+# bundles of now:
+#   - the draft fix-<id> exists in the dev repo (DEV_REPO), and the version it fixes is
+#     still the one the update feed serves (else: out of date, "stale");
+#   - patch: the fix commit changes only find/match text (patchFixGate diff);
+#     Stable's code exactly as before, patched code parses, every patch passes
+#     on all three channels (patchFixGate bundle).
+#     compat: the fix commit changes only installer/vencord.pin.json; every
+#     patch passes on all three channels on the new Vencord.
+#   - both: the release commit after the fix changes only the version (feed
+#     and add-on), the stamp and the notes; Discord STARTS with the add-on zip
+#     that ships, on Stable, PTB and Canary (scripts/bootCheck.mjs); and the
+#     release gate: feed version = add-on version = build id.
+# A release is live EVERYWHERE at once (owner rule 2026-11-07): the feed, the
+# GitHub release (site downloads) with the new add-on zip, and the Chrome Web
+# Store (scripts/cwsPublish.mjs, after the feed, so a store problem never holds
+# the feed back; without its secrets the mail says the store upload waits).
+# Then scripts/publish-hotfix.sh: the plugin source (GPL), the release with the
+# app files of the release before carried as they are, the dev tag. main's
+# version moves up to it (so main's next release is higher), the draft is
+# deleted, the patch check runs again (its "live" alarms clear by themselves),
+# and the relay is told. A press repeated after it went out changes nothing.
+#
+# Secrets: PUBLISH_TOKEN (a subline-page token: contents write on
+# subline-page/subline and subline-page/vctranslate) to the publish step only;
+# CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN, CWS_PUBLISHER_ID to the
+# store step only; WATCH_REPORT_SECRET to the relay step only.
+
+name: Patch fix publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: "The candidate id (live-<version>-<run>), as the owner page shows it."
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patch-fix-publish
+  cancel-in-progress: false
+
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  FEED_URL: https://github.com/subline-page/subline/releases/latest/download/subline-release.json
+  RELAY_FIX_URL: https://relay.subline.page/v1/watch/fix
+  STORE_ID: eenbmffpbhjoadmigpnhidcoafmcncaa
+
+jobs:
+  publish:
+    name: Check again, then publish
+    runs-on: ubuntu-24.04
+    # Always green: GitHub mails the owner every red run (owner decision
+    # 2026-12-05). A failed step still shows red in the run and its summary.
+    continue-on-error: true
+    timeout-minutes: 90
+    permissions:
+      # The code, its drafts, tags and branches are in DEV_REPO (DEV_PUSH_TOKEN);
+      # this repo's token only starts patch-check.yml.
+      contents: read
+      actions: write
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+      # A drill (patch-fix.yml target drill): every check runs, nothing is published.
+      DRILL: ${{ startsWith(inputs.candidate, 'drill-') }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Tools for the gates
+        run: npm install --no-save --no-package-lock --ignore-scripts typescript@5.9.3 >/dev/null
+
+      # Each check may fail without failing the run (continue-on-error): the
+      # relay mails stale or publish-failed once, and the run ends GREEN (owner
+      # rule 2026-11-07: GitHub mails every red run). Every later step names
+      # the outcomes it needs, so nothing public runs after a failed check.
+      - name: The draft
+        id: draft
+        continue-on-error: true
+        env:
+          # The draft is a release of the dev repo (patch-fix.yml made it there).
+          GH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          GH_REPO: ${{ env.DEV_REPO }}
+        run: |
+          printf '%s' "$CANDIDATE" | grep -Eq '^(live|drill)-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' || { echo "why=Not a candidate id." >> "$GITHUB_OUTPUT"; exit 1; }
+          F="$RUNNER_TEMP/files"
+          gh release download "fix-$CANDIDATE" -D "$F" || { echo "why=The draft fix-$CANDIDATE is gone (discarded, or published already)." >> "$GITHUB_OUTPUT"; exit 1; }
+          get() { node -p "require('$F/candidate.json').$1"; }
+          { echo "version=$(get version)"; echo "base=$(get base)"; echo "base_version=$(get baseVersion)"
+            echo "fix=$(get fixCommit)"; echo "release=$(get releaseCommit)"; echo "branch=$(get branch)"
+            echo "track=$(node -p "require('$F/candidate.json').track || 'patch'")"; } >> "$GITHUB_OUTPUT"
+          echo "FILES=$F" >> "$GITHUB_ENV"
+
+      - name: Still for the version users run?
+        id: live
+        if: steps.draft.outcome == 'success'
+        continue-on-error: true
+        env:
+          BASE_VERSION: ${{ steps.draft.outputs.base_version }}
+          VERSION: ${{ steps.draft.outputs.version }}
+        run: |
+          curl --silent --show-error --fail --location --max-time 30 --retry 3 -o feed.json "$FEED_URL"
+          now=$(node -p 'require("./feed.json").pluginVersion')
+          if [ "$now" = "$VERSION" ]; then echo "Subline $VERSION is live already."; echo "already=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          [ "$now" = "$BASE_VERSION" ] || { echo "why=Subline $now is live now, not $BASE_VERSION: this fix is for an older version." >> "$GITHUB_OUTPUT"; exit 1; }
+
+      - name: Gates again, on Discord's code of now
+        id: gates
+        if: steps.live.outputs.already != 'true' && steps.draft.outcome == 'success' && steps.live.outcome == 'success'
+        continue-on-error: true
+        env:
+          BASE: ${{ steps.draft.outputs.base }}
+          FIX: ${{ steps.draft.outputs.fix }}
+          RELEASE: ${{ steps.draft.outputs.release }}
+          VERSION: ${{ steps.draft.outputs.version }}
+          TRACK: ${{ steps.draft.outputs.track }}
+        run: |
+          mkdir -p gate
+          git cat-file -e "$RELEASE^{commit}" && git cat-file -e "$FIX^{commit}" || { echo "why=The fix commits are not in this repo." >> "$GITHUB_OUTPUT"; exit 1; }
+          [ "$(git rev-parse "$RELEASE^")" = "$FIX" ] || { echo "why=The release commit does not sit on the fix commit." >> "$GITHUB_OUTPUT"; exit 1; }
+          extra=$(git diff --name-only "$FIX" "$RELEASE" | grep -v -x -E "package.json|installer/package.json|installer/scripts/webManifest.mjs|src/userplugins/vcTranslate/buildStamp.ts|docs/release-notes/v$VERSION.md" || true)
+          [ -z "$extra" ] || { echo "why=The release commit changes more than the version: $extra" >> "$GITHUB_OUTPUT"; exit 1; }
+          [ -f "$FILES/subline-chromium-$VERSION.zip" ] || { echo "why=The draft has no add-on zip subline-chromium-$VERSION.zip: a release goes out everywhere or not at all." >> "$GITHUB_OUTPUT"; exit 1; }
+          if [ "$TRACK" = compat ]; then
+            changed=$(git diff --name-only "$BASE" "$FIX")
+            [ "$changed" = installer/vencord.pin.json ] || { echo "why=The compat fix commit changes more than the Vencord pin: $changed" >> "$GITHUB_OUTPUT"; exit 1; }
+            git worktree add --quiet --detach "$RUNNER_TEMP/new" "$RELEASE"
+            (cd "$RUNNER_TEMP/new" && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/new/build.log"; echo "why=The candidate did not build." >> "$GITHUB_OUTPUT"; exit 1; }
+            echo '[]' > gate/gates.json
+            bad=""
+            for ch in stable ptb canary; do
+              set +e
+              node --max-old-space-size=4096 scripts/checkPatches.mjs --vencord "$RUNNER_TEMP/new/installer/build/vencord" --channel "$ch" --json > "gate/patches-$ch.json"
+              code=$?
+              set -e
+              node -e 'const fs=require("fs");const [f,ch,code,r]=process.argv.slice(1);const g=JSON.parse(fs.readFileSync(f,"utf8"));let j={};try{j=JSON.parse(fs.readFileSync(r,"utf8"))}catch{};g.push({name:({stable:"Stable",ptb:"PTB",canary:"Canary"})[ch]+" "+(j.build??"")+" patch check",ok:code==="0",detail:code==="0"?"":"fails, or could not run"});fs.writeFileSync(f,JSON.stringify(g))' gate/gates.json "$ch" "$code" "gate/patches-$ch.json"
+              [ "$code" = 0 ] || bad="$bad $ch"
+            done
+            [ -z "$bad" ] || { echo "why=On Discord's code of now, patches fail on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
+            exit 0
+          fi
+          node scripts/patchFixGate.mjs diff --repo . --base "$BASE" --head "$FIX" --out gate/diff.json || { echo "why=The diff check refused the fix." >> "$GITHUB_OUTPUT"; exit 1; }
+          git worktree add --quiet --detach "$RUNNER_TEMP/old" "$BASE"
+          git worktree add --quiet --detach "$RUNNER_TEMP/new" "$RELEASE"
+          (cd "$RUNNER_TEMP/old" && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/old/build.log"; echo "why=The old code did not build." >> "$GITHUB_OUTPUT"; exit 1; }
+          (cd "$RUNNER_TEMP/new" && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/new/build.log"; echo "why=The fixed code did not build." >> "$GITHUB_OUTPUT"; exit 1; }
+          node --max-old-space-size=6144 scripts/patchFixGate.mjs bundle --diff gate/diff.json \
+            --base-vencord "$RUNNER_TEMP/old/installer/build/vencord" --head-vencord "$RUNNER_TEMP/new/installer/build/vencord" \
+            --bundle "stable=$RUNNER_TEMP/b/stable" --bundle "ptb=$RUNNER_TEMP/b/ptb" --bundle "canary=$RUNNER_TEMP/b/canary" --out gate/bundle.json \
+            || { echo "why=$(node -p 'require("./gate/bundle.json").problems.slice(0,3).join("; ")' 2>/dev/null || echo 'The bundle check refused the fix.')" >> "$GITHUB_OUTPUT"; exit 1; }
+
+      - name: Boot Discord with the add-on that ships
+        id: boot
+        if: steps.live.outputs.already != 'true' && steps.draft.outcome == 'success' && steps.live.outcome == 'success' && steps.gates.outcome == 'success'
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.draft.outputs.version }}
+        run: |
+          B="$RUNNER_TEMP/boot"; A="$RUNNER_TEMP/addon"
+          mkdir -p "$B" "$A" gate
+          cp scripts/bootCheck.mjs "$B/"
+          (cd "$B" && npm init -y >/dev/null && npm install --no-save --no-package-lock puppeteer@24.10.0 >/dev/null)
+          (cd "$A" && unzip -q "$FILES/subline-chromium-$VERSION.zip")
+          bad=""
+          for ch in stable ptb canary; do
+            for try in 1 2; do
+              set +e
+              (cd "$B" && node bootCheck.mjs --addon "$A" --channel "$ch" --label candidate --json "$GITHUB_WORKSPACE/gate/boot-$ch.json")
+              code=$?
+              set -e
+              [ "$code" = 2 ] || break   # inconclusive: one more try
+            done
+            # A FAIL stops it. Inconclusive twice (Cloudflare, an outage) does not:
+            # this zip already booted on all three channels when it was made.
+            if [ "$code" = 1 ]; then bad="$bad $ch"; fi
+            if [ "$code" = 2 ]; then echo "::warning::$ch: the boot check could not tell (twice); publishing on the candidate run's result."; fi
+          done
+          [ -z "$bad" ] || { echo "why=On Discord of now, Discord does not start with this add-on on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
+
+      - name: Release gate (feed version = add-on version = build id)
+        id: release_gate
+        if: steps.live.outputs.already != 'true' && steps.draft.outcome == 'success' && steps.live.outcome == 'success' && steps.gates.outcome == 'success' && steps.boot.outcome == 'success'
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.draft.outputs.version }}
+        run: |
+          build=$(cd "$RUNNER_TEMP/new" && node -e 'import("./scripts/stampBuild.mjs").then(m => console.log(m.computeStamp().buildId))')
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          out=$(node scripts/compat.mjs release-gate --feed "$FILES/subline-release.json" --zip "$FILES/subline-chromium-$VERSION.zip" --version "$VERSION" --build "$build" 2>&1) \
+            || { echo "$out"; echo "why=$out" >> "$GITHUB_OUTPUT"; exit 1; }
+          echo "$out"
+
+      - name: Publish
+        id: publish
+        if: steps.live.outputs.already != 'true' && steps.draft.outcome == 'success' && steps.live.outcome == 'success' && steps.gates.outcome == 'success' && steps.boot.outcome == 'success' && steps.release_gate.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_PUBLISH: ${{ secrets.PUBLISH_TOKEN }}
+          # The dev-repo tag sits on the release commit, whose workflow files are older
+          # than main's; this token has Workflows: write on the dev repo.
+          GH_DEV: ${{ secrets.DEV_PUSH_TOKEN }}
+          REL: ${{ runner.temp }}/new
+          VERSION: ${{ steps.draft.outputs.version }}
+          BASE: ${{ steps.draft.outputs.base_version }}
+        run: |
+          [ -n "$GH_PUBLISH" ] || { echo "why=The repo secret PUBLISH_TOKEN is not set." >> "$GITHUB_OUTPUT"; exit 1; }
+          if [ "$DRILL" = true ]; then
+            # The drill: every check of the publish script, nothing pushed.
+            DRY_RUN=1 bash scripts/publish-hotfix.sh | tee publish.log
+            echo "dry=$(grep -c '^DRY RUN, would run:' publish.log)" >> "$GITHUB_OUTPUT"
+          else
+            bash scripts/publish-hotfix.sh | tee publish.log
+          fi
+          tail -n 1 publish.log | grep -q -E '^(already )?published$'
+
+      - name: Chrome Web Store (the same add-on zip, after the feed)
+        id: cws
+        if: steps.publish.outcome == 'success' && steps.live.outputs.already != 'true' && env.DRILL != 'true'
+        env:
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          VERSION: ${{ steps.draft.outputs.version }}
+        run: |
+          # Never fails the run: the feed is out. The mail says what the store did.
+          node scripts/cwsPublish.mjs --zip "$FILES/subline-chromium-$VERSION.zip" --version "$VERSION" --item "$STORE_ID" --out cws.json \
+            || echo '{"line":"Chrome Web Store: the upload step crashed. Upload the add-on zip from the release by hand."}' > cws.json
+          echo "line=$(node -p 'require("./cws.json").line')" >> "$GITHUB_OUTPUT"
+
+      - name: main's version follows (its next release must be higher)
+        if: env.DRILL != 'true' && steps.draft.outcome == 'success' && steps.live.outcome == 'success' && (steps.live.outputs.already == 'true' || steps.publish.outcome == 'success')
+        env:
+          PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          VERSION: ${{ steps.draft.outputs.version }}
+        run: |
+          git checkout --quiet -B main origin/main
+          cur=$(node -p 'require("./package.json").version')
+          higher=$(node -e 'const p=v=>v.split(".").map(Number);const [a,b]=process.argv.slice(1).map(p);console.log(a[0]-b[0]||a[1]-b[1]||a[2]-b[2])' "$VERSION" "$cur")
+          if [ "$higher" -gt 0 ]; then
+            node scripts/compat.mjs bump --version "$VERSION"
+            node scripts/stampBuild.mjs
+            git add package.json installer/package.json installer/scripts/webManifest.mjs src/userplugins/vcTranslate/buildStamp.ts
+            git -c user.name="Subline patch fix" -c user.email="patch-fix@users.noreply.github.com" commit --quiet -m "Version $VERSION: the patch fix went out; main's next release must be higher"
+            auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+            echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet "https://github.com/$DEV_REPO.git" "HEAD:refs/heads/main" \
+              || echo "::warning::main moved meanwhile; bump its version to $VERSION or higher by hand before the next release."
+          fi
+
+      - name: Tidy up and check again
+        if: steps.draft.outcome == 'success' && steps.live.outcome == 'success' && (steps.live.outputs.already == 'true' || steps.publish.outcome == 'success')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEV_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          BRANCH: ${{ steps.draft.outputs.branch }}
+        run: |
+          # Draft and branches: the dev repo. The patch check: this repo.
+          dev() { GH_TOKEN="$DEV_TOKEN" GH_REPO="$DEV_REPO" gh "$@"; }
+          dev release delete "fix-$CANDIDATE" --yes || true
+          if [ "$DRILL" = true ]; then
+            # The drill leaves nothing behind: its fix branch and its base branch go.
+            for b in "$BRANCH" $(dev api "repos/$DEV_REPO/git/matching-refs/heads/drill/base-" --jq '.[].ref' 2>/dev/null | sed 's|^refs/heads/||'); do
+              [ -n "$b" ] && { dev api -X DELETE "repos/$DEV_REPO/git/refs/heads/$b" >/dev/null 2>&1 || echo "::warning::branch $b not deleted"; }
+            done
+            exit 0
+          fi
+          gh workflow run patch-check.yml -f channels=stable,ptb,canary || echo "::warning::The patch check did not start; its next run clears the alarms."
+
+      - name: Tell the relay
+        if: always()
+        env:
+          WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
+          OK: ${{ job.status == 'success' && !contains(steps.*.outcome, 'failure') }}
+          VERSION: ${{ steps.draft.outputs.version }}
+          TRACK: ${{ steps.draft.outputs.track || 'patch' }}
+          BASE_VERSION: ${{ steps.draft.outputs.base_version }}
+          BUILD: ${{ steps.release_gate.outputs.build }}
+          CWS_LINE: ${{ steps.cws.outputs.line }}
+          ALREADY: ${{ steps.live.outputs.already }}
+          DRY_STEPS: ${{ steps.publish.outputs.dry }}
+          STALE: ${{ steps.live.outputs.why || steps.gates.outputs.why || steps.boot.outputs.why }}
+          FAILED: ${{ steps.draft.outputs.why || steps.release_gate.outputs.why || steps.publish.outputs.why || 'The publish run stopped. See the run log.' }}
+        run: |
+          printf '%s' "$CANDIDATE" | grep -Eq '^(live|drill)-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' || { echo "Not a candidate id: nothing published, nothing mailed." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
+          args=(--id "$CANDIDATE" --target live --track "$TRACK")
+          [ -f gate/gates.json ] && args+=(--gates gate/gates.json)
+          [ -n "$VERSION" ] && args+=(--version "$VERSION")
+          [ -f gate/bundle.json ] && args+=(--gate-bundle gate/bundle.json)
+          if [ "$OK" = true ] && [ "$ALREADY" = true ]; then kind=published; reason=""
+          elif [ "$OK" = true ]; then
+            kind=published
+            reason="Update feed: Subline $VERSION is live (build $BUILD). Installed apps update by themselves. | GitHub release v$VERSION: the mod, its feed file and the add-on zip subline-chromium-$VERSION.zip. | ${CWS_LINE:-Chrome Web Store: no result.} | Site downloads: the disk images and the Windows installer are still the v$BASE_VERSION files. New downloads still carry the old mod until the next full release."
+          elif [ -n "$STALE" ]; then kind=stale; reason="$STALE"
+          else kind=publish-failed; reason="$FAILED"; fi
+          if [ "$kind" = published ] && [ "$DRILL" = true ]; then
+            reason="Publish ran as a dry run: every check of the publish script passed; $DRY_STEPS public steps were printed, none was run. | Chrome Web Store: skipped (drill). | main: unchanged. The drill's draft and branches are deleted."
+          fi
+          echo "Result: $kind. ${reason//|/;}" >> "$GITHUB_STEP_SUMMARY"
+          node scripts/patchFix.mjs event --kind "$kind" --reason "$reason" "${args[@]}" > event.json
+          printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"

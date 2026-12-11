@@ -1,0 +1,231 @@
+# Live boot check (compatibility track, 2026-11-07): does Discord still START
+# with the Subline users run right now?
+#
+# On 2026-11-07 Discord Stable 667580 (a new rspack) left Discord blank with
+# Subline 0.2.8 to 0.2.10 (Vencord 1.15.11: "i.A is not a constructor"). The
+# patch check saw nothing: it only matches text. This runs the real Discord
+# web app (scripts/bootCheck.mjs) with the LIVE add-ons:
+#   store  the add-on the Chrome Web Store serves now
+#   feed   the add-on zip of the release the update feed serves, when its
+#          version differs from the store's (a store review in progress)
+#
+# When: started by patch-check.yml for the channels whose Discord build the
+# relay saw change (event-driven, no polling), and once a day as a backstop.
+#
+# Alarms go to the relay (POST /v1/watch/fix, track "boot", Bearer
+# WATCH_REPORT_SECRET), which mails the owner once per alarm id:
+#   FAIL          once per channel, Discord build and Subline version
+#   inconclusive  only when the run before was inconclusive too (Cloudflare or
+#                 an outage blocks one run; two in a row is worth a look)
+# The memory is the previous run's "boot-state" artifact (scripts/compat.mjs
+# boot-decide). When the relay cannot be told, the old memory is kept, so the
+# alarm is raised again next run.
+# A new FAIL also starts compat-candidate.yml (a build on a newer Vencord).
+#
+# RED OR GREEN (owner rule 2026-11-07: GitHub mails every red run). A FAIL that
+# the relay was told about ends GREEN: the relay's owner page (and its mail
+# gate) is the one alarm. A relay that could not be told, or a check that
+# broke, fails its step with an ::error line; the run still ends green
+# (job-level continue-on-error; owner decision 2026-12-05: GitHub mails
+# every red run). A failed step still shows red in the run.
+# A dry run (by hand, dry_run) sends nothing, starts nothing, keeps the old
+# memory, and ends green with the verdicts in the job summary.
+#
+# ACTIONS BUDGET: about 1.5 to 2 min a run (no build: download, then about 30 s
+# a channel). patch-check.yml starts at most 8 runs a UTC day without Stable,
+# plus every Stable change (the relay caps those at 6). Normal day: about 5
+# runs, 10 min. Worst case: about 15 runs, 30 min a day.
+#
+# Secrets: WATCH_REPORT_SECRET, to the relay step only. Actions pinned to SHAs.
+
+name: Live boot check
+
+on:
+  schedule:
+    - cron: "41 11 * * *"
+  workflow_dispatch:
+    inputs:
+      channels:
+        description: "Channels to check, comma separated: stable, ptb, canary."
+        type: string
+        required: false
+        default: "stable,ptb,canary"
+      dry_run:
+        description: "Check and report in the summary only: no alarm, no candidate, the memory unchanged."
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  # actions: read the previous run's memory; write to start compat-candidate.yml.
+  actions: write
+
+# No concurrency group: GitHub keeps only one pending run per group and drops
+# the rest, which could drop a channel's check. Two runs at once can at worst
+# raise the same alarm twice; the relay sends one mail per alarm id.
+
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+  STORE_ID: eenbmffpbhjoadmigpnhidcoafmcncaa
+  FEED_URL: https://github.com/subline-page/subline/releases/latest/download/subline-release.json
+  RELAY_FIX_URL: https://relay.subline.page/v1/watch/fix
+
+jobs:
+  boot:
+    name: Boot Discord with the live Subline
+    runs-on: ubuntu-24.04
+    # Always green: GitHub mails the owner every red run (owner decision
+    # 2026-12-05). A failed step still shows red in the run and its summary.
+    continue-on-error: true
+    timeout-minutes: 30
+    env:
+      # Empty on a scheduled run: never a dry run.
+      DRY_RUN: ${{ inputs.dry_run == true }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Choose the channels
+        id: channels
+        env:
+          CHANNELS_INPUT: ${{ inputs.channels || 'stable,ptb,canary' }}
+        run: |
+          list=$(node scripts/patchCheckReport.mjs --channels "$CHANNELS_INPUT")
+          echo "Channels: $list"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+      - name: Install puppeteer and Chrome for Testing
+        run: |
+          T="$RUNNER_TEMP/boot"
+          mkdir -p "$T"
+          cp scripts/bootCheck.mjs "$T/"
+          (cd "$T" && npm init -y >/dev/null && npm install --no-save --no-package-lock puppeteer@24.10.0 >/dev/null)
+          echo "BOOT=$T" >> "$GITHUB_ENV"
+
+      - name: Get the live add-ons
+        env:
+          CHANNELS: ${{ steps.channels.outputs.list }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          : > "$RUNNER_TEMP/targets.tsv"
+          A="$RUNNER_TEMP/addon-store"
+          mkdir -p "$A"
+          if curl -fsSL --retry 3 --max-time 60 -o "$RUNNER_TEMP/store.crx" \
+              "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0&acceptformat=crx2,crx3&x=id%3D${STORE_ID}%26uc" \
+            && (cd "$A" && { unzip -q "$RUNNER_TEMP/store.crx" || [ -f manifest.json ]; }); then
+            rm -rf "$A/_metadata"
+            sv=$(node -p 'require(process.argv[1]).version' "$A/manifest.json")
+            printf 'store\t%s\t%s\n' "$A" "$sv" >> "$RUNNER_TEMP/targets.tsv"
+          else
+            echo "::warning::The store add-on could not be downloaded."
+            sv=""
+            # Counted as inconclusive (never as pass): two in a row alarm.
+            for ch in $CHANNELS; do
+              node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({label:"store",addonVersion:null,channel:process.argv[2],verdict:"inconclusive",why:"The Chrome Web Store add-on could not be downloaded.",control:{},withAddon:{}}))' "$RUNNER_TEMP/reports/store-$ch.json" "$ch"
+            done
+          fi
+          fv=""
+          if curl -fsSL --retry 3 --max-time 30 -o "$RUNNER_TEMP/feed.json" "$FEED_URL"; then fv=$(node -p 'require(process.argv[1]).pluginVersion' "$RUNNER_TEMP/feed.json"); fi
+          echo "Store add-on: ${sv:-none}. Update feed: ${fv:-unreadable}."
+          if [ -n "$fv" ] && [ "$fv" != "$sv" ]; then
+            F="$RUNNER_TEMP/addon-feed"
+            mkdir -p "$F"
+            if curl -fsSL --retry 3 --max-time 60 -o "$RUNNER_TEMP/feed-addon.zip" "https://github.com/subline-page/subline/releases/latest/download/subline-chromium-$fv.zip" \
+              && (cd "$F" && unzip -q "$RUNNER_TEMP/feed-addon.zip"); then
+              printf 'feed\t%s\t%s\n' "$F" "$fv" >> "$RUNNER_TEMP/targets.tsv"
+            else
+              echo "::warning::The release of $fv has no add-on zip subline-chromium-$fv.zip, so only the store add-on is checked."
+            fi
+          fi
+          cat "$RUNNER_TEMP/targets.tsv"
+
+      - name: Boot Discord
+        env:
+          CHANNELS: ${{ steps.channels.outputs.list }}
+        run: |
+          while IFS=$'\t' read -r label dir version <&3; do
+            for ch in $CHANNELS; do
+              (cd "$BOOT" && node bootCheck.mjs --addon "$dir" --channel "$ch" --label "$label" --json "$RUNNER_TEMP/reports/$label-$ch.json") || true
+            done
+          done 3< "$RUNNER_TEMP/targets.tsv"
+
+      - name: The previous run's memory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          P="$RUNNER_TEMP/prev"
+          mkdir -p "$P"
+          for id in $(gh run list --workflow live-boot.yml --status completed --limit 10 --json databaseId --jq '.[].databaseId'); do
+            [ "$id" != "$GITHUB_RUN_ID" ] || continue
+            if gh run download "$id" -n boot-state -D "$P" >/dev/null 2>&1 && [ -f "$P/state.json" ]; then echo "Memory from run $id."; break; fi
+          done
+          [ -f "$P/state.json" ] || { echo "No memory found: every FAIL counts as new."; echo '{"v":1,"keys":{}}' > "$P/state.json"; }
+
+      - name: Decide
+        id: decide
+        run: |
+          mkdir -p "$RUNNER_TEMP/state"
+          node scripts/compat.mjs boot-decide --prev "$RUNNER_TEMP/prev/state.json" --dir "$RUNNER_TEMP/reports" --day "$(date -u +%F)" \
+            --out "$RUNNER_TEMP/state/state.json" --alarms "$RUNNER_TEMP/alarms.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "fail=$(node -p 'require(process.argv[1]).some(a => a.kind === "fail")' "$RUNNER_TEMP/alarms.json")" >> "$GITHUB_OUTPUT"
+          echo "any=$(node -p 'require(process.argv[1]).length > 0' "$RUNNER_TEMP/alarms.json")" >> "$GITHUB_OUTPUT"
+          if [ "$DRY_RUN" = true ]; then echo "Dry run: no alarm sent, no candidate started, the memory kept as it was." | tee -a "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Start a Vencord update candidate for a new FAIL
+        id: compat
+        if: steps.decide.outputs.fail == 'true' && env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh workflow run compat-candidate.yml -f reason=boot-fail; then echo "started=true" >> "$GITHUB_OUTPUT"; else echo "::warning::compat-candidate.yml did not start."; fi
+
+      - name: Tell the relay
+        id: relay
+        if: steps.decide.outputs.any == 'true' && env.DRY_RUN != 'true'
+        env:
+          WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
+          COMPAT: ${{ steps.compat.outputs.started == 'true' }}
+        run: |
+          [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the alarm was not sent."; exit 1; }
+          for kind in fail unsure; do
+            set +e
+            node scripts/compat.mjs boot-event --alarms "$RUNNER_TEMP/alarms.json" --kind "$kind" --compat "$COMPAT" > "$RUNNER_TEMP/event-$kind.json"
+            code=$?
+            set -e
+            [ "$code" = 0 ] || continue
+            printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @"$RUNNER_TEMP/event-$kind.json" "$RELAY_FIX_URL"
+            echo "The relay was told ($kind): it mails the owner once for this alarm." | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Keep the memory (the old one when the relay was not told, or a dry run)
+        if: always()
+        env:
+          TOLD: ${{ steps.relay.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/state"
+          if [ "$TOLD" = failure ] || [ "$DRY_RUN" = true ] || [ ! -f "$RUNNER_TEMP/state/state.json" ]; then
+            cp "$RUNNER_TEMP/prev/state.json" "$RUNNER_TEMP/state/state.json" 2>/dev/null || echo '{"v":1,"keys":{}}' > "$RUNNER_TEMP/state/state.json"
+          fi
+          cp "$RUNNER_TEMP"/reports/*.json "$RUNNER_TEMP/state/" 2>/dev/null || true
+
+      - name: Upload the memory and the reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: boot-state
+          path: ${{ runner.temp }}/state/
+          retention-days: 30

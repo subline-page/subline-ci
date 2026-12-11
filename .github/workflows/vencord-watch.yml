@@ -1,0 +1,426 @@
+# Twice a day (08:17 and 20:17 IST): has upstream Vencord changed code Subline ships, since our pin?
+# And does a live Subline user need that change now?
+#
+# Discord changes its app at any time and Vencord adapts within a day or two,
+# but only a build from a newer pin gets the fix. On 2026-10-13 every toast
+# crashed Discord while Vencord's fix sat upstream for four days. The daily
+# patch check could not see it (no patch broke). This job is that guard.
+#
+# SHIPPED is a build fact (scripts/vencordWatch.mjs shipCheck): the kept
+# plugins only, and never a plugin of a flavour Subline does not build
+# (.vesktop., .dev.). When shipped code changed upstream, the run's report is
+# in the job summary and kept as the record (below). An ordinary Vencord
+# change does nothing more: it rides the next feature release (owner rule
+# 2026-11-07).
+#
+# NO ISSUE (owner decision 2026-12-05: GitHub sends the owner no mail). Until
+# 2026-12-05 the issue "Vencord has changes Subline does not ship" held the
+# report and the record; it is no longer opened, written or closed (a create
+# or a close mails the owner). The record (the last report, with its hidden
+# verdicts) is kept in the Actions cache (key vencord-watch-seen-<run>, the
+# newest restored); empty once the pin caught up. No cache yet (the first
+# run, or none for 7 days): the old issue's text, if one is left, else empty.
+#
+# URGENT is never a title regex (owner order 2026-11-22, after the 2 AM mail
+# for two Vesktop-only commits). Claude Code (the owner's Claude plan, secret
+# CLAUDE_CODE_OAUTH_TOKEN, Sonnet, capped turns, read-only tools) reads every
+# shipped commit not judged yet: message, diff, files, Subline's code and
+# Vencord's source at our pin. It answers per commit: does a live Subline user
+# hit a crash or a broken feature without it, and why, in one sentence. The
+# verdicts are kept in the record (hidden in the report): a commit is judged once.
+#   - a commit judged urgent that was never told: ONE relay event with the
+#     model's why (track "watch", an id hashed from the new SHAs; the relay's
+#     mail gate decides whether it is mailed). The record is kept only after
+#     the relay took it, so a relay that could not be told is tried again
+#     next run.
+#   - a judge that failed (an action error, no or bad answer, a commit left
+#     out): no mail; those commits stay unjudged and the next run tries again.
+#     Only when one commit failed on 3 runs does the relay get one "a person
+#     must read it" mail (it is still retried). A failure is never "not urgent".
+#   - a candidate (compat-candidate.yml, reason vencord-urgent) starts for the
+#     urgent fixes the live pin (the update feed's version) lacks
+#     (scripts/compat.mjs urgent-plan): on the newest Vencord tag when it has
+#     them all, else on the Vencord main commit of the newest one (0.2.12
+#     shipped so, pin a846785). Once per (live release, tag or commit).
+#   - but never while the next release is being prepared (branch
+#     next/release-<live + 1 patch>, not yet tagged on subline-page/subline):
+#     a candidate takes that same number (2026-11-17). The mail says whether
+#     that branch's pin has every urgent fix, or names the ones it lacks
+#     (scripts/compat.mjs prepared).
+#
+# ALWAYS GREEN (GitHub mails every red run; job-level continue-on-error,
+# owner decision 2026-12-05). A relay that could not be told, or a record
+# that could not be kept, fails its step with an ::error line (and the
+# summary says so); the run stays green. A watch that could not check (the
+# comparison, the record, the feed or the tags unreadable) is told to the
+# relay only by the day's first scheduled run (00:47 UTC), once a UTC day. A
+# run by hand that could not check, and any dry run, tell nothing.
+#
+# REPLAY (judge_shas, by hand): the judge reads the given commits, shipped or
+# not, and the verdicts go to the job summary and annotations only. No record,
+# no relay, no candidate. subline_ref: judge against the Subline code and
+# Vencord pin of that commit (an old commit against today's Subline is not
+# the question that was asked then).
+#
+# Uses GITHUB_TOKEN (issues: read, only to seed the record from the old
+# issue; actions: write to list and start
+# compat-candidate.yml), CLAUDE_CODE_OAUTH_TOKEN (the judge step only) and
+# WATCH_REPORT_SECRET (the relay steps only). Actions are pinned to full SHAs.
+
+name: Vencord watch
+
+on:
+  schedule:
+    - cron: "47 2,14 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Check, judge and report in the summary only: no record change, no candidate, no mail."
+        type: boolean
+        default: false
+      judge_shas:
+        description: "A replay: Vencord commit SHAs (comma separated) to judge. Verdicts to the summary only: no record, no relay, no candidate."
+        type: string
+        default: ""
+      subline_ref:
+        description: "A replay only: a full Subline commit whose code and Vencord pin the judge reads (the Subline of that time). Empty: this branch's."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: vencord-watch
+  cancel-in-progress: false
+
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+  RELAY_FIX_URL: https://relay.subline.page/v1/watch/fix
+
+jobs:
+  watch:
+    name: Upstream Vencord since our pin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The run always ends green (GitHub mails every red run); a failed step
+    # still shows red in the run, and the summary says what it means.
+    continue-on-error: true
+    env:
+      # Empty on a scheduled run: never a dry run, never a replay.
+      DRY_RUN: ${{ inputs.dry_run == true }}
+      JUDGE_SHAS: ${{ inputs.judge_shas }}
+      SUBLINE_REF: ${{ inputs.subline_ref }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      # A replay of history judges against the Subline of that time: its Vencord
+      # pin here, its code after Compare (this branch's scripts run Compare and Decide).
+      - name: "Replay: the Vencord pin of subline_ref"
+        if: env.JUDGE_SHAS != '' && env.SUBLINE_REF != ''
+        env:
+          # origin is the private dev repo.
+          GH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+        run: |
+          printf '%s' "$SUBLINE_REF" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::subline_ref is not a full commit."; exit 1; }
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --quiet --depth 1 origin "$SUBLINE_REF"
+          git checkout --quiet "$SUBLINE_REF" -- installer/vencord.pin.json
+          echo "Replay against Subline ${SUBLINE_REF:0:7}, Vencord pin $(node -p 'require("./installer/vencord.pin.json").commit.slice(0, 7)')." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore the record (what was judged and told)
+        id: seen
+        if: env.JUDGE_SHAS == ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .vencord-watch-record/seen.md
+          key: vencord-watch-seen-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: vencord-watch-seen-
+
+      - name: Compare
+        id: collect
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESTORED: ${{ steps.seen.outputs.cache-matched-key }}
+        run: |
+          mkdir -p judge
+          : > seen.md
+          set +e
+          if [ -n "$JUDGE_SHAS" ]; then
+            node scripts/vencordWatch.mjs collect --dir judge --shas "$JUDGE_SHAS"
+            code=$?
+          else
+            read=0
+            # No record yet: an empty record. (This public repo's issues are
+            # never read: anyone can open one.)
+            if [ -n "$RESTORED" ]; then
+              cp .vencord-watch-record/seen.md seen.md; read=$?
+            fi
+            if [ "$read" -eq 0 ]; then
+              node scripts/vencordWatch.mjs collect --dir judge --seen seen.md
+              code=$?
+            else
+              echo "Could not read the record (exit $read)." >&2
+              code=2
+            fi
+          fi
+          set -e
+          if [ "$code" != 0 ]; then echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+          if [ -s judge/brief.md ]; then
+            echo "judge=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "brief<<SUBLINE_BRIEF_END"
+              cat judge/brief.md
+              echo "SUBLINE_BRIEF_END"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Vencord's source at our pin (for the judge)
+        id: src
+        if: steps.collect.outputs.judge == 'true'
+        continue-on-error: true
+        run: |
+          c=$(node -p 'require("./installer/vencord.pin.json").commit')
+          git init --quiet judge/vencord
+          git -C judge/vencord fetch --quiet --depth 1 https://github.com/Vendicated/Vencord.git "$c"
+          git -C judge/vencord checkout --quiet --detach FETCH_HEAD
+          rm -rf judge/vencord/.git
+
+      - name: Discord's current client code (for the judge)
+        id: discord
+        if: steps.collect.outputs.judge == 'true'
+        continue-on-error: true
+        run: node --max-old-space-size=4096 scripts/vencordWatch.mjs discord --dir judge/discord
+
+      # After the steps that run this branch's scripts: they import installer/scripts.
+      - name: "Replay: the Subline code of subline_ref"
+        if: env.JUDGE_SHAS != '' && env.SUBLINE_REF != '' && steps.collect.outputs.judge == 'true'
+        run: |
+          rm -rf src/userplugins/vcTranslate
+          git checkout --quiet "$SUBLINE_REF" -- src/userplugins/vcTranslate installer/scripts
+
+      # Without its context (Vencord's or Discord's code) the judge does not run:
+      # the commits stay unjudged and the next run tries again.
+      - name: Judge each new commit (Claude Code, read-only)
+        id: judge
+        if: steps.collect.outputs.judge == 'true' && steps.src.outcome == 'success' && steps.discord.outcome == 'success'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Started by another workflow (actor github-actions): the action refuses bots unless listed.
+          allowed_bots: github-actions
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.collect.outputs.brief }}
+          claude_args: |
+            --model sonnet
+            --max-turns 30
+            --allowedTools "Read,Grep,Glob"
+            --json-schema '{"type":"object","properties":{"verdicts":{"type":"array","items":{"type":"object","properties":{"sha":{"type":"string"},"urgent":{"type":"boolean"},"why":{"type":"string"}},"required":["sha","urgent","why"]}}},"required":["verdicts"]}'
+
+      - name: "Replay: this branch's code back for Decide"
+        if: always() && env.JUDGE_SHAS != '' && env.SUBLINE_REF != ''
+        run: |
+          rm -rf src/userplugins/vcTranslate
+          git checkout --quiet HEAD -- src/userplugins/vcTranslate installer/scripts installer/vencord.pin.json
+
+      - name: Decide
+        id: watch
+        env:
+          OK: ${{ steps.collect.outputs.ok }}
+          ASKED: ${{ steps.collect.outputs.judge }}
+          JUDGED: ${{ steps.judge.outcome }}
+          VERDICTS: ${{ steps.judge.outputs.structured_output }}
+        run: |
+          : > urgent.json
+          : > giveup.json
+          if [ "$OK" = true ]; then
+            printf '%s' "$VERDICTS" > verdicts.json
+            set +e
+            node scripts/vencordWatch.mjs decide --dir judge --verdicts verdicts.json --seen seen.md --out watch.md --urgent urgent.json --giveup giveup.json
+            code=$?
+            set -e
+          else
+            code=2
+          fi
+          case "$code" in
+            0) state=clean ;;
+            3) state=changed ;;
+            4) state=notify ;;
+            *) state=error ;;
+          esac
+          [ "$state" != error ] || echo "The Vencord watch could not run (exit $code)." > watch.md
+          if [ "$ASKED" = true ] && [ "$JUDGED" != success ]; then
+            echo "The judge did not finish ($JUDGED): the commits it did not judge stay unjudged and the next run tries again. No mail for them now." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Vencord judge did not finish::Not mailed; tried again next run."
+          fi
+          cat watch.md >> "$GITHUB_STEP_SUMMARY"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+      - name: An urgent fix that live Subline lacks? Start a candidate
+        id: compat
+        if: (steps.watch.outputs.state == 'changed' || steps.watch.outputs.state == 'notify') && env.JUDGE_SHAS == ''
+        continue-on-error: true
+        env:
+          # compat.mjs reads the dev repo's branches and pins with it (and Vencord's public API).
+          GITHUB_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          DEV_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FEED_URL: https://github.com/subline-page/subline/releases/latest/download/subline-release.json
+        run: |
+          curl --silent --show-error --fail --location --max-time 30 --retry 3 -o feed.json "$FEED_URL"
+          V=$(node -p 'require("./feed.json").pluginVersion')
+          since=$(node -p 'new Date(require("./feed.json").publishedAt).toISOString().replace(/\.\d+Z$/, "Z")')
+          GH_TOKEN="$DEV_TOKEN" gh api "repos/$DEV_REPO/contents/installer/vencord.pin.json?ref=v$V" --jq .content | base64 -d > live-pin.json
+          live=$(node -p 'require("./live-pin.json").version')
+          livec=$(node -p 'require("./live-pin.json").commit')
+          curl --silent --show-error --fail --max-time 30 --retry 3 -H "authorization: Bearer $GH_TOKEN" -o tags.json "https://api.github.com/repos/Vendicated/Vencord/tags?per_page=100"
+          line=$(node scripts/compat.mjs newest-tag --tags tags.json)
+          read -r tag to commit <<< "$line"
+          echo "Live Subline $V runs Vencord $live (${livec:0:7}). Newest Vencord tag: $tag." | tee -a "$GITHUB_STEP_SUMMARY"
+          # Which candidate brings the urgent fixes live lacks: the tag when it has
+          # them all, else the Vencord main commit of the newest one.
+          set +e
+          node scripts/compat.mjs urgent-plan --urgent urgent.json --tag "$tag" --live "$livec" > plan.txt
+          code=$?
+          set -e
+          [ "$code" != 2 ] || exit 1
+          if [ "$code" != 0 ]; then
+            echo "Live Subline $V has every fix judged urgent: no candidate." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "started=live-has" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          kind=$(sed -n 1p plan.txt)
+          ref=$(sed -n 2p plan.txt)
+          case "$kind" in
+            tag) want=(-f vencord_tag="$ref"); key="$ref"; name="$ref" ;;
+            main) want=(-f vencord_commit="$ref"); key="main $ref"; name="main ${ref:0:7}" ;;
+            *) echo "compat.mjs urgent-plan printed an unknown kind: '$kind'." >&2; exit 1 ;;
+          esac
+          echo "Urgent fix(es) live Subline $V lacks: $(tail -n +3 plan.txt | cut -c1-7 | tr '\n' ' ')- the candidate: Vencord $name." | tee -a "$GITHUB_STEP_SUMMARY"
+          # A candidate takes the next patch number: while that release is being
+          # prepared, none starts (the two would clash). Before the dry-run exit,
+          # so a dry run proves this path. Could not check: the step fails, no candidate.
+          set +e
+          node scripts/compat.mjs prepared --live "$V" --urgent urgent.json --tag "$tag" --repo "$DEV_REPO" > prepared.txt
+          code=$?
+          set -e
+          [ "$code" = 0 ] || exit 1
+          state=$(sed -n 1p prepared.txt)
+          say=$(sed -n 2p prepared.txt)
+          case "$state" in
+            free) echo "$say" ;;
+            prepared|prepared-lacks|prepared-unread)
+              echo "$say" | tee -a "$GITHUB_STEP_SUMMARY"
+              { echo "started=$state"; echo "note=$say"; } >> "$GITHUB_OUTPUT"
+              exit 0 ;;
+            # Anything else is unknown: never a candidate on a guess.
+            *) echo "compat.mjs prepared printed an unknown state: '$state'." >&2; exit 1 ;;
+          esac
+          if [ "$DRY_RUN" = true ]; then echo "Dry run: a candidate on Vencord $name would start." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          # Once per live release and tag or commit: a run since this release went out counts.
+          n=$(gh api "repos/$GH_REPO/actions/workflows/compat-candidate.yml/runs?per_page=100&created=>=$since" --jq "[.workflow_runs[] | select(.display_title | contains(\"(vencord-urgent) $key\"))] | length")
+          if [ "$n" != 0 ]; then echo "A candidate for Subline $V on Vencord $name was already started."; echo "started=already" >> "$GITHUB_OUTPUT"; exit 0; fi
+          gh workflow run compat-candidate.yml -f reason=vencord-urgent "${want[@]}"
+          echo "started=$name" >> "$GITHUB_OUTPUT"
+          echo "Started a candidate: Subline $V on Vencord $name." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Tell the relay about a new urgent fix (one mail)
+        if: steps.watch.outputs.state == 'notify' && env.DRY_RUN != 'true' && env.JUDGE_SHAS == ''
+        env:
+          WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
+          STARTED: ${{ steps.compat.outputs.started }}
+          NOTE: ${{ steps.compat.outputs.note }}
+          COMPAT: ${{ steps.compat.outcome }}
+        run: |
+          [ "$COMPAT" != failure ] || STARTED=unknown
+          case "$STARTED" in
+            unknown) cand="Whether a candidate is due could not be checked this run: the next run checks again." ;;
+            "") cand="Whether a candidate is due was not checked this run: the next run checks again." ;;
+            live-has) cand="Live Subline already has the fix: no candidate is needed." ;;
+            already) cand="A Vencord update candidate with the fix was already started: its mail follows or came." ;;
+            # The next release is being prepared: no candidate. NOTE says whether its pin has the fixes.
+            prepared|prepared-lacks|prepared-unread) cand="$NOTE" ;;
+            *) cand="A Vencord update candidate on Vencord $STARTED was started: a Publish mail follows if it passes, or a mail that says why not." ;;
+          esac
+          set +e
+          node scripts/compat.mjs urgent-event --urgent urgent.json --candidate "$cand" > event.json
+          code=$?
+          set -e
+          [ "$code" = 0 ] || { echo "No urgent commit is new: nothing to mail."; exit 0; }
+          [ -n "$WATCH_REPORT_SECRET" ] || { echo "WATCH_REPORT_SECRET is not set: the relay was NOT told; the record is left as it was." >> "$GITHUB_STEP_SUMMARY"; echo "::error::WATCH_REPORT_SECRET is not set: the owner was not told, so the record is left as it was."; exit 1; }
+          printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"
+          echo "The relay was told about the new urgent fix(es): one mail." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Tell the relay a commit could not be judged on 3 runs (one mail)
+        if: (steps.watch.outputs.state == 'changed' || steps.watch.outputs.state == 'notify') && env.DRY_RUN != 'true' && env.JUDGE_SHAS == ''
+        env:
+          WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
+        run: |
+          [ -s giveup.json ] || { echo "No commit reached 3 failed judging runs."; exit 0; }
+          id=$(node -p 'require("./giveup.json").id')
+          reason=$(node -p 'require("./giveup.json").reason')
+          echo "$reason" >> "$GITHUB_STEP_SUMMARY"
+          [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
+          node scripts/patchFix.mjs event --kind human --track watch --id "$id" --target live --reason "$reason" > event.json
+          printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"
+
+      - name: Keep the record for the next run
+        # After the relay was told: when it could not be told this step is
+        # skipped, the record stays as it was, and the next run tells it again.
+        # Empty once the pin caught up.
+        id: record
+        if: (steps.watch.outputs.state == 'changed' || steps.watch.outputs.state == 'notify' || steps.watch.outputs.state == 'clean') && env.DRY_RUN != 'true' && env.JUDGE_SHAS == ''
+        env:
+          STATE: ${{ steps.watch.outputs.state }}
+        run: |
+          mkdir -p .vencord-watch-record
+          if [ "$STATE" = clean ]; then : > .vencord-watch-record/seen.md; else cp watch.md .vencord-watch-record/seen.md; fi
+
+      - name: Save the record
+        if: steps.record.outcome == 'success'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .vencord-watch-record/seen.md
+          key: vencord-watch-seen-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Tell the relay when the watch itself failed
+        # Only for a watch that could not do its work (a judge that failed is
+        # handled above). Once a UTC day, from the day's first scheduled run only.
+        if: always() && env.DRY_RUN != 'true' && env.JUDGE_SHAS == '' && (steps.watch.outputs.state == 'error' || steps.watch.outcome == 'failure' || steps.compat.outcome == 'failure')
+        env:
+          WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
+          COMPARE: ${{ steps.watch.outputs.state }}
+          COMPAT: ${{ steps.compat.outcome }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          why=""
+          [ "$COMPARE" != error ] && [ -n "$COMPARE" ] || why="The comparison with upstream Vencord could not run."
+          [ "$COMPAT" != failure ] || why="${why:+$why | }The check for an urgent fix live Subline lacks (or for a prepared next release, or starting the candidate) failed."
+          echo "The watch could not finish: ${why:-see the log}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$EVENT" != schedule ] || [ "$(date -u +%H)" -ge 6 ]; then
+            echo "::warning title=Vencord watch could not run::Not mailed: only the day's first scheduled run (00:47 UTC) tells the relay about this."
+            exit 0
+          fi
+          [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
+          node scripts/patchFix.mjs event --kind human --track watch --id "vencord-watch-$(date -u +%F)" --target live --reason "${why:-The watch failed.} | See the run log." > event.json
+          printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"

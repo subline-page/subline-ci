@@ -24,7 +24,7 @@ const ROOT = join(import.meta.dirname, "..", "..");
 const COMPAT = join(ROOT, "scripts", "compat.mjs");
 const req = createRequire(import.meta.url);
 const yaml = createRequire(req.resolve("electron-builder"))("js-yaml") as { load: (s: string) => any };
-const load = (name: string) => { const source = readFileSync(join(ROOT, ".github", "workflows", name), "utf8"); return { source, wf: yaml.load(source) }; };
+const load = (name: string) => { const source = readFileSync(join(ROOT, "ci", "public", "workflows", name), "utf8"); return { source, wf: yaml.load(source) }; };
 const SHA = (c: string) => c.repeat(40);
 
 describe("newest Vencord tag and the pin", () => {
@@ -445,7 +445,9 @@ describe("the workflows of the compatibility track", () => {
             expect(secretSteps(steps, "WATCH_REPORT_SECRET")).toEqual(["Tell the relay"]);
             expect(steps.find(s => s.name === "Tell the relay")!.run).toContain("printf 'authorization: Bearer %s\\n' \"$WATCH_REPORT_SECRET\" | curl");
             expect(steps.find(s => s.name?.startsWith("Keep the memory"))!.run).toContain('[ "$TOLD" = failure ]');
-            expect(source.match(/secrets\.([A-Z_]+)/g)).toEqual(["secrets.WATCH_REPORT_SECRET"]);
+            // DEV_PUSH_TOKEN only checks out the private code (public CI repo, 2026-12-11).
+            expect(source.match(/secrets\.([A-Z_]+)/g)).toEqual(["secrets.DEV_PUSH_TOKEN", "secrets.WATCH_REPORT_SECRET"]);
+            expect(steps.filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN")).map(st => st.name)).toEqual(["Check out"]);
         });
         it("a new FAIL starts a compat candidate", () => {
             expect(steps.find(s => s.id === "compat")!.run).toContain("gh workflow run compat-candidate.yml -f reason=boot-fail");
@@ -537,7 +539,7 @@ describe("the workflows of the compatibility track", () => {
         });
         it("makes nothing public; a dry run makes nothing at all", () => {
             expect(source).not.toContain("PUBLISH_TOKEN");
-            expect(source).not.toMatch(/subline-page\/(subline|vctranslate)(?!\/releases\/latest\/download\/subline-release\.json)/);
+            expect(source).not.toMatch(/subline-page\/(subline|vctranslate)(?!-ci\b|\/releases\/latest\/download\/subline-release\.json)/);
             expect(step("draft").run).toContain('gh release create "fix-$id" --draft');
             expect(step("draft").if).toContain("env.DRY_RUN != 'true'");
             expect(steps.find(s => s.name === "Tell the relay")!.if).toContain("env.DRY_RUN != 'true'");
@@ -545,7 +547,9 @@ describe("the workflows of the compatibility track", () => {
         it("the relay secret to the relay step only, the push token to the draft step only; actions pinned; inputs never in scripts", () => {
             expect(secretSteps(steps, "WATCH_REPORT_SECRET")).toEqual(["Tell the relay"]);
             // DEV_PUSH_TOKEN (2026-11-08): GitHub refuses the run's own token a branch whose workflow files differ from main.
-            expect(steps.filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN")).map(st => st.id)).toEqual(["draft"]);
+            // Since 2026-12-11 the run is in the public CI repo: the same token checks out the dev repo, reads its drafts
+            // and tag names (vencord, commits) and pushes the branch and the draft there (draft).
+            expect(steps.filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN")).map(st => st.id ?? st.name)).toEqual(["Check out main (the trusted scripts)", "vencord", "commits", "draft"]);
             expect(new Set(source.match(/secrets\.([A-Z_]+)/g))).toEqual(new Set(["secrets.WATCH_REPORT_SECRET", "secrets.DEV_PUSH_TOKEN"]));
             pinned(steps); noInputsInRun(steps);
         });

@@ -1,0 +1,91 @@
+# DISCORD HOST WATCH (owner-approved 2026-12-04): every new Discord app (host)
+# version on Stable, PTB or Canary, macOS or Windows, gets one real-update
+# check: discord-update-first-start.yml on that OS only, old host -> new host
+# with Discord's own updater, Subline must load in the FIRST start of the new
+# one. Canary and PTB give early warning before Stable users get a new update
+# mechanism; the first new macOS Stable host after 0.0.425 proves (or not) the
+# launcher -> launcher path.
+#
+# This job only reads six small Discord manifests and this repository's runs
+# (.github/scripts/discordHostWatch.mjs: no memory of its own, a run titled
+# "host watch [<channel>-<os>-<version>]" is the memory; a 30-day budget from
+# the real billed minutes). A FAIL of a started check reaches the owner through
+# the relay (track "update"), never as a red run.
+#
+# Cost: one Linux minute per run, twice a day (about 60 min a month); the
+# checks it starts stay inside the script's 420-minute cap.
+#
+# The code under test: repository variable HOST_WATCH_CODE_REF, else
+# next/release-0.2.15 (the release that has the macOS fix). Set it to main
+# once 0.2.15 is merged.
+name: Discord host watch
+
+on:
+  schedule:
+    - cron: "17 3,15 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "true: decide and print, start nothing"
+        required: true
+        default: "false"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: discord-host-watch
+  cancel-in-progress: false
+
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Green whatever happens: a broken watch shows in its summary; GitHub
+    # mails the owner on every red run (owner rule 2026-11-07).
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Look for new Discord hosts and start their checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CODE_REF: ${{ vars.HOST_WATCH_CODE_REF }}
+          WORKFLOW_REF: ${{ github.ref_name }}
+          DRY: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY" = true ]; then node .github/scripts/discordHostWatch.mjs --dry-run; else node .github/scripts/discordHostWatch.mjs; fi
+      - name: Tell the relay that the watch itself is broken (one mail a week at most)
+        if: failure() && inputs.dry_run != 'true'
+        env:
+          WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
+          node -e '
+            const d = new Date(); const week = Math.floor((d - new Date(Date.UTC(d.getUTCFullYear(), 0, 1))) / 604800000);
+            console.log(JSON.stringify({ v: 1, kind: "human", track: "update", id: `update-unsure-watch-${d.getUTCFullYear()}-w${week}`, target: "main", runUrl: process.env.RUN_URL,
+              reason: "the host watch itself | The Discord host watch could not run, so new Discord versions are not being checked. See the run." }));
+          ' > "$RUNNER_TEMP/event.json"
+          tell() { printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --max-time 20 --retry 3 -o "$RUNNER_TEMP/answer.json" -w '%{http_code}' -H @- -H 'content-type: application/json' --data-binary @"$1" https://relay.subline.page/v1/watch/fix; }
+          code="$(tell "$RUNNER_TEMP/event.json")"
+          if [ "$code" = 400 ]; then
+            # A relay without track "update" yet: the same alarm on the patch track.
+            sed 's/"track":"update"/"track":"patch"/' "$RUNNER_TEMP/event.json" > "$RUNNER_TEMP/event-patch.json"
+            code="$(tell "$RUNNER_TEMP/event-patch.json")"
+          fi
+          echo "relay: HTTP $code"; [ "$code" = 200 ]

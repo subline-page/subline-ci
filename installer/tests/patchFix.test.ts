@@ -1,5 +1,5 @@
 /**
- * The patch-fix workflows (.github/workflows/patch-fix.yml and
+ * The patch-fix workflows (ci/public/workflows/patch-fix.yml and
  * patch-fix-publish.yml) and their helper (scripts/patchFix.mjs). Held to the
  * owner's rules: Canary alone never makes a live fix (main only), nothing public before the
  * Publish press, secrets only where needed, the gates from main's checkout.
@@ -20,7 +20,7 @@ import { blankLiterals, upstreamArray } from "../../scripts/patchFixGate.mjs";
 const ROOT = join(import.meta.dirname, "..", "..");
 const req = createRequire(import.meta.url);
 const yaml = createRequire(req.resolve("electron-builder"))("js-yaml") as { load: (s: string) => any; };
-const load = (name: string) => { const source = readFileSync(join(ROOT, ".github", "workflows", name), "utf8"); return { source, wf: yaml.load(source) }; };
+const load = (name: string) => { const source = readFileSync(join(ROOT, "ci", "public", "workflows", name), "utf8"); return { source, wf: yaml.load(source) }; };
 const relayFixes = readFileSync(join(ROOT, "relay", "src", "fixes.ts"), "utf8");
 
 function checkDir(states: Record<string, Record<string, "pass" | "fail" | "error">>) {
@@ -174,18 +174,30 @@ describe("patch-fix.yml", () => {
         expect(g.find(s => s.name?.startsWith("Gate 2"))!.run).toContain("scripts/patchFixGate.mjs bundle");
         expect(g.find(s => s.name?.startsWith("Gate 3"))!.run).toContain("vitest run");
     });
-    it("makes nothing public: a draft release in this repo only", () => {
-        expect(source).not.toMatch(/subline-page\/(subline|vctranslate)(?!\/releases\/latest\/download\/subline-release\.json)/);
+    it("makes nothing public: a draft release in the private dev repo only", () => {
+        expect(source).not.toMatch(/subline-page\/(subline|vctranslate)(?!-ci\b|\/releases\/latest\/download\/subline-release\.json)/);
         expect(source).not.toContain("PUBLISH_TOKEN");
-        expect(all("gate").find(s => s.id === "candidate")!.run).toContain('gh release create "fix-$id" --draft');
+        const candidate = all("gate").find(s => s.id === "candidate")!;
+        expect(candidate.run).toContain('gh release create "fix-$id" --draft');
+        // The run is in the public CI repo; the draft (and every push) goes to the dev repo.
+        expect(wf.env.DEV_REPO).toBe("surfer05/subline-dev");
+        expect(candidate.env.GH_REPO).toBe("${{ env.DEV_REPO }}");
+        expect(source).not.toMatch(/https:\/\/github\.com\/\$GH_REPO\.git/);
     });
     it("secrets reach only the steps that need them, and never a command line", () => {
         const secrets = [...source.matchAll(/secrets\.([A-Z_]+)/g)].map(m => m[1]);
         expect(new Set(secrets)).toEqual(new Set(["CLAUDE_CODE_OAUTH_TOKEN", "WATCH_REPORT_SECRET", "DEV_PUSH_TOKEN"]));
-        // The push token reaches only the three steps that push a branch (the drill's base, the fix, the candidate), as env, never on a command line.
+        // The dev-repo token reaches only the checkouts and the steps that push or
+        // read drafts there, as env (or the checkout's token), never on a command
+        // line, and never the Claude step.
         const pushers = ["fix", "gate"].flatMap(job => all(job)).filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN"));
-        expect(pushers.map(st => st.name)).toEqual(["The code to fix", "Push the fix branch", "live (or drill): version bump and a draft release (nothing public)"]);
-        for (const st of pushers) expect(st.env?.PUSH_TOKEN).toBe("${{ secrets.DEV_PUSH_TOKEN || github.token }}");
+        expect(pushers.map(st => st.name)).toEqual(["Check out", "The code to fix", "Is a fix due (Stable or PTB fails), and not waiting already", "Push the fix branch",
+            "Check out main (the gates come from here, never from the fix)", "live (or drill): version bump and a draft release (nothing public)", "main: the fix goes onto main (restamped)"]);
+        for (const st of pushers) {
+            if (st.uses) { expect(st.with.token).toBe("${{ secrets.DEV_PUSH_TOKEN }}"); expect(st.with["persist-credentials"]).toBe(false); }
+            else expect(st.env.PUSH_TOKEN ?? st.env.GH_TOKEN).toBe("${{ secrets.DEV_PUSH_TOKEN }}");
+        }
+        expect(JSON.stringify(all("fix").find(s => s.id === "agent"))).not.toContain("DEV_PUSH_TOKEN");
         for (const job of ["fix", "gate"]) for (const s of all(job)) {
             if (String(s.run ?? "").includes("WATCH_REPORT_SECRET")) expect(s.run).toContain("printf 'authorization: Bearer %s\\n' \"$WATCH_REPORT_SECRET\" | curl");
             expect(String(s.run ?? "")).not.toMatch(/\$\{\{\s*(inputs|github\.event|secrets)/);

@@ -1,0 +1,648 @@
+# A machine-made fix for Subline patches a Discord update broke. A fix for
+# the live release that passes every gate PUBLISHES ITSELF (owner decision
+# 2026-12-10, replacing the 2026-11-03 "one mail and a Publish button"): it
+# only restores what worked, so it must not wait for an owner who is away.
+# The relay (relay/src/fixes.ts) takes the candidate and starts
+# patch-fix-publish.yml itself, which checks everything again before anything
+# is public; the owner gets ONE mail when it went out (or could not).
+#
+# Started by patch-check.yml when its check newly fails on Stable or PTB, for
+# "live" (the code users run, the update feed's version) or "main", and once
+# a UTC day per target while that failure is still failing (its daily retry).
+# Also by hand (Actions, Patch fix, Run workflow).
+#
+# CANARY (owner decision 2026-11-24). A NEW failure on main's Canary alone
+# starts target main with canary=true: the fix lands on main and rides the
+# next release. No live draft, no Publish mail; the relay mails its result
+# (fix on main, or could not fix) only 07:00-24:00 IST (event scope canary).
+# At most MAX_CANARY_RUNS such runs a UTC day, counted apart from the others.
+#
+#   fix    builds the code, checks the three channels, and when Stable or PTB
+#          fails (any channel for a Canary run):
+#            live: first the fix main already has (patchFix.mjs reuse: main's
+#                  find/match texts for the same patches), checked on all
+#                  three channels; no Claude call when it passes;
+#            else: Claude Code (the owner's Claude plan, secret
+#                  CLAUDE_CODE_OAUTH_TOKEN, Sonnet, capped turns) changes
+#                  find/match text.
+#          Then it pushes autofix/<target>-<channel>-<build>. At most MAX_RUNS
+#          runs a UTC day call Claude (a reuse from main is not held by it);
+#          past that, one "needs a person" mail. A run whose Claude login was
+#          refused (claude-refused: no subscription access, a bad token) is no
+#          try: its step "Claude refused the login (not a try)" marks it, the
+#          cap leaves it out, and the patch check tries again 3 h later.
+#   gate   from a fresh checkout of main, never the fix branch's scripts:
+#          scripts/patchFixGate.mjs (only find/match text changed; Stable's
+#          code exactly as before; patched code parses; every patch passes on
+#          all three channels), the plugin tests and the patch tests. Then
+#            live: a version bump commit on the branch and a DRAFT release in
+#                  this repo (fix-<id>): the mod bundle, its feed manifest,
+#                  the browser add-on zip of the same build, the notes,
+#                  candidate.json. Nothing public.
+#            main: the fix goes onto main (restamped). No mail.
+#          Every outcome is posted to the relay (POST /v1/watch/fix, secret
+#          WATCH_REPORT_SECRET). A live candidate starts its own publish there;
+#          a refusal mails the owner once; the owner page shows each row.
+#
+# RED OR GREEN (owner rule 2026-11-07: GitHub mails every red run). A fix that
+# could not be made, or a gate that refused it, is a result: the relay mails it
+# once and the run ends GREEN. Each such step may fail (continue-on-error);
+# the steps after it are skipped (!contains(steps.*.outcome, 'failure')). A
+# relay that could not be told, or a setup that broke, fails its step with an
+# ::error line; the run still ends green (job-level continue-on-error; owner decision 2026-12-05: GitHub mails
+# every red run). A failed step still shows red in the run.
+#
+# DRILL (target drill, by hand): the live code with ONE find broken on purpose
+# (postTitleRef: -> postTitleReference:, committed on drill/base-<run>), then the
+# same fix, gates and draft as live. Every id says drill (drill-*, human-drill-*,
+# refused-drill-*): the relay starts the drill's publish by itself, like a
+# real fix, and the publish run checks everything and publishes nothing (a
+# dry run); its one mail says DRILL first. The relay hears target "live".
+#
+# PROBE (target probe, by hand): proves that a run started by another workflow
+# (actor github-actions[bot]) gets past the Claude step. The hand run only
+# starts a second probe run with the run's own token (so its actor is the
+# bot); that run asks Claude for one word, with no tools, and notes the
+# step's outcome as an annotation. No code, no branch, no relay, no mail.
+#
+# The relay starts patch-fix-publish.yml (by itself, or at the owner's press
+# when its own start failed or the brake FIX_AUTO_PUBLISH is off). Secrets reach only the steps
+# that need them, never a shell argument. Actions are pinned to commit SHAs.
+
+name: Patch fix
+run-name: "Patch fix (${{ inputs.target }}${{ inputs.canary && ', canary' || '' }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "live: the version users run (a release that publishes itself once every check passed). main: the next release's code. drill: a test of this track (nothing is published)."
+        type: choice
+        options: [live, main, drill, probe]
+        default: live
+      canary:
+        description: "main only: the failure is on Canary alone (set by the patch check). The fix lands on main; no live draft."
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patch-fix-${{ inputs.target }}
+  cancel-in-progress: false
+
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  MAX_RUNS: "3"
+  MAX_CANARY_RUNS: "2"
+  FEED_URL: https://github.com/subline-page/subline/releases/latest/download/subline-release.json
+  RELAY_FIX_URL: https://relay.subline.page/v1/watch/fix
+
+jobs:
+  probe:
+    name: Probe the bot path
+    if: inputs.target == 'probe'
+    runs-on: ubuntu-24.04
+    # Always green: GitHub mails the owner every red run (owner decision
+    # 2026-12-05). A failed step still shows red in the run and its summary.
+    continue-on-error: true
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Started by a person, start the probe as the bot
+        if: github.actor != 'github-actions[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run patch-fix.yml --ref "$GITHUB_REF_NAME" -f target=probe
+          echo "Started a probe run with the run's own token: its actor is github-actions[bot]. Read that run's annotation." >> "$GITHUB_STEP_SUMMARY"
+
+      # This public repo's own copy (synced from main): the probe needs only
+      # scripts/patchFix.mjs, and no token of the dev repo comes near Claude here.
+      - name: Check out
+        if: github.actor == 'github-actions[bot]'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Claude Code, started by the bot
+        id: agent
+        if: github.actor == 'github-actions[bot]'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          allowed_bots: github-actions
+          github_token: ${{ github.token }}
+          prompt: "Reply with the single word OK. Use no tool."
+          claude_args: >-
+            --model sonnet
+            --max-turns 1
+            --allowedTools "Read"
+
+      - name: Note the outcome
+        if: always() && github.actor == 'github-actions[bot]'
+        env:
+          OUTCOME: ${{ steps.agent.outcome }}
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: |
+          # The run log cannot be read from outside: the cause goes into the annotation.
+          why=$(node scripts/patchFix.mjs claude-why --file "$EXECUTION_FILE")
+          echo "::notice title=Probe result::actor $GITHUB_ACTOR, Claude step outcome $OUTCOME. ${why:-Claude answered.}"
+          echo "Probe: actor $GITHUB_ACTOR, Claude step outcome $OUTCOME. ${why:-Claude answered.}" >> "$GITHUB_STEP_SUMMARY"
+
+  fix:
+    name: Write the fix
+    if: inputs.target != 'probe'
+    runs-on: ubuntu-24.04
+    # Always green: GitHub mails the owner every red run (owner decision
+    # 2026-12-05). A failed step still shows red in the run and its summary.
+    continue-on-error: true
+    timeout-minutes: 90
+    permissions:
+      # Code, branches and drafts are written to DEV_REPO with DEV_PUSH_TOKEN.
+      contents: read
+      actions: read
+    outputs:
+      go: ${{ steps.push.outputs.go }}
+      base: ${{ steps.base.outputs.sha }}
+      base_version: ${{ steps.base.outputs.version }}
+      branch: ${{ steps.push.outputs.branch }}
+    env:
+      TARGET: ${{ inputs.target }}
+      CANARY: ${{ inputs.canary }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Keep main's scripts apart from the code being fixed
+        run: |
+          T="$RUNNER_TEMP/trusted"
+          mkdir -p "$T/installer" "$RUNNER_TEMP/before" "$RUNNER_TEMP/bundles"
+          cp -R scripts "$T/scripts"
+          cp installer/package.json "$T/installer/package.json"
+          (cd "$T" && npm install --no-save --no-package-lock --ignore-scripts typescript@5.9.3 >/dev/null)
+          echo "TRUSTED=$T" >> "$GITHUB_ENV"
+
+      - name: At most MAX_RUNS runs a UTC day
+        id: cap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REFUSED_STEP: "Claude refused the login (not a try)"
+        run: |
+          today=$(date -u +%F)
+          if [ "$CANARY" = true ] && [ "$TARGET" != main ]; then
+            echo "why=A Canary fix goes to main only (target was $TARGET)." >> "$GITHUB_OUTPUT"
+            echo "early=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Each kind has its own count (run-name): drills "(drill)", Canary runs
+          # "(main, canary)", probes "(probe)", and the real fixes all the rest.
+          # A drill or a Canary run never uses up the real fixes of the day.
+          kind=real; max=$MAX_RUNS; idk=""
+          [ "$TARGET" = drill ] && kind=drill
+          [ "$CANARY" = true ] && { kind=canary; max=$MAX_CANARY_RUNS; idk="canary-"; }
+          n=$(gh api "repos/$GH_REPO/actions/workflows/patch-fix.yml/runs?created=>=$today&per_page=100" --jq "[.workflow_runs[] | .display_title | (if endswith(\"(drill)\") then \"drill\" elif endswith(\", canary)\") then \"canary\" elif endswith(\"(probe)\") then \"probe\" else \"real\" end) | select(. == \"$kind\")] | length")
+          # A run whose Claude login was refused is no try (its marker step).
+          refused=0
+          for id in $(gh api "repos/$GH_REPO/actions/workflows/patch-fix.yml/runs?created=>=$today&per_page=100" --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID) | select((.display_title | if endswith(\"(drill)\") then \"drill\" elif endswith(\", canary)\") then \"canary\" elif endswith(\"(probe)\") then \"probe\" else \"real\" end) == \"$kind\") | .id"); do
+            r=$(gh api "repos/$GH_REPO/actions/runs/$id/jobs" --jq "[.jobs[].steps[]? | select(.name == \"$REFUSED_STEP\" and .conclusion == \"success\")] | length") || r=0
+            [ "$r" = 0 ] || refused=$((refused + 1))
+          done
+          n=$((n - refused))
+          echo "Runs of this kind ($kind) today, this one included, refused logins left out ($refused): $n"
+          if [ "$n" -gt "$max" ]; then
+            echo "why=The machine already tried $max times today (UTC)." >> "$GITHUB_OUTPUT"
+            echo "id=cap-$idk$today" >> "$GITHUB_OUTPUT"
+            # live: the fix already on main needs no Claude call, so it may still run.
+            [ "$TARGET" = live ] || echo "early=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: The code to fix
+        id: base
+        if: steps.cap.outputs.early != 'true'
+        continue-on-error: true
+        env:
+          PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+        run: |
+          mkdir -p pf
+          if [ "$TARGET" = live ] || [ "$TARGET" = drill ]; then
+            curl --silent --show-error --fail --location --max-time 30 --retry 3 -o pf/feed.json "$FEED_URL" || rm -f pf/feed.json
+            : > pf/branches.tsv
+            node "$TRUSTED/scripts/patchCheckReport.mjs" --live pf
+            sha=$(awk -F'\t' '$1=="live"{print $2}' pf/branches.tsv)
+            version=$(awk -F'\t' '$1=="live"{print $3}' pf/branches.tsv)
+            if [ "$sha" = 0000000000000000000000000000000000000000 ] || [ -z "$sha" ]; then
+              echo "why=$(head -c 400 pf/live-why.txt 2>/dev/null || echo 'The code of the live version was not found.')" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            sha=$(git rev-parse origin/main)
+            version=$(git show "$sha:package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).version))')
+          fi
+          if [ "$TARGET" = drill ]; then
+            # The drill: break ONE find on purpose, on a branch of its own.
+            git checkout --quiet --detach "$sha"
+            F=src/userplugins/vcTranslate/surfaces/patches.ts
+            [ "$(grep -c 'find: "postTitleRef:",' "$F")" = 1 ] || { echo "why=Drill: the find to break is not in the live code." >> "$GITHUB_OUTPUT"; exit 0; }
+            sed -i 's/find: "postTitleRef:",/find: "postTitleReference:",/' "$F"
+            node scripts/stampBuild.mjs > /dev/null
+            git add "$F" src/userplugins/vcTranslate/buildStamp.ts
+            git -c user.name="Subline patch fix" -c user.email="patch-fix@users.noreply.github.com" commit --quiet -m "DRILL: one find broken on purpose (postTitleRef: to postTitleReference:)"
+            sha=$(git rev-parse HEAD)
+            auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+            echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet --force "https://github.com/$DEV_REPO.git" "HEAD:refs/heads/drill/base-$GITHUB_RUN_ID" \
+              || { echo "why=Drill: GitHub refused the drill's base branch." >> "$GITHUB_OUTPUT"; exit 1; }
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          git checkout --quiet --detach "$sha"
+          echo "Fixing $TARGET: Subline $version at $sha"
+
+      - name: Build it and check the three channels
+        id: before
+        if: steps.base.outputs.sha != '' && !contains(steps.*.outcome, 'failure')
+        continue-on-error: true
+        run: |
+          node installer/scripts/buildMod.mjs > "$RUNNER_TEMP/build.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/build.log"; echo "why=The code to fix did not build." >> "$GITHUB_OUTPUT"; exit 0; }
+          for ch in stable ptb canary; do
+            node --max-old-space-size=4096 "$TRUSTED/scripts/checkPatches.mjs" --vencord installer/build/vencord --channel "$ch" --bundle-dir "$RUNNER_TEMP/bundles/$ch" --json > "$RUNNER_TEMP/before/$ch.json" || true
+          done
+
+      - name: Is a fix due (Stable or PTB fails), and not waiting already
+        id: need
+        if: steps.base.outputs.sha != '' && steps.before.outputs.why == '' && !contains(steps.*.outcome, 'failure')
+        continue-on-error: true
+        env:
+          # The waiting draft is a release of the dev repo.
+          GH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          GH_REPO: ${{ env.DEV_REPO }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set +e
+          canary=(); [ "$CANARY" = true ] && canary=(--canary)
+          node "$TRUSTED/scripts/patchFix.mjs" need --dir "$RUNNER_TEMP/before" --brief "$RUNNER_TEMP/brief.md" --failing "$RUNNER_TEMP/failing.json" --bundles "$RUNNER_TEMP/bundles" --trusted "$TRUSTED" "${canary[@]}"
+          v=$?
+          set -e
+          [ "$v" -le 4 ] || exit 1
+          [ "$v" -eq 0 ] || exit 0
+          # A fix for this same live version may already wait for the owner: when its
+          # code passes on every channel now, there is nothing new to fix (no second mail).
+          if [ "$TARGET" = live ]; then
+            draft=$(gh release list --limit 30 --json tagName,isDraft --jq '[.[] | select(.isDraft and (.tagName | startswith("fix-live-")))][0].tagName // empty')
+            if [ -n "$draft" ] && gh release download "$draft" -p candidate.json -D "$RUNNER_TEMP/waiting" >/dev/null 2>&1; then
+              wbase=$(node -p 'require(process.argv[1]).base' "$RUNNER_TEMP/waiting/candidate.json")
+              wcommit=$(node -p 'require(process.argv[1]).releaseCommit' "$RUNNER_TEMP/waiting/candidate.json")
+              if [ "$wbase" = "$BASE_SHA" ] && git worktree add --detach "$RUNNER_TEMP/waiting/code" "$wcommit" >/dev/null 2>&1 \
+                && (cd "$RUNNER_TEMP/waiting/code" && node installer/scripts/buildMod.mjs >/dev/null 2>&1); then
+                all=1
+                for ch in stable ptb canary; do
+                  node --max-old-space-size=4096 "$TRUSTED/scripts/checkPatches.mjs" --vencord "$RUNNER_TEMP/waiting/code/installer/build/vencord" --channel "$ch" --bundle-dir "$RUNNER_TEMP/bundles/$ch" >/dev/null || all=0
+                done
+                if [ "$all" = 1 ]; then echo "The waiting fix $draft passes on every channel: nothing new to do."; exit 0; fi
+              fi
+            fi
+          fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "brief<<SUBLINE_BRIEF_END"
+            cat "$RUNNER_TEMP/brief.md"
+            echo "SUBLINE_BRIEF_END"
+          } >> "$GITHUB_OUTPUT"
+          node -e 'const f=require(process.argv[1]);const r=f.rows.find(x=>x.channel!=="canary")??f.rows[0];console.log("first="+r.channel+"-"+(r.build??"0"))' "$RUNNER_TEMP/failing.json" >> "$GITHUB_OUTPUT"
+
+      - name: "live: try the fix already on main (no Claude call when it passes)"
+        id: reuse
+        if: env.TARGET == 'live' && steps.need.outputs.go == 'true' && !contains(steps.*.outcome, 'failure')
+        continue-on-error: true
+        run: |
+          # Never fails the run: a reuse that does not pass is undone, and Claude writes the fix.
+          set +e
+          node "$TRUSTED/scripts/patchFix.mjs" reuse --repo . --main origin/main --failing "$RUNNER_TEMP/failing.json"
+          v=$?
+          if [ "$v" -ne 0 ]; then echo "Main has no fix to reuse (exit $v)."; git checkout --quiet -- src/userplugins/vcTranslate installer/scripts/vencordRewrites.mjs; exit 0; fi
+          ok=1
+          { node scripts/stampBuild.mjs && node installer/scripts/buildMod.mjs; } > "$RUNNER_TEMP/reuse-build.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/reuse-build.log"; ok=0; }
+          if [ "$ok" = 1 ]; then
+            for ch in stable ptb canary; do
+              node --max-old-space-size=4096 "$TRUSTED/scripts/checkPatches.mjs" --vencord installer/build/vencord --channel "$ch" --bundle-dir "$RUNNER_TEMP/bundles/$ch" > "$RUNNER_TEMP/reuse-$ch.txt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/reuse-$ch.txt"; ok=0; }
+            done
+          fi
+          if [ "$ok" = 1 ]; then
+            echo "reused=true" >> "$GITHUB_OUTPUT"
+            echo "The fix already on main passes on all three channels: no Claude call." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The fix on main does not pass here: undone, Claude writes the fix." | tee -a "$GITHUB_STEP_SUMMARY"
+            git checkout --quiet -- src/userplugins/vcTranslate installer/scripts/vencordRewrites.mjs
+          fi
+          exit 0
+
+      - name: Write the fix (Claude Code)
+        id: agent
+        if: steps.need.outputs.go == 'true' && steps.reuse.outputs.reused != 'true' && steps.cap.outputs.why == '' && !contains(steps.*.outcome, 'failure')
+        continue-on-error: true
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Started by another workflow (actor github-actions): the action refuses bots unless listed.
+          allowed_bots: github-actions
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.need.outputs.brief }}
+          claude_args: >-
+            --model sonnet
+            --max-turns 60
+            --allowedTools "Read,Grep,Glob,Edit,Bash(node scripts/stampBuild.mjs),Bash(node installer/scripts/buildMod.mjs),Bash(node --max-old-space-size=4096 ${{ env.TRUSTED }}/scripts/checkPatches.mjs:*)"
+
+      - name: Why Claude Code failed (for the mail)
+        id: agentwhy
+        if: always() && steps.agent.outcome == 'failure'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: |
+          why=$(node "$TRUSTED/scripts/patchFix.mjs" claude-why --file "$EXECUTION_FILE")
+          echo "::warning title=Claude Code failed::${why:-no reason found}"
+          if node "$TRUSTED/scripts/patchFix.mjs" claude-refused --file "$EXECUTION_FILE"; then
+            # The login, not the fix: no try (the cap and the patch check's daily retry leave this run out).
+            echo "refused=true" >> "$GITHUB_OUTPUT"
+            why="$why (Claude's login was refused: not counted as one of the day's tries; the patch check tries again 3 hours later.)"
+          fi
+          echo "why=${why:-Claude Code failed; no reason found.}" >> "$GITHUB_OUTPUT"
+
+      - name: Claude refused the login (not a try)
+        # The marker the cap (above) and patch-check.yml's daily retry read
+        # through the jobs API: keep this name (scripts/patchFix.mjs REFUSED_STEP).
+        if: always() && steps.agentwhy.outputs.refused == 'true'
+        run: echo "Claude Code's login was refused. This run is not counted as a try."
+
+      - name: Push the fix branch
+        id: push
+        if: steps.need.outputs.go == 'true' && (steps.reuse.outputs.reused == 'true' || steps.cap.outputs.why == '') && !contains(steps.*.outcome, 'failure')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          FIRST: ${{ steps.need.outputs.first }}
+          REUSED: ${{ steps.reuse.outputs.reused }}
+        run: |
+          # The relay's names for the patches follow a changed find (0.2.15,
+          # patchFix.mjs features); exit 3 is "nothing to follow".
+          node "$TRUSTED/scripts/patchFix.mjs" features --repo . --base HEAD || [ $? -eq 3 ] || exit 1
+          # Only the files a fix may touch are taken; the gate judges what is in them.
+          git add -u -- src/userplugins/vcTranslate installer/scripts/vencordRewrites.mjs relay/src/features.ts
+          git reset --quiet -- src/userplugins/vcTranslate/buildStamp.ts
+          if git diff --cached --quiet; then
+            echo "why=The machine changed no find or match text (it may say why in the run log)." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          how="find/match text"; [ "$REUSED" = true ] && how="find/match text taken from main"
+          git -c user.name="Subline patch fix" -c user.email="patch-fix@users.noreply.github.com" commit --quiet -m "Patch fix ($TARGET): $how for Discord $FIRST"
+          branch="autofix/$TARGET-$FIRST"
+          BRANCH="$branch"
+          # GitHub refuses github.token a NEW branch or tag whose workflow files differ
+          # from main (2026-11-10, run 42777859590): a branch on an older release
+          # always does. DEV_PUSH_TOKEN (Contents + Workflows write) may; without it
+          # the refusal is named, never "see the run log".
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
+          if ! git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet --force "https://github.com/$DEV_REPO.git" "HEAD:refs/heads/$BRANCH" 2> "$RUNNER_TEMP/push.err"; then
+            cat "$RUNNER_TEMP/push.err"
+            if grep -q "without .workflows. permission" "$RUNNER_TEMP/push.err"; then echo "why=GitHub refused to save the branch: its workflow files differ from main, and the run's own token may not write workflow files. Set the secret DEV_PUSH_TOKEN of subline-page/subline-ci (Contents and Workflows: read and write, on surfer05/subline-dev)." >> "$GITHUB_OUTPUT"; else echo "why=GitHub refused the push: $(tail -n 1 "$RUNNER_TEMP/push.err" | cut -c1-200)" >> "$GITHUB_OUTPUT"; fi
+            exit 1
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+      - name: Tell the relay (needs a person)
+        if: always() && steps.push.outputs.go != 'true' && (failure() || contains(steps.*.outcome, 'failure') || (steps.cap.outputs.why != '' && (steps.cap.outputs.early == 'true' || steps.need.outputs.go == 'true')) || steps.base.outputs.why != '' || steps.before.outputs.why != '' || steps.push.outputs.why != '')
+        env:
+          WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
+          WHY: ${{ steps.cap.outputs.why || steps.base.outputs.why || steps.before.outputs.why || steps.agentwhy.outputs.why || steps.push.outputs.why || 'The fix run failed. See the run log.' }}
+          CAP_ID: ${{ steps.cap.outputs.id }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
+          echo "Needs a person: $WHY" >> "$GITHUB_STEP_SUMMARY"
+          failing=()
+          [ -f "$RUNNER_TEMP/failing.json" ] && failing=(--failing "$RUNNER_TEMP/failing.json")
+          # One mail per problem, never per run: the same code, reason and failing
+          # finds (builds left out) make the same id, and the relay mails an id once.
+          EVENT_ID="$CAP_ID"
+          if [ -z "$EVENT_ID" ]; then
+            finds=$(node -e 'try{const f=require(process.argv[1]);console.log((f.rows||[]).map(r=>[r.channel,r.plugin,r.find].join(" ")).sort().join("\n"))}catch{}' "$RUNNER_TEMP/failing.json" 2>/dev/null || true)
+            EVENT_ID="human-$TARGET-$(printf '%s\n' "$BASE_SHA" "$WHY" "$finds" | sha256sum | cut -c1-16)"
+          fi
+          scope=(); [ "$CANARY" = true ] && scope=(--scope canary)
+          node "$TRUSTED/scripts/patchFix.mjs" event --kind human --id "$EVENT_ID" --target "${TARGET/drill/live}" --reason "$WHY" "${failing[@]}" "${scope[@]}" > "$RUNNER_TEMP/event.json"
+          printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @"$RUNNER_TEMP/event.json" "$RELAY_FIX_URL"
+
+  gate:
+    name: Check the fix, then make it ready
+    needs: fix
+    if: needs.fix.outputs.go == 'true'
+    runs-on: ubuntu-24.04
+    # Always green: GitHub mails the owner every red run (owner decision
+    # 2026-12-05). A failed step still shows red in the run and its summary.
+    continue-on-error: true
+    timeout-minutes: 90
+    permissions:
+      # Code, branches and drafts are written to DEV_REPO with DEV_PUSH_TOKEN.
+      contents: read
+    env:
+      TARGET: ${{ inputs.target }}
+      CANARY: ${{ inputs.canary }}
+      BASE: ${{ needs.fix.outputs.base }}
+      BASE_VERSION: ${{ needs.fix.outputs.base_version }}
+      BRANCH: ${{ needs.fix.outputs.branch }}
+    steps:
+      - name: Check out main (the gates come from here, never from the fix)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Tools for the gates and tests
+        run: npm install --no-save --no-package-lock --ignore-scripts --legacy-peer-deps typescript@5.9.3 vitest@4.1.10 >/dev/null
+
+      # Each gate may fail without failing the run: "Tell the relay" mails the
+      # refusal. The steps after a failed gate are skipped.
+      - name: Gate 1, the diff (text only, before anything of the fix runs)
+        id: diff
+        continue-on-error: true
+        run: |
+          mkdir -p gate
+          git fetch --quiet origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || true
+          echo "fix=$(git rev-parse "origin/$BRANCH")" >> "$GITHUB_OUTPUT"
+          node scripts/patchFixGate.mjs diff --repo . --base "$BASE" --head "origin/$BRANCH" --out gate/diff.json
+
+      - name: Build the old code and the fixed code
+        id: build
+        if: ${{ !contains(steps.*.outcome, 'failure') }}
+        continue-on-error: true
+        run: |
+          git worktree add --quiet --detach "$RUNNER_TEMP/old" "$BASE"
+          git worktree add --quiet --detach "$RUNNER_TEMP/new" "origin/$BRANCH"
+          (cd "$RUNNER_TEMP/old" && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/old/build.log"; exit 1; }
+          (cd "$RUNNER_TEMP/new" && node scripts/stampBuild.mjs && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/new/build.log"; exit 1; }
+
+      - name: Gate 2, the bundles (Stable unchanged, parses, all channels pass)
+        id: bundle
+        if: ${{ !contains(steps.*.outcome, 'failure') }}
+        continue-on-error: true
+        run: |
+          node --max-old-space-size=6144 scripts/patchFixGate.mjs bundle --diff gate/diff.json \
+            --base-vencord "$RUNNER_TEMP/old/installer/build/vencord" --head-vencord "$RUNNER_TEMP/new/installer/build/vencord" \
+            --bundle "stable=$RUNNER_TEMP/b/stable" --bundle "ptb=$RUNNER_TEMP/b/ptb" --bundle "canary=$RUNNER_TEMP/b/canary" --out gate/bundle.json
+
+      - name: Gate 3, the plugin tests and the patch tests on the fixed code
+        id: tests
+        if: ${{ !contains(steps.*.outcome, 'failure') }}
+        continue-on-error: true
+        run: |
+          # The same tests on the code before the fix: some plugin tests assume
+          # macOS or Windows, or read Discord's live bundle, and fail on this
+          # Linux runner for the live release too (drill run 43207945079: 6 such
+          # failures refused a good fix). Only a failure NEW with the fix stops
+          # it, as in compat-candidate.yml; each test gets two retries (channelSync
+          # timing flakes).
+          for d in "$RUNNER_TEMP/new" "$RUNNER_TEMP/old"; do
+            cp -R node_modules "$d/node_modules"
+            (cd "$d/src/userplugins/vcTranslate" && ../../../node_modules/.bin/vitest run --retry=2 --reporter=default --reporter=json --outputFile.json="$d/plugin-tests.json" > "$d/plugin-tests.log" 2>&1) || true
+            (cd "$d/installer" && ../node_modules/.bin/vitest run tests/checkPatches.test.ts tests/upstreamPatchFixes.test.ts --retry=2 --reporter=default --reporter=json --outputFile.json="$d/patch-tests.json" > "$d/patch-tests.log" 2>&1) || true
+          done
+          tail -n 15 "$RUNNER_TEMP/new/plugin-tests.log" "$RUNNER_TEMP/new/patch-tests.log"
+          ok=1
+          for t in plugin-tests patch-tests; do
+            [ -s "$RUNNER_TEMP/new/$t.json" ] || { echo "No $t report for the fixed code."; ok=0; continue; }
+            node scripts/compat.mjs test-diff --base "$RUNNER_TEMP/old/$t.json" --head "$RUNNER_TEMP/new/$t.json" || ok=0
+          done
+          [ "$ok" = 1 ]
+
+      - name: "live (or drill): version bump and a draft release (nothing public)"
+        id: candidate
+        if: (env.TARGET == 'live' || env.TARGET == 'drill') && !contains(steps.*.outcome, 'failure')
+        continue-on-error: true
+        env:
+          PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          # The draft release and its tag names: the dev repo.
+          GH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          GH_REPO: ${{ env.DEV_REPO }}
+          FIX_COMMIT: ${{ steps.diff.outputs.fix }}
+        run: |
+          cd "$RUNNER_TEMP/new"
+          git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
+          main_version=$(git show origin/main:package.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).version))')
+          taken="$(git tag -l 'v*' | tr '\n' ' ') $(gh release list --limit 50 --json tagName --jq '.[].tagName' | tr '\n' ' ')"
+          V=$(node "$GITHUB_WORKSPACE/scripts/patchFix.mjs" version --base "$BASE_VERSION" --main "$main_version" --taken "$taken")
+          # The feed version and the add-on version move together (one release, everywhere).
+          node "$GITHUB_WORKSPACE/scripts/compat.mjs" bump --version "$V"
+          node scripts/stampBuild.mjs
+          node "$GITHUB_WORKSPACE/scripts/patchFix.mjs" notes --version "$V" --gate "$GITHUB_WORKSPACE/gate/bundle.json" > "docs/release-notes/v$V.md"
+          git add package.json installer/package.json installer/scripts/webManifest.mjs src/userplugins/vcTranslate/buildStamp.ts "docs/release-notes/v$V.md"
+          git -c user.name="Subline patch fix" -c user.email="patch-fix@users.noreply.github.com" commit --quiet -m "Subline $V: patch fix (release commit)"
+          node installer/scripts/buildMod.mjs > build2.log 2>&1 || { tail -n 30 build2.log; exit 1; }
+          D="$RUNNER_TEMP/draft"
+          node installer/scripts/modRelease.mjs --out "$D"
+          # The browser add-on of the same build: the release carries it and the
+          # publish run uploads it to the Chrome Web Store.
+          (cd installer && node scripts/buildWeb.mjs > ../build-web.log 2>&1) || { tail -n 30 build-web.log; exit 1; }
+          cp "installer/build/web/subline-chromium-$V.zip" "$D/"
+          node "$GITHUB_WORKSPACE/scripts/compat.mjs" release-gate --feed "$D/subline-release.json" --zip "$D/subline-chromium-$V.zip" --version "$V" \
+            --build "$(node -e 'import("./scripts/stampBuild.mjs").then(m => console.log(m.computeStamp().buildId))')"
+          cp "docs/release-notes/v$V.md" "$D/notes.md"
+          id="$([ "$TARGET" = drill ] && echo drill || echo live)-$V-$GITHUB_RUN_ID"
+          node -e 'const fs=require("fs");const [d,...a]=process.argv.slice(1);const k=["id","version","base","baseVersion","fixCommit","releaseCommit","branch"];fs.writeFileSync(d+"/candidate.json",JSON.stringify(Object.fromEntries(k.map((x,i)=>[x,a[i]])),null,2))' \
+            "$D" "$id" "$V" "$BASE" "$BASE_VERSION" "$FIX_COMMIT" "$(git rev-parse HEAD)" "$BRANCH"
+          # GitHub refuses github.token a NEW branch or tag whose workflow files differ
+          # from main (2026-11-10, run 42777859590): a branch on an older release
+          # always does. DEV_PUSH_TOKEN (Contents + Workflows write) may; without it
+          # the refusal is named, never "see the run log".
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
+          if ! git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet --force "https://github.com/$DEV_REPO.git" "HEAD:refs/heads/$BRANCH" 2> "$RUNNER_TEMP/push.err"; then
+            cat "$RUNNER_TEMP/push.err"
+            if grep -q "without .workflows. permission" "$RUNNER_TEMP/push.err"; then echo "why=GitHub refused to save the branch: its workflow files differ from main, and the run's own token may not write workflow files. Set the secret DEV_PUSH_TOKEN of subline-page/subline-ci (Contents and Workflows: read and write, on surfer05/subline-dev)." >> "$GITHUB_OUTPUT"; else echo "why=GitHub refused the push: $(tail -n 1 "$RUNNER_TEMP/push.err" | cut -c1-200)" >> "$GITHUB_OUTPUT"; fi
+            exit 1
+          fi
+          title="Patch fix $V (draft, not public until patch-fix-publish.yml)"
+          [ "$TARGET" = drill ] && title="DRILL: patch fix $V (a test, never published)"
+          gh release create "fix-$id" --draft --target "$(git rev-parse HEAD)" --title "$title" \
+            --notes "Made by patch-fix.yml. Published only by patch-fix-publish.yml (the relay starts it)." "$D"/*
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: "main: the fix goes onto main (restamped)"
+        id: merged
+        if: env.TARGET == 'main' && !contains(steps.*.outcome, 'failure')
+        continue-on-error: true
+        env:
+          PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+        run: |
+          cd "$RUNNER_TEMP/new"
+          git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
+          node scripts/stampBuild.mjs
+          if ! git diff --quiet; then
+            git add src/userplugins/vcTranslate/buildStamp.ts
+            git -c user.name="Subline patch fix" -c user.email="patch-fix@users.noreply.github.com" commit --quiet -m "Restamp after the patch fix"
+          fi
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
+          # Fast-forward only: when main moved meanwhile, the next check starts a new fix.
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet "https://github.com/$DEV_REPO.git" "HEAD:refs/heads/main"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Tell the relay
+        if: always()
+        env:
+          WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
+          OK: ${{ job.status == 'success' && !contains(steps.*.outcome, 'failure') }}
+          CAND_ID: ${{ steps.candidate.outputs.id }}
+          VERSION: ${{ steps.candidate.outputs.version }}
+          COMMIT: ${{ steps.candidate.outputs.commit || steps.merged.outputs.commit }}
+        run: |
+          [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
+          [ "$OK" = true ] || echo "A gate refused the fix, or a check did not finish: see the failed step above. The relay mails it." >> "$GITHUB_STEP_SUMMARY"
+          args=(--target "${TARGET/drill/live}" --base-version "$BASE_VERSION" --branch "$BRANCH")
+          # A Canary run: the relay mails its result only 07:00-24:00 IST.
+          [ "$CANARY" = true ] && args+=(--scope canary)
+          [ -f gate/diff.json ] && args+=(--gate-diff gate/diff.json)
+          [ -f gate/bundle.json ] && args+=(--gate-bundle gate/bundle.json)
+          if [ "$OK" = true ] && { [ "$TARGET" = live ] || [ "$TARGET" = drill ]; }; then
+            node scripts/patchFix.mjs event --kind candidate --id "$CAND_ID" --version "$VERSION" --commit "$COMMIT" "${args[@]}" > event.json
+          elif [ "$OK" = true ]; then
+            node scripts/patchFix.mjs event --kind merged --id "main-$GITHUB_RUN_ID" --commit "$COMMIT" "${args[@]}" > event.json
+          else
+            why=$(node -e 'const fs=require("fs");const p=[];for(const f of ["gate/diff.json","gate/bundle.json"]){try{p.push(...JSON.parse(fs.readFileSync(f,"utf8")).problems)}catch{}}console.log(p.length?"A check refused the fix: "+p.slice(0,5).join("; "):"The checks of the fix did not finish (a build or test failed). See the run log.")')
+            # Once per fix branch and reason, never per run.
+            node scripts/patchFix.mjs event --kind human --id "refused-$TARGET-$(printf '%s\n' "$BRANCH" "$why" | sha256sum | cut -c1-16)" --reason "$why" "${args[@]}" > event.json
+          fi
+          printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"

@@ -1,0 +1,122 @@
+# Boot check (Layer 1 of the never-blank plan, 2026-11-07).
+#
+# Runs the real Discord web app in Chrome for Testing with a Subline add-on
+# loaded, on Stable, PTB and Canary, and says whether Discord starts
+# (scripts/bootCheck.mjs). checkPatches only matches text; this catches the
+# run-time breaks that text matching cannot see (add-on 0.2.9 blanked
+# discord.com on 2026-11-07 while every find matched).
+#
+# A run by hand is a test: it sends no alarm and ends GREEN whatever Discord
+# does. The verdict per channel (pass, FAIL, inconclusive) is in the job
+# summary. A check that could not run (the add-on could not be had or built,
+# or a channel left no report) fails its step with the reason; the run itself
+# always ends green (job-level continue-on-error; owner decision 2026-12-05: GitHub mails
+# every red run). A failed step still shows red in the run.
+#
+# Targets:
+#   ref    an add-on built from this git ref (a tag such as v0.2.9, or main)
+#   store  the add-on the Chrome Web Store serves to users right now
+name: Boot check
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "'store', or a git ref to build (main, v0.2.9, ...)"
+        required: true
+        default: store
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boot-check-${{ inputs.target }}
+  cancel-in-progress: false
+
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    # Always green: GitHub mails the owner every red run (owner decision
+    # 2026-12-05). A failed step still shows red in the run and its summary.
+    continue-on-error: true
+    timeout-minutes: 40
+    env:
+      TARGET: ${{ inputs.target }}
+      STORE_ID: eenbmffpbhjoadmigpnhidcoafmcncaa
+    steps:
+      - name: Check out main (the trusted scripts)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Install puppeteer and Chrome for Testing
+        run: |
+          T="$RUNNER_TEMP/boot"
+          mkdir -p "$T"
+          cp scripts/bootCheck.mjs "$T/"
+          (cd "$T" && npm init -y >/dev/null && npm install --no-save --no-package-lock puppeteer@24.10.0 >/dev/null)
+          echo "BOOT=$T" >> "$GITHUB_ENV"
+
+      - name: Get the add-on
+        run: |
+          A="$RUNNER_TEMP/addon"
+          mkdir -p "$A"
+          if [ "$TARGET" = store ]; then
+            curl -fsSL -o "$RUNNER_TEMP/store.crx" \
+              "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0&acceptformat=crx2,crx3&x=id%3D${STORE_ID}%26uc"
+            (cd "$A" && unzip -q "$RUNNER_TEMP/store.crx" || [ -f manifest.json ])
+            rm -rf "$A/_metadata"
+          else
+            git worktree add --quiet --detach "$RUNNER_TEMP/code" "$(git rev-parse --verify -q "$TARGET^{commit}" || git rev-parse --verify "origin/$TARGET^{commit}")"
+            (cd "$RUNNER_TEMP/code/installer" && node scripts/buildWeb.mjs > "$RUNNER_TEMP/build.log" 2>&1) || { tail -n 40 "$RUNNER_TEMP/build.log"; exit 1; }
+            cp -R "$RUNNER_TEMP/code/installer/build/web/chromium/." "$A/"
+          fi
+          echo "Add-on version: $(node -p 'require(process.argv[1]).version' "$A/manifest.json")"
+          echo "ADDON=$A" >> "$GITHUB_ENV"
+
+      - name: Boot Discord on Stable, PTB and Canary
+        run: |
+          for ch in stable ptb canary; do
+            (cd "$BOOT" && node bootCheck.mjs --addon "$ADDON" --channel "$ch" --json "$RUNNER_TEMP/boot-$ch.json") || true
+          done
+          # The verdicts go to the summary. A FAIL is a result, not a broken run.
+          {
+            echo "## Boot check of $TARGET (a test run: no alarm is sent)"
+            echo ""
+            echo "| Channel | Verdict | Why |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          missing=""
+          for ch in stable ptb canary; do
+            f="$RUNNER_TEMP/boot-$ch.json"
+            if [ -f "$f" ]; then
+              node -e 'const r=require(process.argv[1]);const v={pass:"pass",fail:"FAIL",inconclusive:"inconclusive"}[r.verdict]??String(r.verdict);console.log(`| ${process.argv[2]} | ${v} | ${String(r.why??"").replace(/[|\n]/g," ").slice(0,300)} |`)' "$f" "$ch" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| $ch | no report | the check crashed (see the log) |" >> "$GITHUB_STEP_SUMMARY"
+              missing="$missing $ch"
+            fi
+          done
+          [ -z "$missing" ] || { echo "::error::No boot report for:$missing. The check itself broke."; exit 1; }
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          # The run id, not the target: a branch name holds "/", which an artifact name may not.
+          name: boot-${{ github.run_id }}
+          path: ${{ runner.temp }}/boot-*.json
+          retention-days: 14

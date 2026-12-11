@@ -1,0 +1,302 @@
+# Boot GUARD check (real Discord, real Chrome): proves the add-on's boot guard
+# (installer/scripts/bootGuard.mjs) with scripts/bootGuardCheck.mjs, on Stable,
+# PTB and Canary. A good add-on must be left alone. The same add-on broken on
+# purpose (Discord stays blank) must get one reload WITH Subline, one WITHOUT,
+# then Discord renders without Subline, the pause notice shows, and the trip
+# report is caught on its way to the relay (never sent: no mail). A Discord
+# page made blank on every load by the browser (not by Subline) must get the
+# same two reloads, then "not Subline": nothing held, no report, and the next
+# load runs Subline (owner rule 2026-11-14).
+#
+# The desktop job runs the same proof in the real Discord app for Linux
+# (scripts/desktopGuardCheck.mjs) with the mod built from the same ref; a local
+# stand-in answers for relay.subline.page there (scripts/relayStandIn.mjs).
+#
+# The patches job builds the same ref's mod and runs checkPatches on the
+# three channels (as patch-check.yml does for main and live), so a branch
+# (a Vencord update) is proven before it reaches main.
+#
+# Run by hand (workflow_dispatch). A test: it mails nothing. The verdicts are
+# in the job summary, and a channel that does not PASS fails its job (shown
+# red in the run), so a run that proves nothing never looks proven. The run
+# itself always ends green (job-level continue-on-error; owner decision 2026-12-05: GitHub mails
+# every red run). A failed step still shows red in the run.
+name: Boot guard check (and patches of a ref)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "The git ref to build the add-on from (main, a tag, ...)"
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boot-guard-check-${{ inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+
+jobs:
+  guard:
+    # A by-hand test: the run stays green (GitHub mails every red run); the job's result says pass or fail.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      REF: ${{ inputs.ref }}
+    steps:
+      - name: Check out main (the trusted scripts)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Install puppeteer and Chrome for Testing
+        run: |
+          T="$RUNNER_TEMP/boot"
+          mkdir -p "$T"
+          cp scripts/bootGuardCheck.mjs "$T/"
+          (cd "$T" && npm init -y >/dev/null && npm install --no-save --no-package-lock puppeteer@24.10.0 >/dev/null)
+          echo "BOOT=$T" >> "$GITHUB_ENV"
+
+      - name: Build the add-on
+        run: |
+          A="$RUNNER_TEMP/addon"
+          mkdir -p "$A"
+          git worktree add --quiet --detach "$RUNNER_TEMP/code" "$(git rev-parse --verify -q "$REF^{commit}" || git rev-parse --verify "origin/$REF^{commit}")"
+          (cd "$RUNNER_TEMP/code/installer" && node scripts/buildWeb.mjs > "$RUNNER_TEMP/build.log" 2>&1) || { tail -n 40 "$RUNNER_TEMP/build.log"; exit 1; }
+          cp -R "$RUNNER_TEMP/code/installer/build/web/chromium/." "$A/"
+          echo "Add-on version: $(node -p 'require(process.argv[1]).version' "$A/manifest.json")"
+          echo "ADDON=$A" >> "$GITHUB_ENV"
+
+      - name: Prove the guard on Stable, PTB and Canary
+        run: |
+          for ch in stable ptb canary; do
+            echo "::group::$ch"
+            (cd "$BOOT" && node bootGuardCheck.mjs --addon "$ADDON" --channel "$ch" --json "$RUNNER_TEMP/guard-$ch.json") 2>&1 | tee "$RUNNER_TEMP/guard-$ch.log" || true
+            echo "::endgroup::"
+          done
+          # One annotation per channel (verdict, why, failed steps; or the log's last lines when the
+          # check crashed): annotations are readable through the check-runs API, the summary is not.
+          for ch in stable ptb canary; do
+            node -e '
+              const fs = require("fs"), [ch, f, log] = process.argv.slice(1);
+              const esc = s => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+              let v = "no-report", msg;
+              if (fs.existsSync(f)) {
+                const r = JSON.parse(fs.readFileSync(f, "utf8")), steps = r.steps ?? [];
+                v = r.verdict;
+                const failed = steps.filter(s => !s.ok).map(s => String(s.what).slice(0, 400));
+                msg = `verdict=${v} add-on=${r.addonVersion} steps ok=${steps.length - failed.length}/${steps.length} why=${String(r.why ?? "").slice(0, 1500)}`;
+                if (failed.length && !String(r.why ?? "").startsWith(failed[0])) msg += ` | failed steps: ${failed.join("; ")}`;
+              } else {
+                const t = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").slice(-10).join("\n") : "(no log)";
+                msg = `verdict=no-report (the check crashed); its last lines: ${t.slice(-1500)}`;
+              }
+              console.log(`::${v === "pass" ? "notice" : "error"} title=guard ${ch}::${esc(msg.slice(0, 4000))}`);
+            ' "$ch" "$RUNNER_TEMP/guard-$ch.json" "$RUNNER_TEMP/guard-$ch.log" || echo "::warning title=guard $ch::the annotation could not be made"
+          done
+          {
+            echo "## Boot guard check of $REF (a test run: no mail)"
+            echo ""
+            echo "| Channel | Verdict | Why |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          bad=""
+          for ch in stable ptb canary; do
+            f="$RUNNER_TEMP/guard-$ch.json"
+            if [ -f "$f" ]; then
+              node -e 'const r=require(process.argv[1]);console.log(`| ${process.argv[2]} | ${r.verdict} | ${String(r.why??"").replace(/[|\n]/g," ").slice(0,400)} |`)' "$f" "$ch" >> "$GITHUB_STEP_SUMMARY"
+              v=$(node -p 'require(process.argv[1]).verdict' "$f")
+              [ "$v" = pass ] || bad="$bad $ch:$v"
+            else
+              echo "| $ch | no report | the check crashed (see the log) |" >> "$GITHUB_STEP_SUMMARY"
+              bad="$bad $ch:no-report"
+            fi
+          done
+          [ -z "$bad" ] || { echo "::error::Not proven:$bad"; exit 1; }
+          echo "RESULT: PASS on Stable, PTB and Canary."
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: boot-guard-${{ github.run_id }}
+          path: ${{ runner.temp }}/guard-*.json
+          retention-days: 14
+
+  desktop:
+    # A by-hand test: the run stays green (GitHub mails every red run); the job's result says pass or fail.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      REF: ${{ inputs.ref }}
+    steps:
+      - name: Check out main (the trusted scripts)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Install Xvfb, Discord's libraries and puppeteer (no browser)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgtk-3-0t64 libnss3 libxss1 libasound2t64 libgbm1 libatomic1 libxtst6 >/dev/null
+          T="$RUNNER_TEMP/boot"
+          mkdir -p "$T"
+          cp scripts/bootGuardCheck.mjs scripts/desktopGuardCheck.mjs "$T/"
+          (cd "$T" && npm init -y >/dev/null && PUPPETEER_SKIP_DOWNLOAD=1 npm install --no-save --no-package-lock puppeteer@24.10.0 >/dev/null)
+          echo "BOOT=$T" >> "$GITHUB_ENV"
+
+      - name: Build the desktop mod
+        run: |
+          git worktree add --quiet --detach "$RUNNER_TEMP/code" "$(git rev-parse --verify -q "$REF^{commit}" || git rev-parse --verify "origin/$REF^{commit}")"
+          (cd "$RUNNER_TEMP/code" && node installer/scripts/buildMod.mjs > "$RUNNER_TEMP/build.log" 2>&1) || { tail -n 40 "$RUNNER_TEMP/build.log"; exit 1; }
+          grep -q "var sublineBoot=" "$RUNNER_TEMP/code/installer/build/mod/renderer.js" || { echo "::error::The built renderer.js has no boot guard."; exit 1; }
+          echo "MOD=$RUNNER_TEMP/code/installer/build/mod" >> "$GITHUB_ENV"
+
+      - name: Get Discord for Linux (its bootstrap installs the app on first start)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/discord.tar.gz" "https://discord.com/api/download?platform=linux&format=tar.gz"
+          mkdir -p "$RUNNER_TEMP/dc"
+          tar -xzf "$RUNNER_TEMP/discord.tar.gz" -C "$RUNNER_TEMP/dc"
+          ls -la "$RUNNER_TEMP/dc/Discord"
+          Xvfb :98 -screen 0 1280x800x24 >/dev/null 2>&1 &
+          (DISPLAY=:98 setsid "$RUNNER_TEMP/dc/Discord/discord" --no-sandbox > "$RUNNER_TEMP/bootstrap.log" 2>&1 &)
+          A=""
+          for i in $(seq 1 120); do
+            A=$(find "$HOME" -name app.asar -path '*/resources/*' 2>/dev/null | grep -v "/_temp/\|node_modules" | head -n 1)
+            [ -n "$A" ] && break
+            sleep 2
+          done
+          sleep 15
+          pkill -9 -f "$RUNNER_TEMP/dc/Discord/" || true
+          if [ -z "$A" ]; then
+            echo "::error::Discord's bootstrap installed no app in 4 minutes."
+            tail -n 40 "$RUNNER_TEMP/bootstrap.log"; find "$HOME" -maxdepth 4 -iname '*discord*' | head -n 30; exit 1
+          fi
+          D=$(dirname "$(dirname "$A")")
+          pkill -9 -f "^$D/" || true
+          sleep 2
+          ls -la "$D" "$D/resources"
+          B=$(find "$D" -maxdepth 1 -type f -executable -iname 'discord*' | head -n 1)
+          [ -n "$B" ] || { echo "::error::No Discord binary in $D"; exit 1; }
+          echo "Installed app: $D (binary $B)"
+          echo "DISCORD=$D" >> "$GITHUB_ENV"
+          echo "DISCORD_BIN=$B" >> "$GITHUB_ENV"
+
+      - name: A local stand-in for the relay (nothing reaches the real one)
+        run: |
+          echo "127.0.0.1 relay.subline.page" | sudo tee -a /etc/hosts
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$RUNNER_TEMP/k.pem" -out "$RUNNER_TEMP/c.pem" -days 1 \
+            -subj "/CN=relay.subline.page" -addext "subjectAltName=DNS:relay.subline.page" 2>/dev/null
+          sudo nohup "$(command -v node)" scripts/relayStandIn.mjs "$RUNNER_TEMP/k.pem" "$RUNNER_TEMP/c.pem" "$RUNNER_TEMP/caught.jsonl" > "$RUNNER_TEMP/standin.log" 2>&1 &
+          sleep 2
+          curl -fsSk -X POST https://relay.subline.page/standin-selftest -d '{}' && echo " <- the stand-in answers"
+
+      - name: Prove the guard in desktop Discord
+        run: |
+          mkdir -p "$RUNNER_TEMP/shots"
+          Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
+          export DISPLAY=:99
+          sleep 1
+          (cd "$BOOT" && node desktopGuardCheck.mjs --discord "$DISCORD" --bin "$DISCORD_BIN" --mod "$MOD" --caught "$RUNNER_TEMP/caught.jsonl" --json "$RUNNER_TEMP/guard-desktop.json" --shots "$RUNNER_TEMP/shots") || true
+          f="$RUNNER_TEMP/guard-desktop.json"
+          {
+            echo "## Desktop boot guard check of $REF (Discord for Linux; a test run: no mail)"
+            echo ""
+            if [ -f "$f" ]; then node -e 'const r=require(process.argv[1]);console.log("Verdict: **"+r.verdict+"**. "+r.why)' "$f"; else echo "No report: the check crashed (see the log)."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ -f "$f" ] && [ "$(node -p 'require(process.argv[1]).verdict' "$f")" = pass ] || { echo "::error::Desktop guard not proven."; exit 1; }
+          echo "RESULT: PASS in desktop Discord."
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: boot-guard-desktop-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/guard-desktop.json
+            ${{ runner.temp }}/caught.jsonl
+            ${{ runner.temp }}/shots
+            ${{ runner.temp }}/bootstrap.log
+          retention-days: 14
+
+  patches:
+    # A by-hand test: the run stays green (GitHub mails every red run); the job's result says pass or fail.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      REF: ${{ inputs.ref }}
+    steps:
+      - name: Check out main (the trusted scripts)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Install the patch checker's one dependency
+        run: npm install --no-save --no-package-lock --ignore-scripts typescript@5.9.3
+
+      - name: Build the mod and check its patches on Stable, PTB and Canary
+        run: |
+          git worktree add --quiet --detach "$RUNNER_TEMP/code" "$(git rev-parse --verify -q "$REF^{commit}" || git rev-parse --verify "origin/$REF^{commit}")"
+          (cd "$RUNNER_TEMP/code" && node installer/scripts/buildMod.mjs > "$RUNNER_TEMP/build.log" 2>&1) || { tail -n 40 "$RUNNER_TEMP/build.log"; exit 1; }
+          grep -a "Vencord  \|build id\|plugin  " "$RUNNER_TEMP/build.log" || true
+          bad=""
+          { echo "## Patches of $REF"; echo ""; echo "| Channel | Exit | Last lines |"; echo "|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
+          for ch in stable ptb canary; do
+            set +e
+            node --max-old-space-size=4096 scripts/checkPatches.mjs --vencord "$RUNNER_TEMP/code/installer/build/vencord" --channel "$ch" --json > "$RUNNER_TEMP/p-$ch.json" 2> "$RUNNER_TEMP/p-$ch.err"
+            c=$?
+            set -e
+            echo "$ch: exit $c"
+            tail -n 15 "$RUNNER_TEMP/p-$ch.err"
+            echo "| $ch | $c | $(tail -n 2 "$RUNNER_TEMP/p-$ch.err" | tr '|\n' '  ' | cut -c1-300) |" >> "$GITHUB_STEP_SUMMARY"
+            [ "$c" -eq 0 ] || bad="$bad $ch"
+          done
+          [ -z "$bad" ] || { echo "::error::Patches fail on:$bad"; exit 1; }
+          echo "RESULT: PASS. Every patch matches on Stable, PTB and Canary."
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: patches-${{ github.run_id }}
+          path: ${{ runner.temp }}/p-*.*
+          retention-days: 14

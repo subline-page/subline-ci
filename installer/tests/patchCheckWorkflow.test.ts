@@ -1,5 +1,5 @@
 /**
- * The daily patch check (.github/workflows/patch-check.yml) and its report
+ * The daily patch check (ci/public/workflows/patch-check.yml) and its report
  * script (scripts/patchCheckReport.mjs). The workflow is parsed as YAML and
  * held to what the owner relies on: it runs daily and by hand, checks all
  * three channels with the shipped build, needs no secret, pins every action,
@@ -20,7 +20,7 @@ import { channelResult, ISSUE_TITLE, liveLine, newGroups, NO_CODE_SHA, parseChan
 import { RELEASE_FEED_URL } from "../src/helper/feed";
 
 const ROOT = join(import.meta.dirname, "..", "..");
-const WORKFLOW = join(ROOT, ".github", "workflows", "patch-check.yml");
+const WORKFLOW = join(ROOT, "ci", "public", "workflows", "patch-check.yml");
 
 // js-yaml is not a direct dependency; electron-builder carries it.
 const req = createRequire(import.meta.url);
@@ -64,10 +64,13 @@ describe("the patch check workflow", () => {
         for (const s of steps) expect(String(s.run ?? "")).not.toMatch(/\$\{\{\s*(inputs|github\.event)/);
     });
 
-    it("asks for nothing but reading the code and the old issue, and starting the fix workflow; its one secret goes to the relay step only", () => {
-        expect(wf.permissions).toEqual({ contents: "read", issues: "read", actions: "write" });
+    it("asks for nothing but reading the code and starting the fix workflow; the relay secret goes to the relay step only", () => {
+        expect(wf.permissions).toEqual({ contents: "read", actions: "write" });
         const secrets = [...source.matchAll(/secrets\.([A-Z_]+)/g)].map(m => m[1]);
-        expect(secrets).toEqual(["WATCH_REPORT_SECRET"]);
+        // DEV_PUSH_TOKEN only checks out the private code (public CI repo, 2026-12-11).
+        expect(secrets).toEqual(["DEV_PUSH_TOKEN", "WATCH_REPORT_SECRET"]);
+        expect(step("Check out").with.token).toBe("${{ secrets.DEV_PUSH_TOKEN }}");
+        for (const s of steps.filter(x => x.name !== "Check out")) expect(JSON.stringify(s)).not.toContain("DEV_PUSH_TOKEN");
         const relay = step("Report to the relay");
         expect(relay.env.WATCH_REPORT_SECRET).toBe("${{ secrets.WATCH_REPORT_SECRET }}");
         for (const s of steps.filter(x => x !== relay)) expect(JSON.stringify(s)).not.toContain("WATCH_REPORT_SECRET");
@@ -144,8 +147,9 @@ describe("the patch check workflow", () => {
     it("opens, writes and closes no issue; keeps the last report in the Actions cache; the run always ends green", () => {
         // Each of these mails the owner: none is left.
         for (const verb of ["create", "edit", "close", "comment", "reopen"]) expect(runs).not.toContain(`gh issue ${verb}`);
-        // The old issue is read once, only when there is no record yet (a cache miss).
-        expect(runs.match(new RegExp(`title="${ISSUE_TITLE}"`, "g"))).toHaveLength(1);
+        // The public repo's issues are never read: anyone can open one there.
+        expect(runs).not.toContain("gh issue");
+        expect(runs).not.toContain(ISSUE_TITLE);
         const restore = step("Restore the last report (what the relay was already told)");
         expect(restore.uses).toMatch(/^actions\/cache\/restore@[0-9a-f]{40}$/);
         expect(restore.with).toEqual({ path: ".patch-check-record/seen.md", key: "patch-check-seen-${{ github.run_id }}-${{ github.run_attempt }}", "restore-keys": "patch-check-seen-" });
@@ -157,8 +161,8 @@ describe("the patch check workflow", () => {
         const report = String(step("Write the report").run);
         expect(step("Write the report").env.RESTORED).toBe("${{ steps.seen.outputs.cache-matched-key }}");
         expect(report).toContain("cp .patch-check-record/seen.md patch-check/seen.md");
-        expect(report.indexOf("gh issue view")).toBeGreaterThan(report.indexOf('if [ -n "$RESTORED" ]'));
-        expect(report.indexOf("gh issue view")).toBeLessThan(report.indexOf("node scripts/patchCheckReport.mjs"));
+        expect(report.indexOf("cp .patch-check-record/seen.md")).toBeGreaterThan(report.indexOf('if [ -n "$RESTORED" ]'));
+        expect(report.indexOf("cp .patch-check-record/seen.md")).toBeLessThan(report.indexOf("node scripts/patchCheckReport.mjs"));
         for (const m of ["0) state=clean", "3) state=known", "4) state=new", "*) state=error"]) expect(report).toContain(m);
         // The next run's "seen": this report, or empty after a clean run; a report that could not be made keeps the last record.
         const record = step("Keep this report for the next run");

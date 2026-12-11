@@ -1,0 +1,441 @@
+# Does every Vencord patch Subline ships still apply to Discord's current web
+# code, on Stable, PTB and Canary, for main AND "live": the code of the
+# version the update feed serves now, the code users run?
+#
+# Discord changes its web code at any time. When a patch stops matching,
+# Vencord only logs a warning on the user's machine and the feature vanishes
+# for everyone. This job runs scripts/checkPatches.mjs against Discord's public
+# web bundle (no login) daily, and at once when the relay's build watch sees a
+# new Discord build (workflow_dispatch with inputs dispatch_id and channels;
+# relay/src/watch.ts sends exactly those two). PTB and Canary get Discord's
+# changes first, so a failure there is the early warning for Stable.
+#
+# Each branch is built and checked on its own: a git worktree per branch,
+# that branch's buildMod.mjs, then this checkout's checkPatches.mjs on that
+# build. A branch that does not build counts as "check could not run" on each
+# channel. "live" is the commit tagged v<version> here for the version the
+# feed's manifest names (scripts/publish-release.sh pushes that tag), and only
+# when its build id is the feed's: otherwise live counts as "check could not
+# run", with the reason. So when a new release goes live, the next run checks
+# it, and alarms about the old one clear by themselves. (Before 2026-11-03 this
+# checked hand-made release-* branches, and 0.2.9 had none.)
+#
+# NO ISSUE (owner decision 2026-12-05: GitHub sends the owner no mail). The
+# report goes to the job summary and to the relay (its owner page). Until
+# 2026-12-05 an issue "Discord patch check failing" held it; that issue is no
+# longer opened, written or closed (a create or a close mails the owner).
+#
+# NEW OR KNOWN. A failure is new when the failing set, per (branch, channel):
+# each failing (plugin, find), or "check could not run", holds something the
+# last run's report did not. The report ends with a signature of that set (an
+# HTML comment); patchCheckReport.mjs compares it with the last report
+# (--seen) and decides, and this file only acts on its exit code. The last
+# report is kept in the Actions cache (key patch-check-seen-<run>, the newest
+# restored); an empty one after a clean run. No cache yet (the first run, or
+# none for 7 days): the open issue's text, if one is left from before, else
+# nothing, and everything counts as new. A new failure starts the fixes below.
+#
+# STILL FAILING (2026-12-10). A failure that stays "known" gets a new fix
+# attempt once a UTC day per target (and a new compat candidate for live),
+# until it is fixed: on 2026-12-08 every fix try was stopped (Claude's login
+# refused, then the day's cap), every later check found the same failure
+# "known", and nothing was tried again while the break reached Stable (runs
+# 48208913910 to 48505327489: "Start a fix" skipped). The record of today's
+# tries is GitHub's own list of today's patch-fix.yml (compat-candidate.yml)
+# runs; a run whose Claude login was refused is no try (its step "Claude
+# refused the login (not a try)"), so the next check 3 h later tries again.
+# Failing groups carried from the last report count, so a relay run that
+# checks Canary alone still retries a known Stable break. A break that
+# spreads to a channel it did not fail on is NEW, and starts a fix at once.
+#
+# EMAILS. Every run POSTs its results to the relay (/v1/watch/report, Bearer
+# WATCH_REPORT_SECRET); the relay's mail gate (relay/src/mailGate.ts) mails
+# the owner only when real users are affected, and shows everything on the
+# owner page. The run always ends GREEN (job-level continue-on-error: GitHub
+# mails every red run). A relay that could not be told, or whose own timer is
+# stale (its answer carries the timer's age), fails its step with an ::error
+# line and the summary says so, but the run stays green: the relay's owner
+# page then shows no fresh result (its 26 h no-result row).
+#
+# ACTIONS BUDGET (private repo on GitHub Free: 2,000 min/month; each run is
+# billed rounded up to the whole minute). Measured 2026-10-15: one branch x 3
+# channels, 68 to 87 s per run. Estimates from that: about 15 s of setup, about
+# 75 s per branch for all three channels, about 55 s for two, 40 s for one.
+# Always two branches (main and live):
+#   daily run: 165 s, billed 3 min x 30 = 90 min/month; vencord-watch.yml:
+#   120 min/month. The relay (watch.ts) checks a channel at most every
+#   CHECK_GAP_MS (PTB 30 min, Canary 2 h) and caps each UTC day. Expected,
+#   a normal day: about 6 checks of 2 or 3 min, about 450 min/month.
+#   Worst case, every cap reached every day: 6 Stable checks (2 min) + 6 PTB
+#   checks (3 min) + 12 Canary checks (2 min) = 54 min a day, 1,620 + 90 +
+#   120 = about 1,830 min/month.
+#
+# A new failure on Stable or PTB (live or main) also starts patch-fix.yml (a
+# fix for live publishes itself once every check passed, relay/src/fixes.ts); a
+# NEW failure on main's Canary alone starts patch-fix.yml for main with
+# canary=true (the fix lands on main, rides the next release; owner decision
+# 2026-11-24; at most 2 a UTC day, counted in patch-fix.yml);
+# a new failure on live, on any channel, also starts compat-candidate.yml (the
+# live release on the newest Vencord). Every run starts live-boot.yml for its channels (real Discord with
+# the live add-on), so a new Discord build is boot-checked without polling.
+#
+# Runs in the public repo subline-page/subline-ci on the code of the private
+# dev repo (DEV_REPO, read with DEV_PUSH_TOKEN). Uses GITHUB_TOKEN (actions:
+# write only to start patch-fix.yml,
+# compat-candidate.yml and live-boot.yml) and one secret, WATCH_REPORT_SECRET, given
+# only to the relay step and never printed. Actions are pinned to full commit
+# SHAs. Inputs reach scripts through env only, never pasted into a script.
+# The workflow file that runs is the one on main (schedule and dispatch).
+
+name: Discord patch check
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+    inputs:
+      dispatch_id:
+        description: "Set by the relay's build watch (32 hex). Leave empty when running by hand."
+        type: string
+        required: false
+        default: ""
+      channels:
+        description: "Channels to check, comma separated: stable, ptb, canary."
+        type: string
+        required: false
+        default: "stable,ptb,canary"
+
+permissions:
+  contents: read
+  # Only to start patch-fix.yml (workflow_dispatch) for a new Stable or PTB failure.
+  actions: write
+
+concurrency:
+  group: patch-check
+  cancel-in-progress: false
+
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+
+jobs:
+  check:
+    name: Patch check (main and release-* branches)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # The run always ends green (GitHub mails every red run); a failed step
+    # still shows red in the run, and the summary says what it means.
+    continue-on-error: true
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          # Every branch, so each release-* branch can get its own worktree
+          # without credentials kept on disk.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          # buildMod.mjs imports TypeScript directly (type stripping, Node 22.18+).
+          node-version: "22"
+
+      - name: Install TypeScript for the check
+        # checkPatches.mjs resolves `typescript` from installer/. Node's lookup
+        # walks up to the repo root, so this one package is all it needs from
+        # the installer (no Electron download). Same version as installer/pnpm-lock.yaml.
+        run: npm install --no-save --no-package-lock --ignore-scripts typescript@5.9.3
+
+      - name: Choose the channels
+        id: channels
+        env:
+          CHANNELS_INPUT: ${{ inputs.channels || 'stable,ptb,canary' }}
+        run: |
+          list=$(node scripts/patchCheckReport.mjs --channels "$CHANNELS_INPUT")
+          echo "Channels: $list"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+      - name: List main and the live release
+        env:
+          # installer/src/helper/feed.ts RELEASE_FEED_URL (held equal by
+          # installer/tests/patchCheckWorkflow.test.ts): what every helper reads.
+          FEED_URL: https://github.com/subline-page/subline/releases/latest/download/subline-release.json
+        run: |
+          mkdir -p patch-check
+          git for-each-ref --format='%(refname:lstrip=3)%09%(objectname)' refs/remotes/origin/main > patch-check/branches.tsv
+          # No feed: live is reported as "check could not run", with the reason.
+          curl --silent --show-error --fail --location --max-time 30 --retry 3 -o patch-check/feed.json "$FEED_URL" || rm -f patch-check/feed.json
+          node scripts/patchCheckReport.mjs --live patch-check
+          cat patch-check/branches.tsv
+
+      - name: Build and check each branch
+        env:
+          CHANNELS: ${{ steps.channels.outputs.list }}
+        run: |
+          # The commit, never origin/<name>: "live" is a tag. A live whose code
+          # was not found (NO_CODE_SHA, all zeros) is not built: its reason
+          # becomes the "check could not run" text.
+          node scripts/patchCheckReport.mjs --list-branches patch-check > patch-check/to-check.tsv
+          # fd 3, so a build step that reads stdin cannot eat the list.
+          while IFS=$'\t' read -r b sha <&3; do
+            wt=".patch-check-wt/$b"
+            out="patch-check/$b"
+            mkdir -p "$out"
+            echo "::group::Build $b"
+            set +e
+            if [ "$sha" = 0000000000000000000000000000000000000000 ]; then
+              cat patch-check/live-why.txt > "$out/build.log" 2>&1
+              false
+            else
+              git worktree add --detach "$wt" "$sha" > "$out/build.log" 2>&1 && (cd "$wt" && node installer/scripts/buildMod.mjs) >> "$out/build.log" 2>&1
+            fi
+            built=$?
+            set -e
+            cat "$out/build.log"
+            echo "::endgroup::"
+            if [ "$built" -eq 0 ]; then
+              for ch in $CHANNELS; do
+                set +e
+                node --max-old-space-size=4096 scripts/checkPatches.mjs --vencord "$wt/installer/build/vencord" --channel "$ch" --json > "$out/$ch.json" 2> "$out/$ch.err"
+                echo $? > "$out/$ch.code"
+                set -e
+                echo "$b $ch: exit $(cat "$out/$ch.code")"
+              done
+            else
+              echo "::error title=Branch did not build::$b did not build, so its patches could not be checked."
+              for ch in $CHANNELS; do
+                { if [ "$sha" = 0000000000000000000000000000000000000000 ]; then echo "The code of the live release was not found:"; else echo "The branch did not build. Last lines of the build:"; fi; tail -n 5 "$out/build.log"; } > "$out/$ch.err"
+                echo 2 > "$out/$ch.code"
+              done
+            fi
+            # Each build is a full Vencord checkout; free the disk before the next.
+            [ ! -d "$wt" ] || git worktree remove --force "$wt" || rm -rf "$wt"
+          done 3< patch-check/to-check.tsv
+
+      - name: Restore the last report (what the relay was already told)
+        id: seen
+        if: always()
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .patch-check-record/seen.md
+          key: patch-check-seen-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: patch-check-seen-
+
+      - name: Write the report
+        id: report
+        if: always()
+        env:
+          CHANNELS: ${{ steps.channels.outputs.list }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESTORED: ${{ steps.seen.outputs.cache-matched-key }}
+        run: |
+          mkdir -p patch-check
+          set +e
+          read=0
+          : > patch-check/seen.md
+          # No record yet: everything is new. (This public repo's issues are
+          # never read: anyone can open one.)
+          if [ -n "$RESTORED" ]; then
+            cp .patch-check-record/seen.md patch-check/seen.md; read=$?
+          fi
+          if [ "$read" -eq 0 ]; then
+            node scripts/patchCheckReport.mjs --dir patch-check --channels "$CHANNELS" --seen patch-check/seen.md --out patch-check/report.md --new-out patch-check/new-groups.txt --failing-out patch-check/failing-groups.txt
+            code=$?
+          else
+            echo "::error title=Record not read::Could not read the last report (exit $read), so this run cannot tell a new failure from a known one."
+            code=1
+          fi
+          set -e
+          case "$code" in
+            0) state=clean ;;
+            3) state=known ;;
+            4) state=new ;;
+            *) state=error ;;
+          esac
+          [ ! -s patch-check/report.md ] || cat patch-check/report.md >> "$GITHUB_STEP_SUMMARY"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+      - name: Keep this report for the next run
+        # The next run's "seen": this report when something fails, empty when
+        # all pass. A report that could not be made keeps the last record.
+        id: record
+        if: always() && (steps.report.outputs.state == 'known' || steps.report.outputs.state == 'new' || steps.report.outputs.state == 'clean')
+        env:
+          STATE: ${{ steps.report.outputs.state }}
+        run: |
+          mkdir -p .patch-check-record
+          if [ "$STATE" = clean ]; then : > .patch-check-record/seen.md; else cp patch-check/report.md .patch-check-record/seen.md; fi
+
+      - name: Save the record
+        if: always() && steps.record.outcome == 'success'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .patch-check-record/seen.md
+          key: patch-check-seen-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Start a fix for a new Stable or PTB failure
+        # patch-fix.yml writes the fix and checks it; a live fix that passes
+        # every check publishes itself (the relay starts patch-fix-publish.yml,
+        # owner decision 2026-12-10). A NEW failure on main's Canary alone
+        # starts a fix for main only (canary=true): no live draft; when PTB or
+        # Stable gets the change, the live fix reuses it.
+        id: start
+        if: always() && steps.report.outputs.state == 'new'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANNELS: ${{ steps.channels.outputs.list }}
+        run: |
+          started=""
+          for t in $(node scripts/patchFix.mjs targets --dir patch-check --channels "$CHANNELS" --canary-new patch-check/new-groups.txt); do
+            started="$started $t"
+            if [ "$t" = main-canary ]; then
+              gh workflow run patch-fix.yml -f target=main -f canary=true || echo "::warning title=Fix not started::patch-fix.yml did not start for main (Canary)."
+            else
+              gh workflow run patch-fix.yml -f target="$t" || echo "::warning title=Fix not started::patch-fix.yml did not start for $t."
+            fi
+          done
+          echo "started=$started" >> "$GITHUB_OUTPUT"
+
+      - name: Start a fix again for a failure still failing (once a UTC day per target)
+        # See STILL FAILING above. Targets the step above started are left out.
+        # Today's runs that could not be read: nothing starts (never a storm);
+        # the next check decides again. patch-fix.yml's cap still holds.
+        if: always() && (steps.report.outputs.state == 'known' || steps.report.outputs.state == 'new')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STARTED: ${{ steps.start.outputs.started }}
+          REFUSED_STEP: "Claude refused the login (not a try)"
+        run: |
+          today=$(date -u +%F)
+          gh api "repos/$GH_REPO/actions/workflows/patch-fix.yml/runs?created=>=$today&per_page=100" --jq '[.workflow_runs[] | {id, title: .display_title, createdAt: .created_at}]' > patch-check/fix-runs.json \
+            || { echo "::warning title=Retry not decided::Today's fix runs could not be read; the next patch check decides again."; exit 0; }
+          : > patch-check/fix-refused.txt
+          for id in $(jq -r '.[].id' patch-check/fix-runs.json); do
+            n=$(gh api "repos/$GH_REPO/actions/runs/$id/jobs" --jq "[.jobs[].steps[]? | select(.name == \"$REFUSED_STEP\" and .conclusion == \"success\")] | length") || n=0
+            [ "$n" = 0 ] || echo "$id" >> patch-check/fix-refused.txt
+          done
+          for t in $(node scripts/patchFix.mjs retry --failing patch-check/failing-groups.txt --runs patch-check/fix-runs.json --refused patch-check/fix-refused.txt --started "$STARTED"); do
+            echo "No fix tried today for a failure that still fails: a new one for $t." | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$t" = main-canary ]; then
+              gh workflow run patch-fix.yml -f target=main -f canary=true || echo "::warning title=Fix not started::patch-fix.yml did not start for main (Canary)."
+            else
+              gh workflow run patch-fix.yml -f target="$t" || echo "::warning title=Fix not started::patch-fix.yml did not start for $t."
+            fi
+          done
+
+      - name: Start a Vencord update candidate for a new live failure
+        # compat-candidate.yml rebuilds the live release on the newest Vencord
+        # (nothing else). It ends quietly when the live pin is the newest.
+        id: candidate
+        if: always() && steps.report.outputs.state == 'new'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANNELS: ${{ steps.channels.outputs.list }}
+        run: |
+          # Any channel: a live failure even on Canary alone may need a newer Vencord.
+          if node scripts/patchFix.mjs targets --dir patch-check --channels "$CHANNELS" --any-channel | grep -qx live; then
+            gh workflow run compat-candidate.yml -f reason=patch-fail || echo "::warning title=Candidate not started::compat-candidate.yml did not start."
+            echo "started=live" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Start a Vencord update candidate again for a live failure still failing (once a UTC day)
+        # See STILL FAILING above: one compat candidate a UTC day while live
+        # still fails on any channel (upstream Vencord may have the fix by now:
+        # f63ad3e, v1.15.22, fixed the 2026-12-08 break a day later).
+        if: always() && (steps.report.outputs.state == 'known' || steps.report.outputs.state == 'new')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STARTED: ${{ steps.candidate.outputs.started }}
+        run: |
+          today=$(date -u +%F)
+          gh api "repos/$GH_REPO/actions/workflows/compat-candidate.yml/runs?created=>=$today&per_page=100" --jq '[.workflow_runs[] | {id, title: .display_title, createdAt: .created_at}]' > patch-check/compat-runs.json \
+            || { echo "::warning title=Retry not decided::Today's candidate runs could not be read; the next patch check decides again."; exit 0; }
+          if node scripts/patchFix.mjs retry --compat --failing patch-check/failing-groups.txt --runs patch-check/compat-runs.json --started "$STARTED" | grep -qx live; then
+            echo "Live still fails, and no candidate today yet: a new one." | tee -a "$GITHUB_STEP_SUMMARY"
+            gh workflow run compat-candidate.yml -f reason=patch-fail || echo "::warning title=Candidate not started::compat-candidate.yml did not start."
+          fi
+
+      - name: Boot check the live Subline on these channels
+        # live-boot.yml: real Discord with the live add-on, on the channels this
+        # run checked (the relay started it for a new Discord build). At most
+        # MAX_LIVE_BOOT runs a UTC day without Stable; Stable always (the
+        # relay caps Stable at 6 a day). Not from this file's daily run:
+        # live-boot.yml has its own daily run as the backstop.
+        if: always() && github.event_name == 'workflow_dispatch' && steps.channels.outputs.list != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANNELS: ${{ steps.channels.outputs.list }}
+          MAX_LIVE_BOOT: "8"
+        run: |
+          today=$(date -u +%F)
+          n=$(gh api "repos/$GH_REPO/actions/workflows/live-boot.yml/runs?created=>=$today&per_page=100" --jq '[.workflow_runs[] | select(.event == "workflow_dispatch")] | length' || echo 0)
+          case " $CHANNELS " in *" stable "*) stable=1 ;; *) stable=0 ;; esac
+          # Canary alone: no boot run (Actions minutes, 2026-11-24). Canary is an early
+          # warning; live-boot.yml's daily run still boots Discord on Canary.
+          if [ "$(echo $CHANNELS)" = canary ]; then echo "Canary only: the daily live boot run covers it."; exit 0; fi
+          if [ "$stable" = 0 ] && [ "$n" -ge "$MAX_LIVE_BOOT" ]; then echo "Live boot checks today: $n, the cap. The daily run covers the rest."; exit 0; fi
+          gh workflow run live-boot.yml -f channels="$(echo $CHANNELS | tr ' ' ',')" || echo "::warning title=Boot check not started::live-boot.yml did not start."
+
+      - name: Report to the relay
+        # Always, so the relay hears about failures and runs that could not
+        # check. The secret goes to curl on stdin (-H @-): never in argv, never
+        # echoed. curl retries a 5xx or a timeout; the relay drops a repeat of
+        # the same run and attempt.
+        id: relay
+        if: always()
+        env:
+          WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
+          DISPATCH_ID: ${{ inputs.dispatch_id }}
+          CHANNELS: ${{ steps.channels.outputs.list }}
+          RELAY_REPORT_URL: https://relay.subline.page/v1/watch/report
+        run: |
+          if [ -z "$WATCH_REPORT_SECRET" ]; then
+            echo "::warning title=No relay secret::The repo secret WATCH_REPORT_SECRET is not set, so the relay got no result. Its 26 h no-result alarm will fire."
+            exit 0
+          fi
+          node scripts/patchCheckReport.mjs --dir patch-check --channels "$CHANNELS" --relay-payload patch-check/relay.json
+          set +e
+          printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @patch-check/relay.json -o patch-check/relay-answer.json "$RELAY_REPORT_URL"
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            echo "::error title=Relay report failed::Posting the results to the relay failed (curl exit $code). The relay's alarms and owner page miss this run."
+            echo "The relay was NOT told (curl exit $code): its owner page misses this run." >> "$GITHUB_STEP_SUMMARY"
+            cat patch-check/relay-answer.json 2>/dev/null || true
+            exit 1
+          fi
+          node scripts/patchCheckReport.mjs --relay-answer patch-check/relay-answer.json || {
+            echo "::error title=Relay timer stale::The relay took the report but its build watch timer is not running. See the line above."
+            echo "The relay's own timer is stale: its build watch is not running (see the Report to the relay step)." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          echo "told=true" >> "$GITHUB_OUTPUT"
+
+      - name: Fail the step only when the relay was not told
+        # A new failure (or a report that could not be made) that the relay took
+        # is on the owner page (and mailed when real users are affected): the
+        # step is green. Not told: the step fails with an ::error line; the run
+        # stays green (job-level continue-on-error, owner decision 2026-12-05).
+        if: always() && (steps.report.outputs.state == 'new' || steps.report.outputs.state == 'error')
+        env:
+          STATE: ${{ steps.report.outputs.state }}
+          TOLD: ${{ steps.relay.outputs.told }}
+        run: |
+          if [ "$STATE" = new ]; then msg="A Subline patch newly fails to apply (or its check newly cannot run). See the report above."; else msg="The report could not be made. See the Write the report step."; fi
+          if [ "$TOLD" = true ]; then echo "$msg The relay was told: it is on the owner page." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          echo "$msg The relay was NOT told: the owner has not seen it." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::error::$msg The relay was NOT told."
+          exit 1

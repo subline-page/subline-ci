@@ -309,7 +309,7 @@ describe("decide, the command the workflow runs", () => {
 });
 
 describe("the workflow", () => {
-    const yml = readFileSync(join(ROOT, ".github/workflows/vencord-watch.yml"), "utf8");
+    const yml = readFileSync(join(ROOT, "ci/public/workflows/vencord-watch.yml"), "utf8");
     // js-yaml is not a direct dependency; electron-builder carries it.
     const req = createRequire(import.meta.url);
     const yaml = createRequire(req.resolve("electron-builder"))("js-yaml") as { load: (s: string) => any; };
@@ -324,7 +324,11 @@ describe("the workflow", () => {
 
     it("runs twice a day; each secret only in its steps; actions pinned; no inputs in scripts", () => {
         expect((wf.on ?? wf[true as any]).schedule[0].cron).toBe("47 2,14 * * *");
-        expect(yml).not.toMatch(/secrets\.(?!WATCH_REPORT_SECRET|CLAUDE_CODE_OAUTH_TOKEN)/);
+        // DEV_PUSH_TOKEN reads the private dev repo (public CI repo, 2026-12-11), never in the Claude step.
+        expect(yml).not.toMatch(/secrets\.(?!WATCH_REPORT_SECRET|CLAUDE_CODE_OAUTH_TOKEN|DEV_PUSH_TOKEN)/);
+        const withDev = steps.filter(s => JSON.stringify(s).includes("secrets.DEV_PUSH_TOKEN"));
+        expect(withDev.map(s => s.id === "compat" ? "compat" : s.name)).toEqual(["Check out", "Replay: the Vencord pin of subline_ref", "compat"]);
+        expect(JSON.stringify(steps.filter(s => String(s.uses ?? "").startsWith("anthropics/")))).not.toContain("DEV_PUSH_TOKEN");
         const withSecret = steps.filter(s => JSON.stringify(s).includes("secrets.WATCH_REPORT_SECRET"));
         expect(withSecret.map(s => s.name)).toEqual([urgentMail, giveUpMail, failedMail]);
         for (const s of withSecret) expect(s.run).toContain("printf 'authorization: Bearer %s\\n' \"$WATCH_REPORT_SECRET\" | curl");
@@ -354,14 +358,14 @@ describe("the workflow", () => {
     it("collect, judge, then decide: the answer reaches decide through env, and decide maps its exit codes", () => {
         expect(names.indexOf("Compare")).toBeLessThan(names.indexOf("Judge each new commit (Claude Code, read-only)"));
         const c = String(step("Compare").run);
-        expect(c.indexOf("gh issue view")).toBeLessThan(c.indexOf("node scripts/vencordWatch.mjs collect --dir judge --seen seen.md"));
+        expect(c.indexOf("cp .vencord-watch-record/seen.md seen.md")).toBeLessThan(c.indexOf("node scripts/vencordWatch.mjs collect --dir judge --seen seen.md"));
         expect(c).toContain('node scripts/vencordWatch.mjs collect --dir judge --shas "$JUDGE_SHAS"');
         // An unreadable record is "could not run", never "nothing seen" (that would re-judge and mail).
         expect(c).toMatch(/else[\s\S]*code=2/);
-        // The record comes from the Actions cache; the old issue only when there is none yet.
+        // The record comes from the Actions cache only: the public repo's issues are never read (anyone can open one).
         expect(step("Compare").env.RESTORED).toBe("${{ steps.seen.outputs.cache-matched-key }}");
         expect(c).toContain("cp .vencord-watch-record/seen.md seen.md");
-        expect(c.indexOf("gh issue view")).toBeGreaterThan(c.indexOf('if [ -n "$RESTORED" ]'));
+        expect(c).not.toContain("gh issue");
         const restore = byId("seen");
         expect(restore.uses).toMatch(/^actions\/cache\/restore@[0-9a-f]{40}$/);
         expect(restore.with).toEqual({ path: ".vencord-watch-record/seen.md", key: "vencord-watch-seen-${{ github.run_id }}-${{ github.run_attempt }}", "restore-keys": "vencord-watch-seen-" });
@@ -389,7 +393,7 @@ describe("the workflow", () => {
         // Each of these mails the owner: none is left. The run always ends green.
         for (const verb of ["create", "edit", "close", "comment", "reopen"]) expect(yml).not.toContain(`gh issue ${verb}`);
         expect(wf.jobs.watch["continue-on-error"]).toBe(true);
-        expect(wf.permissions.issues).toBe("read");
+        expect(wf.permissions.issues).toBeUndefined();
         for (const n of [urgentMail, giveUpMail, keep]) {
             expect(step(n)["continue-on-error"], n).toBeUndefined();
             expect(String(step(n).if), n).not.toMatch(/always\(\)/);
@@ -423,7 +427,7 @@ describe("the workflow", () => {
 
     it("never starts a candidate while the next release is being prepared (2026-11-17, the machine 0.2.12)", () => {
         const run = String(byId("compat").run);
-        const at = run.indexOf('node scripts/compat.mjs prepared --live "$V" --urgent urgent.json --tag "$tag" --repo "$GH_REPO"');
+        const at = run.indexOf('node scripts/compat.mjs prepared --live "$V" --urgent urgent.json --tag "$tag" --repo "$DEV_REPO"');
         expect(at).toBeGreaterThan(run.indexOf("urgent-plan"));
         expect(at).toBeLessThan(run.indexOf('if [ "$DRY_RUN" = true ]'));
         expect(at).toBeLessThan(run.indexOf("compat-candidate.yml/runs"));

@@ -1,0 +1,45 @@
+# Proves DEV_PUSH_TOKEN (on surfer05/subline-dev) can do what the candidate and patch-fix runs need:
+# push a NEW branch whose workflow files differ from main. The branch is
+# deleted at once. Run by hand (workflow_dispatch) after the token changes.
+name: push-token-check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # Always green: GitHub mails the owner every red run (owner decision
+    # 2026-12-05). A failed step still shows red in the run and its summary.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+      - name: Push a branch with a changed workflow file, then delete it
+        env:
+          PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+        run: |
+          if [ -z "$PUSH_TOKEN" ]; then echo "RESULT: DEV_PUSH_TOKEN is empty"; exit 1; fi
+          git config user.name "subline-bot"; git config user.email "bot@subline.page"
+          # A new workflow file (outside the sparse work tree, hence --sparse).
+          W=".github/workflows/push-token-check-${GITHUB_RUN_ID}.yml"
+          mkdir -p .github/workflows && echo "# push-token-check ${GITHUB_RUN_ID}" > "$W"
+          git add --sparse "$W" && git commit -qm "push-token-check [skip ci]"
+          B="verify/push-token-${GITHUB_RUN_ID}"
+          URL="https://x-access-token:${PUSH_TOKEN}@github.com/${DEV_REPO}.git"
+          if git push -q "$URL" "HEAD:refs/heads/$B" 2>err.txt; then
+            git push -q "$URL" --delete "$B" || echo "note: test branch $B not deleted"
+            echo "RESULT: PASS. The token can push a branch with changed workflow files."
+          else
+            sed "s/${PUSH_TOKEN}/***/g" err.txt
+            echo "RESULT: FAIL. GitHub refused the push (see above)."; exit 1
+          fi

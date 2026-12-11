@@ -1,0 +1,48 @@
+# GitHub turns off every scheduled workflow of a PUBLIC repo after 60 days
+# without repository activity (a commit). This repo changes only when the owner
+# runs sync-subline-ci.sh, so its schedules (patch check, host watch, live boot,
+# Vencord watch) could stop silently. Once a week: when the newest commit on
+# main is 45 days old or older, one empty commit (authored Subline) keeps them
+# on. Nothing else is written. The relay stays the alarm: a stopped patch check
+# raises "No patch check result" after 26 hours.
+#
+# The only workflow here with contents: write, and only on this public repo
+# (github.token); it never touches the dev repo. Always green (job-level
+# continue-on-error; GitHub mails the owner every red run).
+
+name: Keep the schedules on
+
+on:
+  schedule:
+    - cron: "29 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      # This public repo itself; the token stays only for the one push below.
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: An empty commit when main had none for 45 days
+        run: |
+          last=$(git log -1 --format=%ct)
+          age=$(( ($(date +%s) - last) / 86400 ))
+          echo "The newest commit on main is $age days old." | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$age" -lt 45 ]; then echo "Nothing to do (under 45 days)." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          git -c user.name=Subline -c user.email=180828089+subline-page@users.noreply.github.com \
+            commit --allow-empty --quiet -m "Keep the scheduled checks on (GitHub stops them after 60 days without a commit)"
+          git push --quiet origin HEAD:main
+          echo "Pushed one empty commit: the schedules stay on." | tee -a "$GITHUB_STEP_SUMMARY"
