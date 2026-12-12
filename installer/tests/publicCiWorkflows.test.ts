@@ -23,7 +23,7 @@ const SPARSE = "git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.
 describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
     it("holds every check and auto-fix workflow, and none of them is left in .github/workflows", () => {
         expect(files).toEqual(["boot-check.yml", "boot-guard-check.yml", "compat-candidate.yml", "discord-host-watch.yml", "discord-update-first-start.yml",
-            "keepalive.yml", "live-boot.yml", "patch-check.yml", "patch-fix-publish.yml", "patch-fix.yml", "push-token-check.yml", "secrets-check.yml", "vencord-watch.yml"]);
+            "keepalive.yml", "live-boot.yml", "patch-check.yml", "patch-fix-publish.yml", "patch-fix.yml", "push-token-check.yml", "secrets-check.yml", "store-upload.yml", "vencord-watch.yml"]);
         const priv = readdirSync(join(ROOT, ".github", "workflows"));
         for (const f of files) expect(priv, f).not.toContain(f);
     });

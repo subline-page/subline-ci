@@ -1,0 +1,48 @@
+# Uploads one released add-on zip to the Chrome Web Store and submits it for
+# review (scripts/cwsPublish.mjs, the same step patch-fix-publish.yml runs).
+# For a full release made with scripts/publish-release.sh, which has no store
+# step: dispatch with the version, nothing else to do by hand.
+# The zip comes from the public release subline-page/subline v<version>.
+# Never prints a secret; the run stays green, the RESULT line says what happened.
+name: store-upload
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Subline version whose add-on zip goes to the store, e.g. 0.2.15"
+        required: true
+permissions:
+  contents: read
+jobs:
+  upload:
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      STORE_ID: eenbmffpbhjoadmigpnhidcoafmcncaa
+    steps:
+      # This public repo itself: scripts/cwsPublish.mjs needs only Node.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The add-on zip from the release
+        run: |
+          case "$VERSION" in [0-9]*.[0-9]*.[0-9]*) ;; *) echo "RESULT: FAIL. Not a version: $VERSION"; exit 1;; esac
+          curl -sSfL -o "$RUNNER_TEMP/addon.zip" "https://github.com/subline-page/subline/releases/download/v$VERSION/subline-chromium-$VERSION.zip" \
+            || { echo "RESULT: FAIL. No subline-chromium-$VERSION.zip on release v$VERSION."; exit 1; }
+          unzip -p "$RUNNER_TEMP/addon.zip" manifest.json | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const v=JSON.parse(d).version;if(v!==process.env.VERSION){console.log("RESULT: FAIL. The zip is version "+v);process.exit(1)}console.log("zip is version "+v)})'
+      - name: Upload and submit
+        env:
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+        run: |
+          node scripts/cwsPublish.mjs --zip "$RUNNER_TEMP/addon.zip" --version "$VERSION" --item "$STORE_ID" --out cws.json || true
+          [ -s cws.json ] || { echo "RESULT: FAIL. The upload step wrote no result."; exit 1; }
+          state=$(node -p 'require("./cws.json").state')
+          echo "RESULT: $state. $(node -p 'require("./cws.json").line')"
+          [ "$state" = submitted ]
