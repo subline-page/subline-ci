@@ -23,6 +23,7 @@ export declare const NOTICES_POP_FIXED: string;
 export declare const UPSTREAM_PATCH_FIXES: { file: string; what: string; from: string; to: string }[];
 export type UpstreamPatchFix = { file: string; what: string; from: string; to: string };
 export declare function upstreamHasFix(source: string, fix: UpstreamPatchFix): boolean;
+export declare function applyUpstreamFix(fix: UpstreamPatchFix, source: string, onSkip?: (fix: UpstreamPatchFix) => void): string;
 export declare function fixUpstreamPatches(file: string, source: string, onSkip?: (fix: UpstreamPatchFix) => void): string;
 export declare const PLATFORM_BLOCK_ANCHOR: string;
 export declare const MAC_CORE_FUNCTION: string;

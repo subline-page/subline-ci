@@ -736,12 +736,14 @@ export function upstreamHasFix(source, fix) {
  */
 export function fixUpstreamPatches(file, source, onSkip = () => { }) {
     let out = source;
-    for (const fix of UPSTREAM_PATCH_FIXES) {
-        if (fix.file !== file) continue;
-        if (upstreamHasFix(out, fix)) { onSkip(fix); continue; }
-        out = rewriteExactlyOnce(out, fix.from, fix.to, { file, what: fix.what });
-    }
+    for (const fix of UPSTREAM_PATCH_FIXES) if (fix.file === file) out = applyUpstreamFix(fix, out, onSkip);
     return out;
+}
+
+/** One UPSTREAM_PATCH_FIXES entry on its file's source (what fixUpstreamPatches does per entry). */
+export function applyUpstreamFix(fix, source, onSkip = () => { }) {
+    if (upstreamHasFix(source, fix)) { onSkip(fix); return source; }
+    return rewriteExactlyOnce(source, fix.from, fix.to, { file: fix.file, what: fix.what });
 }
 
 /** Upstream's start of patcher.ts: find Discord's archive beside our stub and point Electron at it. */

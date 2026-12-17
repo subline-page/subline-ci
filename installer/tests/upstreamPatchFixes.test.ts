@@ -12,23 +12,43 @@ import { describe, expect, it } from "vitest";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 
-import { BADGES_OFF_PATH_ANCHOR, BADGES_OFF_PATH_REMOVED, CHAT_BUTTONS_FIND_ANCHOR, CHAT_BUTTONS_FIND_FIXED, fixUpstreamPatches, UPSTREAM_PATCH_FIXES, upstreamHasFix } from "../scripts/vencordRewrites.mjs";
+import {
+    applyUpstreamFix, BADGES_OFF_PATH_ANCHOR, BADGES_OFF_PATH_REMOVED, CHAT_BUTTONS_FIND_ANCHOR, CHAT_BUTTONS_FIND_FIXED,
+    fixUpstreamPatches, NOTICES_POP_ANCHOR, NOTICES_POP_FIXED, UPSTREAM_PATCH_FIXES, upstreamHasFix
+} from "../scripts/vencordRewrites.mjs";
+
+/**
+ * Each test below applies only the entry it is about (applyUpstreamFix), so a
+ * new entry (a machine fix for another Vencord patch, in the same file or
+ * not) never fails a test written for an older one.
+ */
+const fixNamed = (what: RegExp) => {
+    const hits = UPSTREAM_PATCH_FIXES.filter(f => what.test(f.what));
+    expect(hits).toHaveLength(1);
+    return hits[0]!;
+};
 
 describe("fixUpstreamPatches", () => {
-    it("fixes Notices.tsx, chatButtons.ts and badges/index.tsx on Vencord main a846785", () => {
-        expect(UPSTREAM_PATCH_FIXES.map(f => f.file)).toEqual(["src/api/Notices.tsx", "src/plugins/_api/chatButtons.ts", "src/plugins/_api/badges/index.tsx"]);
+    it("has the fixes for Notices.tsx, chatButtons.ts and badges/index.tsx on Vencord main a846785 (more may be added)", () => {
+        expect(UPSTREAM_PATCH_FIXES).toEqual(expect.arrayContaining([
+            { file: "src/api/Notices.tsx", what: "Notices dismissNotice and popNotice", from: NOTICES_POP_ANCHOR, to: NOTICES_POP_FIXED },
+            { file: "src/plugins/_api/chatButtons.ts", what: "ChatInputButtonAPI find (upstream f63ad3e)", from: CHAT_BUTTONS_FIND_ANCHOR, to: CHAT_BUTTONS_FIND_FIXED },
+            { file: "src/plugins/_api/badges/index.tsx", what: "BadgeAPI's badge-discovery OFF replacement (removed upstream; gone from Discord 692354)", from: BADGES_OFF_PATH_ANCHOR, to: BADGES_OFF_PATH_REMOVED }
+        ]));
     });
+    const CHAT = () => fixNamed(/^ChatInputButtonAPI find \(upstream f63ad3e\)$/);
+    const OFF = () => fixNamed(/badge-discovery OFF replacement/);
 
     const badges = join(__dirname, "..", "build", "vencord", "src", "plugins", "_api", "badges", "index.tsx");
     it.runIf(existsSync(badges))("badges: drops only the discovery-OFF replacement (Discord 692354), keeps the ON path", () => {
         const src = readFileSync(badges, "utf8");
         if (!src.includes("discovery OFF")) return; // a checkout already rewritten by a build
-        const out = fixUpstreamPatches("src/plugins/_api/badges/index.tsx", src);
+        const out = applyUpstreamFix(OFF(), src);
         expect(out).not.toContain("forceOpen:");
         expect(out).toContain("fallbackIconSrc:");
         expect(out).toContain("href:(\\i)\\.link");
         expect(src.length - out.length).toBe(BADGES_OFF_PATH_ANCHOR.length - BADGES_OFF_PATH_REMOVED.length);
-        expect(fixUpstreamPatches("src/plugins/_api/badges/index.tsx", out)).toBe(out); // already done: a no-op
+        expect(applyUpstreamFix(OFF(), out)).toBe(out); // already done: a no-op
     });
 
     /** Upstream's file at a846785, the lines the fix touches (src/plugins/_api/chatButtons.ts). */
@@ -42,28 +62,28 @@ describe("fixUpstreamPatches", () => {
     ].join("\n");
 
     it("chat bar buttons: finds '\"appLauncher\")' (upstream f63ad3e), the match left as it is", () => {
-        const out = fixUpstreamPatches("src/plugins/_api/chatButtons.ts", CHAT_BUTTONS);
+        const out = applyUpstreamFix(CHAT(), CHAT_BUTTONS);
         expect(out).toContain(CHAT_BUTTONS_FIND_FIXED);
         expect(out).not.toContain('"sticker")');
         expect(out.split("\n")[4]).toBe(CHAT_BUTTONS.split("\n")[4]);
     });
 
     it("chat bar buttons: a pin that already has the fix (Vencord 1.15.22, upstream f63ad3e) is left as it is, and the skip is named", () => {
-        const fixed = fixUpstreamPatches("src/plugins/_api/chatButtons.ts", CHAT_BUTTONS);
+        const fixed = applyUpstreamFix(CHAT(), CHAT_BUTTONS);
         const skipped: string[] = [];
-        expect(fixUpstreamPatches("src/plugins/_api/chatButtons.ts", fixed, f => skipped.push(f.what))).toBe(fixed);
+        expect(applyUpstreamFix(CHAT(), fixed, f => skipped.push(f.what))).toBe(fixed);
         expect(skipped).toEqual(["ChatInputButtonAPI find (upstream f63ad3e)"]);
     });
 
     it("chat bar buttons: the build still stops, with the cause, when the anchor is gone and the fix is NOT there", () => {
         const moved = CHAT_BUTTONS.replace(CHAT_BUTTONS_FIND_ANCHOR, "            find: '\"emoji\")',\n");
         const skipped: string[] = [];
-        expect(() => fixUpstreamPatches("src/plugins/_api/chatButtons.ts", moved, f => skipped.push(f.what)))
+        expect(() => applyUpstreamFix(CHAT(), moved, f => skipped.push(f.what)))
             .toThrow(/Cannot rewrite src\/plugins\/_api\/chatButtons.ts: expected exactly one ChatInputButtonAPI find \(upstream f63ad3e\), found 0/);
         expect(skipped).toEqual([]);
         // Two anchors (ambiguous) still stop it too, fix text present or not.
-        expect(() => fixUpstreamPatches("src/plugins/_api/chatButtons.ts", CHAT_BUTTONS + CHAT_BUTTONS)).toThrow(/found 2/);
-        expect(() => fixUpstreamPatches("src/plugins/_api/chatButtons.ts", CHAT_BUTTONS + CHAT_BUTTONS_FIND_FIXED)).not.toThrow();
+        expect(() => applyUpstreamFix(CHAT(), CHAT_BUTTONS + CHAT_BUTTONS)).toThrow(/found 2/);
+        expect(() => applyUpstreamFix(CHAT(), CHAT_BUTTONS + CHAT_BUTTONS_FIND_FIXED)).not.toThrow();
     });
 
     it("upstreamHasFix: only anchor gone AND fixed text present; an empty `to` never proves it", () => {
@@ -88,28 +108,28 @@ describe("fixUpstreamPatches", () => {
     const BADGES_1_15_22 = BADGES_A846785.replace(BADGES_OFF_PATH_ANCHOR, BADGES_OFF_PATH_REMOVED);
 
     it("badges: removes the OFF replacement on a846785 and keeps the ON path; on 1.15.22 (already removed) a named no-op", () => {
-        const out = fixUpstreamPatches("src/plugins/_api/badges/index.tsx", BADGES_A846785);
+        const out = applyUpstreamFix(OFF(), BADGES_A846785);
         expect(out).toBe(BADGES_1_15_22);
         expect(out).not.toContain("forceOpen:");
         expect(out).toContain("fallbackIconSrc:");
         const skipped: string[] = [];
-        expect(fixUpstreamPatches("src/plugins/_api/badges/index.tsx", BADGES_1_15_22, f => skipped.push(f.what))).toBe(BADGES_1_15_22);
+        expect(applyUpstreamFix(OFF(), BADGES_1_15_22, f => skipped.push(f.what))).toBe(BADGES_1_15_22);
         expect(skipped).toHaveLength(1);
         // The OFF block changed upstream (not removed): neither text there, the build stops.
         const changed = BADGES_A846785.replace("forceOpen:.{0,40}?", "forceOpen:.{0,60}?");
-        expect(() => fixUpstreamPatches("src/plugins/_api/badges/index.tsx", changed)).toThrow(/badge-discovery OFF replacement.*found 0/);
+        expect(() => applyUpstreamFix(OFF(), changed)).toThrow(/badge-discovery OFF replacement.*found 0/);
     });
 
     const pinned = join(__dirname, "..", "build", "vencord", "src", "plugins", "_api", "chatButtons.ts");
     it.runIf(existsSync(pinned))("chat bar buttons: the anchor is in the pinned checkout exactly once", () => {
         const src = readFileSync(pinned, "utf8");
         if (src.includes("appLauncher")) return; // a checkout already rewritten by a build
-        expect(() => fixUpstreamPatches("src/plugins/_api/chatButtons.ts", src)).not.toThrow();
+        expect(() => applyUpstreamFix(CHAT(), src)).not.toThrow();
     });
 
     it("leaves every other file as it is", () => {
         const source = "match: /(?<=!1(?:;|}))\\i=null;/g,\n";
-        expect(fixUpstreamPatches("src/plugins/_api/notices.ts", source)).toBe(source);
-        expect(fixUpstreamPatches("src/plugins/_core/settings.tsx", source)).toBe(source);
+        expect(fixUpstreamPatches("src/plugins/_api/noFixForThisFile.ts", source)).toBe(source);
+        expect(fixUpstreamPatches("src/plugins/_core/noFixForThisFile.tsx", source)).toBe(source);
     });
 });
