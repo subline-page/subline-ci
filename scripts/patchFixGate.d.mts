@@ -13,6 +13,7 @@ export function blankLiterals(ts: any, text: string, fileName: string): { printe
 export function upstreamArray(ts: any, sf: any): any;
 export function judgeLiterals(ts: any, base: string, head: string, fileName: string): Judged;
 export function judgeRewrites(ts: any, base: string, head: string): Judged;
+export function constantText(ts: any, node: any): string | null;
 export function diffGate(ts: any, repo: string, base: string, head: string): { ok: boolean; problems: string[]; changes: LiteralChange[]; upstreamFiles: string[] };
 export function shape(v: unknown): unknown;
 export function skeleton(patch: any): string;

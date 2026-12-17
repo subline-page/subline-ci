@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -122,6 +122,121 @@ describe("judgeRewrites", () => {
         expect(judgeRewrites(ts, REWRITES, REWRITES.replace("../", "").replace("src/plugins/_api/notices.ts", "src/plugins/../main.ts")).ok).toBe(false);
         expect(judgeRewrites(ts, REWRITES, REWRITES.replace('what: "NoticesAPI"', "what: `${process.env.X}`")).ok).toBe(false);
         expect(judgeRewrites(ts, REWRITES, REWRITES.replace('what: "NoticesAPI",', 'what: "NoticesAPI", extra: "1",')).ok).toBe(false);
+    });
+});
+
+/** The shape vencordRewrites.mjs really has: each anchor in a named constant above the list. */
+const NAMED = `
+import x from "y";
+export const KEEP_ANCHOR = "used by code";
+/** Upstream's text. */
+export const N_FROM = [
+    "a",
+    ""
+].join("\\n");
+export const N_TO = \`b
+\`;
+export const P_FROM = \`find: "old",\`;
+export const P_TO = \`find: "new",\`;
+export const UPSTREAM_PATCH_FIXES = [
+    { file: "src/api/Notices.tsx", what: "Notices", from: N_FROM, to: N_TO },
+    { file: "src/plugins/_api/badges/index.tsx", what: "Badges", from: P_FROM, to: P_TO }
+];
+export function fixUpstreamPatches(file, source) { return source.replace(KEEP_ANCHOR, ""); }
+`;
+const withNew = (consts: string, entry: string, text = NAMED) =>
+    text.replace("export const UPSTREAM_PATCH_FIXES = [\n", `${consts}\nexport const UPSTREAM_PATCH_FIXES = [\n    ${entry},\n`);
+const NEW_ENTRY = `{ file: "src/plugins/_api/chatButtons.ts", what: "Chat", from: C_FROM, to: C_TO }`;
+const NEW_CONSTS = "export const C_FROM = `find: '\"sticker\")',\n`;\nexport const C_TO = [\"            find: '\\\"appLauncher\\\")',\", \"\"].join(\"\\n\");";
+
+describe("judgeRewrites: plain-text constants only the list uses", () => {
+    it("passes the list unchanged (no changes) and resolves every entry", () => {
+        const r = judgeRewrites(ts, NAMED, NAMED);
+        expect(r.ok).toBe(true);
+        expect(r.changes).toEqual([]);
+        expect(r.files).toEqual(["src/api/Notices.tsx", "src/plugins/_api/badges/index.tsx"]);
+    });
+    it("passes a new entry with new constants (template and [...].join(\"\\n\")), reporting their texts", () => {
+        const r = judgeRewrites(ts, NAMED, withNew(NEW_CONSTS, NEW_ENTRY));
+        expect(r.problem).toBe(null);
+        expect(r.ok).toBe(true);
+        expect(r.changes).toHaveLength(1);
+        expect(r.changes[0]).toMatchObject({ what: "Chat", target: "src/plugins/_api/chatButtons.ts", old: "find: '\"sticker\")',\n", new: "            find: '\"appLauncher\")',\n" });
+    });
+    it("passes a changed constant that only a plugin entry uses", () => {
+        const r = judgeRewrites(ts, NAMED, NAMED.replace('export const P_TO = `find: "new",`;', 'export const P_TO = `// Canary 1 moved it\nfind: "newer",`;'));
+        expect(r.ok).toBe(true);
+        expect(r.changes).toEqual([expect.objectContaining({ what: "Badges", new: '// Canary 1 moved it\nfind: "newer",' })]);
+    });
+    it("passes a plain-text entry beside named ones, and an entry naming a constant the code also uses (unchanged)", () => {
+        expect(judgeRewrites(ts, NAMED, withNew("", `{ file: "src/plugins/a/b.ts", what: "A", from: "p", to: \`q\` }`)).ok).toBe(true);
+        expect(judgeRewrites(ts, NAMED, withNew("", `{ file: "src/plugins/a/b.ts", what: "A", from: KEEP_ANCHOR, to: "q" }`)).ok).toBe(true);
+    });
+    it("refuses a changed constant that code outside the list also uses", () => {
+        const base = NAMED.replace('return source.replace(KEEP_ANCHOR, "");', 'return source.replace(KEEP_ANCHOR, P_TO);');
+        const r = judgeRewrites(ts, base, base.replace('export const P_TO = `find: "new",`;', 'export const P_TO = `find: "newer",`;'));
+        expect(r.ok).toBe(false);
+        expect(r.problem).toMatch(/changes more than UPSTREAM_PATCH_FIXES/);
+        // Shadowed or not: a use of the name anywhere outside the list counts.
+        const shadow = NAMED.replace("export function fixUpstreamPatches(file, source) {", "export function fixUpstreamPatches(file, source, P_TO) {");
+        expect(judgeRewrites(ts, shadow, shadow.replace('export const P_TO = `find: "new",`;', 'export const P_TO = `find: "newer",`;')).ok).toBe(false);
+        expect(judgeRewrites(ts, NAMED, NAMED.replace('export const KEEP_ANCHOR = "used by code";', 'export const KEEP_ANCHOR = "other";')).ok).toBe(false);
+    });
+    it("refuses a changed constant of an entry outside Vencord's plugins (src/api/Notices.tsx), and dropping that entry", () => {
+        const r = judgeRewrites(ts, NAMED, NAMED.replace("export const N_TO = `b\n`;", "export const N_TO = `c\n`;"));
+        expect(r.ok).toBe(false);
+        expect(r.problem).toMatch(/src\/api\/Notices.tsx is not a Vencord plugin file/);
+        const dropped = NAMED.replace('    { file: "src/api/Notices.tsx", what: "Notices", from: N_FROM, to: N_TO },\n', "").replace(/export const N_FROM[\s\S]*?export const N_TO = `b\n`;\n/, "");
+        expect(judgeRewrites(ts, NAMED, dropped).problem).toMatch(/src\/api\/Notices.tsx is not a Vencord plugin file/);
+    });
+    it("refuses a constant whose value is not plain text", () => {
+        for (const init of [
+            "`find: ${process.env.X}`", "String(1)", "\"a\" + \"b\"", "[\"a\", \"b\"].join(\",\")", "[\"a\", X].join(\"\\n\")",
+            "[\"a\"].join(\"\\n\").trim()", "require(\"fs\").readFileSync(\"x\", \"utf8\")", "KEEP_ANCHOR"
+        ]) {
+            const r = judgeRewrites(ts, NAMED, withNew(`export const C_FROM = ${init};\nexport const C_TO = "t";`, NEW_ENTRY));
+            expect(r.ok, init).toBe(false);
+        }
+        expect(judgeRewrites(ts, NAMED, withNew("export let C_FROM = `a`;\nexport const C_TO = `t`;", NEW_ENTRY)).ok).toBe(false);
+        expect(judgeRewrites(ts, NAMED, withNew("export const C_FROM = `a`, C_TO = `t`;", NEW_ENTRY)).ok).toBe(false);
+    });
+    it("refuses other code changed beside a good new entry", () => {
+        const head = withNew(NEW_CONSTS, NEW_ENTRY).replace('return source.replace(KEEP_ANCHOR, "");', 'return source.replace(KEEP_ANCHOR, "x");');
+        expect(judgeRewrites(ts, NAMED, head).problem).toMatch(/changes more than UPSTREAM_PATCH_FIXES/);
+        expect(judgeRewrites(ts, NAMED, withNew(NEW_CONSTS + "\nexport const EXTRA = `unused`;", NEW_ENTRY)).ok).toBe(false);
+        expect(judgeRewrites(ts, NAMED, withNew(NEW_CONSTS + "\nglobalThis.x = 1;", NEW_ENTRY)).ok).toBe(false);
+    });
+    it("refuses a constant declared below the list, an unknown name, and a name declared twice", () => {
+        const below = withNew("", NEW_ENTRY).replace("export function fixUpstreamPatches", `${NEW_CONSTS}\nexport function fixUpstreamPatches`);
+        expect(judgeRewrites(ts, NAMED, below).ok).toBe(false);
+        expect(judgeRewrites(ts, NAMED, withNew("", NEW_ENTRY)).ok).toBe(false);
+        expect(judgeRewrites(ts, NAMED, withNew(NEW_CONSTS + "\nexport const P_TO = `again`;", NEW_ENTRY)).problem).toMatch(/declared twice/);
+        expect(judgeRewrites(ts, NAMED, withNew(NEW_CONSTS.replace("C_FROM", "x"), NEW_ENTRY.replace("C_FROM", "x"))).problem).toMatch(/declared twice/);
+    });
+
+    it("the real file: the Canary 697926 fix the machine wrote (refused before) passes, and nothing else does", () => {
+        const real = readFileSync(join(import.meta.dirname, "..", "scripts", "vencordRewrites.mjs"), "utf8");
+        const consts = [
+            "export const BADGES_CLOSED_FIND_ANCHOR = `            find: \"badge_directory_closed\",",
+            "            replacement: {",
+            "                match: /(\\\\i\\\\.\\\\i\\\\.getBadges\\\\((\\\\i)\\\\))(?=:\\\\[\\\\],\\\\[\\\\2\\\\]\\\\))/,",
+            "`;",
+            "export const BADGES_CLOSED_FIND_FIXED = `            find: \"customize_your_badges_pressed\",",
+            "            replacement: {",
+            "                match: /(\\\\i\\\\.\\\\i\\\\.getBadges\\\\((\\\\i)\\\\))(?=:\\\\[\\\\],\\\\[\\\\2\\\\]\\\\),\\\\{earnable)/,",
+            "`;"
+        ].join("\n");
+        const entry = `{\n        file: "src/plugins/_api/badges/index.tsx",\n        what: "BadgeAPI badge directory find (Canary 697926)",\n        from: BADGES_CLOSED_FIND_ANCHOR,\n        to: BADGES_CLOSED_FIND_FIXED\n    }`;
+        const head = withNew(consts, entry, real);
+        expect(head).not.toBe(real);
+        const r = judgeRewrites(ts, real, head);
+        expect(r.problem).toBe(null);
+        expect(r.changes).toHaveLength(1);
+        expect(r.changes[0]!.old).toContain('find: "badge_directory_closed",');
+        expect(r.changes[0]!.new).toContain("getBadges\\((\\i)\\))(?=:\\[\\],\\[\\2\\]\\),\\{earnable)/,");
+        expect(judgeRewrites(ts, real, head.replace("export function rewriteExactlyOnce(source, from, to, { file, what }) {", "export function rewriteExactlyOnce(source, from, to, { file, what }) { globalThis.x = 1;")).ok).toBe(false);
+        expect(judgeRewrites(ts, real, real.replace('export const CHAT_BUTTONS_FIND_FIXED = `            find: \'"appLauncher")\',\\n`;', 'export const CHAT_BUTTONS_FIND_FIXED = `            find: \'"appLauncherX")\',\\n`;')).ok).toBe(true);
+        expect(judgeRewrites(ts, real, real.replace('"    return FluxDispatcher.dispatch({ ...notice, type: \\"NOTICE_DISMISS\\" });",', '"    return 1;",')).ok).toBe(false);
     });
 });
 

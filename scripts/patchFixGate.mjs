@@ -17,7 +17,8 @@
  *
  *   diff    git text only. Changed files must be on the allow-list:
  *             src/userplugins/vcTranslate/**.ts(x)  (no tests)
- *             installer/scripts/vencordRewrites.mjs (UPSTREAM_PATCH_FIXES only)
+ *             installer/scripts/vencordRewrites.mjs (UPSTREAM_PATCH_FIXES and
+ *               the plain-text constants only its entries use)
  *           and each changed file, with every `find` / `match` literal blanked
  *           and comments dropped, must print the same as before. A `find`
  *           counts only in an object that also has `replacement`, a `match`
@@ -150,10 +151,130 @@ function plainText(ts, node) {
 }
 
 /**
- * vencordRewrites.mjs: only the UPSTREAM_PATCH_FIXES list may change, and
- * each of its entries must be { file, what, from, to } of plain texts with
- * `file` a Vencord plugin file. What the entries do to Vencord's files is
- * judged later, on the built files (the bundle step).
+ * The text a top-level constant's initializer stands for, when it is plain
+ * text: a string, a template without substitutions, String.raw`...`, or an
+ * array of those joined with "\n" (the shape vencordRewrites.mjs uses for
+ * every anchor). Null for anything else.
+ */
+export function constantText(ts, node) {
+    const plain = plainText(ts, node);
+    if (plain !== null) return plain;
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && ts.isIdentifier(node.expression.name) && node.expression.name.text === "join"
+        && ts.isArrayLiteralExpression(node.expression.expression)
+        && node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === "\n"
+        && !node.questionDotToken && !node.expression.questionDotToken && !node.typeArguments) {
+        const parts = node.expression.expression.elements.map(el => plainText(ts, el));
+        return parts.every(p => p !== null) ? parts.join("\n") : null;
+    }
+    return null;
+}
+
+/**
+ * Top-level `const NAME = <plain text>` / `export const NAME = <plain text>`
+ * statements (one declaration each): name → { stmt, text, start }. Also the
+ * count of every top-level name, to refuse a name declared twice.
+ */
+function textConstants(ts, sf) {
+    const constants = new Map();
+    const declared = new Map();
+    const count = name => declared.set(name, (declared.get(name) ?? 0) + 1);
+    for (const stmt of sf.statements) {
+        if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) if (ts.isIdentifier(d.name)) count(d.name.text);
+            const decls = stmt.declarationList.declarations;
+            const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+            const mods = (ts.getModifiers?.(stmt) ?? stmt.modifiers ?? []).map(m => m.kind);
+            const onlyExport = mods.every(k => k === ts.SyntaxKind.ExportKeyword);
+            if (isConst && onlyExport && decls.length === 1 && ts.isIdentifier(decls[0].name) && !decls[0].type && decls[0].initializer) {
+                const text = constantText(ts, decls[0].initializer);
+                if (text !== null) constants.set(decls[0].name.text, { stmt, text, start: stmt.getStart(sf) });
+            }
+        } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) count(stmt.name.text);
+        else if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+            const c = stmt.importClause;
+            if (c.name) count(c.name.text);
+            if (c.namedBindings && ts.isNamespaceImport(c.namedBindings)) count(c.namedBindings.name.text);
+            if (c.namedBindings && ts.isNamedImports(c.namedBindings)) for (const s of c.namedBindings.elements) count(s.name.text);
+        }
+    }
+    return { constants, declared };
+}
+
+/** Every identifier in the file: name → positions, the declarations' own names left out. */
+function identifierUses(ts, sf) {
+    const uses = new Map();
+    const visit = node => {
+        if (ts.isIdentifier(node)) {
+            const p = node.parent;
+            const isDeclName = p && ts.isVariableDeclaration(p) && p.name === node && p.parent?.parent && ts.isVariableStatement(p.parent.parent) && p.parent.parent.parent === sf;
+            if (!isDeclName) {
+                if (!uses.has(node.text)) uses.set(node.text, []);
+                uses.get(node.text).push(node.getStart(sf));
+            }
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return uses;
+}
+
+/**
+ * The constants of a file that belong to UPSTREAM_PATCH_FIXES alone: plain
+ * text, used at least once inside the list and nowhere else in the file.
+ */
+function entryConstants(ts, sf, arr, constants) {
+    const uses = identifierUses(ts, sf);
+    const own = new Set();
+    for (const name of constants.keys()) {
+        const at = uses.get(name) ?? [];
+        if (at.length > 0 && at.every(pos => pos >= arr.getStart(sf) && pos < arr.end)) own.add(name);
+    }
+    return own;
+}
+
+/**
+ * The UPSTREAM_PATCH_FIXES entries as plain values. An entry is
+ * { file, what, from, to }; each value a plain text or the name of a
+ * top-level plain-text constant (resolved to its text). Returns { entries } or
+ * { problem }.
+ */
+function resolveEntries(ts, sf, arr, constants) {
+    const entries = [];
+    for (const el of arr.elements) {
+        if (!ts.isObjectLiteralExpression(el)) return { problem: "vencordRewrites.mjs: an UPSTREAM_PATCH_FIXES entry is not a plain object" };
+        const e = {};
+        for (const p of el.properties) {
+            const name = ts.isPropertyAssignment(p) ? propName(ts, p) : null;
+            let v = null;
+            if (name) {
+                v = plainText(ts, p.initializer);
+                if (v === null && ts.isIdentifier(p.initializer)) {
+                    const c = constants.get(p.initializer.text);
+                    if (c && c.start < arr.getStart(sf)) v = c.text;
+                }
+            }
+            if (!name || v === null || !["file", "what", "from", "to"].includes(name) || name in e) {
+                return { problem: "vencordRewrites.mjs: an UPSTREAM_PATCH_FIXES entry is not { file, what, from, to } of plain texts (or plain-text constants declared above the list)" };
+            }
+            e[name] = v;
+        }
+        if (Object.keys(e).length !== 4) return { problem: "vencordRewrites.mjs: an UPSTREAM_PATCH_FIXES entry misses a field" };
+        entries.push({ e, el });
+    }
+    return { entries };
+}
+
+const pluginFile = file => /^src\/plugins\/[\w.-]+(\/[\w.-]+)*\.tsx?$/.test(file) && !file.includes("..");
+
+/**
+ * vencordRewrites.mjs: only the UPSTREAM_PATCH_FIXES list and the plain-text
+ * constants that only its entries use may change (the file keeps each anchor
+ * in a named constant above the list). Everything else prints the same. Each
+ * entry must be { file, what, from, to } of plain texts (a constant counts as
+ * its text), and every entry the fix adds, changes or drops must have `file`
+ * a Vencord plugin file. What the entries do to Vencord's files is judged
+ * later, on the built files (the bundle step).
  */
 export function judgeRewrites(ts, base, head) {
     const parse = t => ts.createSourceFile("vencordRewrites.mjs", t, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -161,35 +282,34 @@ export function judgeRewrites(ts, base, head) {
     const aa = upstreamArray(ts, sa), ab = upstreamArray(ts, sb);
     if (!aa || !ab) return { ok: false, problem: "vencordRewrites.mjs: UPSTREAM_PATCH_FIXES not found", changes: [] };
     if ((sb.parseDiagnostics?.length ?? 0) > 0) return { ok: false, problem: "vencordRewrites.mjs: the new text does not parse", changes: [] };
-    const cut = (t, arr) => t.slice(0, arr.getStart()) + "[]" + t.slice(arr.end);
-    const printer = ts.createPrinter({ removeComments: true });
-    if (printer.printFile(parse(cut(base, aa))) !== printer.printFile(parse(cut(head, ab)))) {
-        return { ok: false, problem: "vencordRewrites.mjs: changes more than UPSTREAM_PATCH_FIXES", changes: [] };
+    const ca = textConstants(ts, sa), cb = textConstants(ts, sb);
+    const twice = [...cb.declared].find(([, n]) => n > 1);
+    if (twice) return { ok: false, problem: `vencordRewrites.mjs: ${twice[0]} is declared twice`, changes: [] };
+    const ownA = entryConstants(ts, sa, aa, ca.constants), ownB = entryConstants(ts, sb, ab, cb.constants);
+    // The rest of the file: the list emptied and the list's own constants taken out, then printed without comments.
+    const rest = (t, sf, arr, own, constants) => {
+        const cuts = [[arr.getStart(sf), arr.end, "[]"], ...[...own].map(n => [constants.get(n).start, constants.get(n).stmt.end, ""])];
+        let out = t;
+        for (const [s, e, w] of cuts.sort((x, y) => y[0] - x[0])) out = out.slice(0, s) + w + out.slice(e);
+        return ts.createPrinter({ removeComments: true }).printFile(parse(out));
+    };
+    if (rest(base, sa, aa, ownA, ca.constants) !== rest(head, sb, ab, ownB, cb.constants)) {
+        return { ok: false, problem: "vencordRewrites.mjs: changes more than UPSTREAM_PATCH_FIXES and the plain-text constants only its entries use", changes: [] };
     }
-    const entries = [];
-    for (const el of ab.elements) {
-        if (!ts.isObjectLiteralExpression(el)) return { ok: false, problem: "vencordRewrites.mjs: an UPSTREAM_PATCH_FIXES entry is not a plain object", changes: [] };
-        const e = {};
-        for (const p of el.properties) {
-            const name = ts.isPropertyAssignment(p) ? propName(ts, p) : null;
-            const v = name ? plainText(ts, p.initializer) : null;
-            if (!name || v === null || !["file", "what", "from", "to"].includes(name) || name in e) {
-                return { ok: false, problem: "vencordRewrites.mjs: an UPSTREAM_PATCH_FIXES entry is not { file, what, from, to } of plain texts", changes: [] };
-            }
-            e[name] = v;
-        }
-        if (Object.keys(e).length !== 4) return { ok: false, problem: "vencordRewrites.mjs: an UPSTREAM_PATCH_FIXES entry misses a field", changes: [] };
-        if (!/^src\/plugins\/[\w.-]+(\/[\w.-]+)*\.tsx?$/.test(e.file) || e.file.includes("..")) {
-            return { ok: false, problem: `vencordRewrites.mjs: ${e.file} is not a Vencord plugin file`, changes: [] };
-        }
-        entries.push(e);
+    const ra = resolveEntries(ts, sa, aa, ca.constants);
+    const rb = resolveEntries(ts, sb, ab, cb.constants);
+    if (rb.problem) return { ok: false, problem: rb.problem, changes: [] };
+    const key = e => JSON.stringify([e.file, e.what, e.from, e.to]);
+    const before = new Set((ra.entries ?? []).map(x => key(x.e)));
+    const after = new Set(rb.entries.map(x => key(x.e)));
+    const dropped = (ra.entries ?? []).filter(x => !after.has(key(x.e)));
+    for (const { e } of [...rb.entries.filter(x => !before.has(key(x.e))), ...dropped]) {
+        if (!pluginFile(e.file)) return { ok: false, problem: `vencordRewrites.mjs: ${e.file} is not a Vencord plugin file`, changes: [] };
     }
-    const before = new Set(aa.elements.map(el => el.getText(sa)));
-    const changes = ab.elements.filter(el => !before.has(el.getText(sb))).map((el, i) => {
-        const e = entries[ab.elements.indexOf(el)];
-        return { file: "installer/scripts/vencordRewrites.mjs", line: sb.getLineAndCharacterOfPosition(el.getStart()).line + 1, name: "upstream", what: e.what, target: e.file, old: e.from, new: e.to, n: i };
-    });
-    return { ok: true, problem: null, changes, files: [...new Set(entries.map(e => e.file))] };
+    const changes = rb.entries.filter(x => !before.has(key(x.e))).map(({ e, el }, i) => (
+        { file: "installer/scripts/vencordRewrites.mjs", line: sb.getLineAndCharacterOfPosition(el.getStart(sb)).line + 1, name: "upstream", what: e.what, target: e.file, old: e.from, new: e.to, n: i }
+    ));
+    return { ok: true, problem: null, changes, files: [...new Set(rb.entries.map(x => x.e.file))] };
 }
 
 function git(repo, args) {

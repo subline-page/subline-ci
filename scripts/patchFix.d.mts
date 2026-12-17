@@ -6,6 +6,7 @@ export interface FixGate { name: string; ok: boolean; detail: string }
 export const CHANNELS: string[];
 export function targetsFrom(dir: string, channels: string[], options?: { anyChannel?: boolean; canaryNew?: string[] | null }): string[];
 export function failingRows(dir: string): { rows: FailingRow[]; builds: Record<string, number> };
+export function earlyScope(rows: FailingRow[], builds?: Record<string, number>): "early" | null;
 export function needVerdict(rows: FailingRow[], options?: { canary?: boolean }): 0 | 3 | 4;
 export function reuseLiterals(ts: any, blankLiterals: any, liveText: string, mainText: string, fileName: string, finds: string[]): { text: string; changes: Array<{ surface: string | null; old: string; new: string }> };
 export function reuseUpstream(ts: any, upstreamArray: any, liveText: string, mainText: string): { text: string; changed: boolean };

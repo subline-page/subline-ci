@@ -170,6 +170,9 @@ export function brief(rows, { bundleDir = "bundles", trusted = "$TRUSTED" } = {}
         "   Subline's patches are in src/userplugins/vcTranslate/surfaces/patches.ts (and index.tsx).",
         "   A broken Vencord patch (plugin other than VcTranslate) is fixed by an entry in UPSTREAM_PATCH_FIXES in installer/scripts/vencordRewrites.mjs:",
         "   { file, what, from, to } where `from` is the exact text in the Vencord file (installer/build/vencord/<file>) and `to` the new text. Only the find or match text may differ.",
+        "   Each of file/what/from/to is a plain string or template literal without ${}, or the NAME of a new top-level constant declared ABOVE the list:",
+        "   `export const NAME = \`...\`;` or `export const NAME = [\"line\", \"line\", \"\"].join(\"\\n\");` (the shape the file already uses), used only by your entry.",
+        "   Outside the list and the constants only its entries use, change nothing in that file (a script compares the rest and throws the fix away).",
         "2. The fix must match the OLD code and the NEW code: Stable may never get Discord's change, so its code must patch exactly as before.",
         "   Widen the pattern with an alternation, e.g. `variant:\"(?:text|body)-sm\\/medium\"`. Never drop what matches Stable today.",
         "3. Keep the same capture groups in the same order: `replace` refers to them ($1, $2).",
@@ -493,15 +496,47 @@ export function reuseLiterals(ts, blankLiterals, liveText, mainText, fileName, f
     return { text, changes };
 }
 
-/** vencordRewrites.mjs: live with main's UPSTREAM_PATCH_FIXES list. Pure; the caller checks both pin the same Vencord. */
+/**
+ * vencordRewrites.mjs: live with main's UPSTREAM_PATCH_FIXES list, and with
+ * main's text for every top-level constant that list names (each entry keeps
+ * its anchor in a constant above the list): a constant live lacks is added
+ * above live's list, one live has with other text takes main's. Pure; the
+ * caller checks both pin the same Vencord. The gate judges the result.
+ */
 export function reuseUpstream(ts, upstreamArray, liveText, mainText) {
     const parse = t => ts.createSourceFile("vencordRewrites.mjs", t, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
     const sl = parse(liveText), sm = parse(mainText);
     const al = upstreamArray(ts, sl), am = upstreamArray(ts, sm);
     if (!al || !am) return { text: liveText, changed: false };
+    const consts = sf => {
+        const m = new Map();
+        for (const st of sf.statements) {
+            if (!ts.isVariableStatement(st) || st.declarationList.declarations.length !== 1) continue;
+            const d = st.declarationList.declarations[0];
+            if (ts.isIdentifier(d.name)) m.set(d.name.text, st);
+        }
+        return m;
+    };
+    const cl = consts(sl), cm = consts(sm);
+    const named = new Set();
+    const visit = n => { if (ts.isIdentifier(n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n)) named.add(n.text); ts.forEachChild(n, visit); };
+    visit(am);
+    const edits = [];
+    const listStmt = (() => { let n = al; while (n.parent && n.parent !== sl) n = n.parent; return n; })();
+    for (const name of named) {
+        const m = cm.get(name);
+        if (!m) continue;
+        const want = m.getText(sm);
+        const l = cl.get(name);
+        if (!l) edits.push({ start: listStmt.getStart(sl), end: listStmt.getStart(sl), text: want + "\n\n" });
+        else if (l.getText(sl) !== want) edits.push({ start: l.getStart(sl), end: l.end, text: want });
+    }
     const a = al.getText(sl), b = am.getText(sm);
-    if (a === b) return { text: liveText, changed: false };
-    return { text: liveText.slice(0, al.getStart(sl)) + b + liveText.slice(al.end), changed: true };
+    if (a !== b) edits.push({ start: al.getStart(sl), end: al.end, text: b });
+    if (edits.length === 0) return { text: liveText, changed: false };
+    let text = liveText;
+    for (const e of edits.sort((x, y) => y.start - x.start || y.end - x.end)) text = text.slice(0, e.start) + e.text + text.slice(e.end);
+    return { text, changed: true };
 }
 
 /** The reuse command: edits the working tree of `repo`. 0 when something changed, 3 when not. */

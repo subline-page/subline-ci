@@ -371,20 +371,24 @@ export function brandSettings() {
 /**
  * Vencord's own code that Discord's newer code (or an upstream bug) broke,
  * fixed in place (vencordRewrites.mjs UPSTREAM_PATCH_FIXES). Run after brandSettings, which
- * rewrites settings.tsx too. Anchored: a pin that moved the code fails here.
+ * rewrites settings.tsx too. Anchored: a pin that moved the code fails here,
+ * unless the pin already has the same fix (then it is skipped and named).
  */
 export function fixUpstreamPatchSources() {
     const files = [...new Set(UPSTREAM_PATCH_FIXES.map(f => f.file))];
+    const skipped = [];
     for (const file of files) {
         const path = join(VENCORD_DIR, ...file.split("/"));
         if (!existsSync(path)) fail(`Vencord's checkout has no ${file}; the layout has changed.`);
         try {
-            writeFileSync(path, fixUpstreamPatches(file, readFileSync(path, "utf8")));
+            writeFileSync(path, fixUpstreamPatches(file, readFileSync(path, "utf8"), fix => skipped.push(fix)));
         } catch (cause) {
             fail(cause instanceof Error ? cause.message : String(cause));
         }
     }
-    return `${UPSTREAM_PATCH_FIXES.length} Vencord fix(es) applied: ${UPSTREAM_PATCH_FIXES.map(f => f.what).join("; ") || "none"}`;
+    const applied = UPSTREAM_PATCH_FIXES.filter(f => !skipped.includes(f));
+    const already = skipped.length ? `; ${skipped.length} already in this Vencord, skipped (drop from UPSTREAM_PATCH_FIXES): ${skipped.map(f => f.what).join("; ")}` : "";
+    return `${applied.length} Vencord fix(es) applied: ${applied.map(f => f.what).join("; ") || "none"}${already}`;
 }
 
 export function prunePlugins() {

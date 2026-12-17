@@ -15,7 +15,7 @@ import { describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 
 import { brief, earlyScope, eventPayload, failingRows, hotfixNotes, hotfixVersion, needVerdict, reuseLiterals, reuseUpstream, SURFACES_FILE, surfaceName, surfaceNames, targetsFrom } from "../../scripts/patchFix.mjs";
-import { blankLiterals, upstreamArray } from "../../scripts/patchFixGate.mjs";
+import { blankLiterals, judgeRewrites, upstreamArray } from "../../scripts/patchFixGate.mjs";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const req = createRequire(import.meta.url);
@@ -80,6 +80,10 @@ describe("need, brief, version, notes, event", () => {
         expect(b).toContain("must match the OLD code and the NEW code");
         expect(b).toContain("node --max-old-space-size=4096 /t/scripts/checkPatches.mjs --vencord installer/build/vencord --channel stable --bundle-dir /b/stable");
         expect(b).toContain("node scripts/stampBuild.mjs");
+        // A Vencord patch fix: the shape judgeRewrites allows (entries, and new plain-text constants above the list).
+        expect(b).toContain("NAME of a new top-level constant declared ABOVE the list");
+        expect(b).toContain(".join(\"\\n\")");
+        expect(b).toContain("Outside the list and the constants only its entries use, change nothing in that file");
     });
     it("the hotfix version is one patch up, never a minor jump, skipping taken tags", () => {
         expect(hotfixVersion("0.2.9", "0.2.9")).toBe("0.2.10");
@@ -460,6 +464,20 @@ describe("reuse: the live track takes the fix main already has", () => {
         const r = reuseUpstream(ts, upstreamArray, rw(""), rw(entry));
         expect(r).toEqual({ text: rw(entry), changed: true });
         expect(reuseUpstream(ts, upstreamArray, rw(entry), rw(entry)).changed).toBe(false);
+    });
+    it("a Vencord patch: the constants main's list names come along (added above the list, or main's text), and the gate passes it", () => {
+        const file = (consts: string, list: string) => `export const OTHER = 1;\n${consts}export const UPSTREAM_PATCH_FIXES = [${list}];\nexport function f() { return UPSTREAM_PATCH_FIXES; }\n`;
+        const old = `{ file: "src/plugins/a/index.ts", what: "a", from: A_FROM, to: A_TO }`;
+        const neu = `{ file: "src/plugins/b/index.ts", what: "b", from: B_FROM, to: B_TO }`;
+        const live = file("export const A_FROM = `x`;\nexport const A_TO = `y`;\n", old);
+        const main = file("export const A_FROM = `x`;\nexport const A_TO = `y2`;\nexport const B_FROM = [\"p\", \"\"].join(\"\\n\");\nexport const B_TO = `q`;\n", `${neu}, ${old}`);
+        const r = reuseUpstream(ts, upstreamArray, live, main);
+        expect(r.changed).toBe(true);
+        expect(r.text).toContain("export const A_TO = `y2`;");
+        expect(r.text).toContain("export const B_FROM = [\"p\", \"\"].join(\"\\n\");");
+        expect(r.text.indexOf("export const B_TO")).toBeLessThan(r.text.indexOf("export const UPSTREAM_PATCH_FIXES"));
+        expect(judgeRewrites(ts, live, r.text).ok).toBe(true);
+        expect(reuseUpstream(ts, upstreamArray, r.text, main).changed).toBe(false);
     });
     it("the command edits a checkout of the live code from main's commit (git), exit 0; nothing to take, exit 3", () => {
         const repo = mkdtempSync(join(tmpdir(), "subline-reuse-"));
