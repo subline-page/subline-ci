@@ -25,6 +25,15 @@ on:
         description: "'store', or a git ref to build (main, v0.2.9, ...)"
         required: true
         default: store
+      script_ref:
+        description: "Take scripts/bootCheck.mjs from this dev-repo branch instead of main (a test of a new check). Empty: main."
+        type: string
+        required: false
+        default: ""
+      translate:
+        description: "Also translate a test message end to end (bootCheck.mjs --translate)."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -64,10 +73,19 @@ jobs:
           node-version: "22"
 
       - name: Install puppeteer and Chrome for Testing
+        env:
+          SCRIPT_REF: ${{ inputs.script_ref }}
         run: |
           T="$RUNNER_TEMP/boot"
           mkdir -p "$T"
-          cp scripts/bootCheck.mjs "$T/"
+          if [ -n "$SCRIPT_REF" ]; then
+            printf '%s' "$SCRIPT_REF" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "::error::script_ref is not a branch name"; exit 1; }
+            git fetch --quiet origin "refs/heads/$SCRIPT_REF:refs/remotes/origin/$SCRIPT_REF"
+            git show "origin/$SCRIPT_REF:scripts/bootCheck.mjs" > "$T/bootCheck.mjs"
+            echo "bootCheck.mjs from $SCRIPT_REF"
+          else
+            cp scripts/bootCheck.mjs "$T/"
+          fi
           (cd "$T" && npm init -y >/dev/null && npm install --no-save --no-package-lock puppeteer@24.10.0 >/dev/null)
           echo "BOOT=$T" >> "$GITHUB_ENV"
 
@@ -89,9 +107,12 @@ jobs:
           echo "ADDON=$A" >> "$GITHUB_ENV"
 
       - name: Boot Discord on Stable, PTB and Canary
+        env:
+          TRANSLATE: ${{ inputs.translate }}
         run: |
+          extra=(); [ "$TRANSLATE" = true ] && extra=(--translate)
           for ch in stable ptb canary; do
-            (cd "$BOOT" && node bootCheck.mjs --addon "$ADDON" --channel "$ch" --json "$RUNNER_TEMP/boot-$ch.json") || true
+            (cd "$BOOT" && node bootCheck.mjs --addon "$ADDON" --channel "$ch" --json "$RUNNER_TEMP/boot-$ch.json" "${extra[@]}") || true
           done
           # The verdicts go to the summary. A FAIL is a result, not a broken run.
           {

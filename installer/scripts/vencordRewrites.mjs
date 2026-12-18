@@ -669,6 +669,11 @@ export const NOTICES_POP_FIXED = [
 export const CHAT_BUTTONS_FIND_ANCHOR = `            find: '"sticker")',\n`;
 export const CHAT_BUTTONS_FIND_FIXED = `            find: '"appLauncher")',\n`;
 
+export const BADGES_DIRECTORY_FIND_ANCHOR = `            find: "badge_directory_closed",\n`;
+export const BADGES_DIRECTORY_FIND_FIXED = `            // Canary 698453 moved badge_directory_closed to another module; showBadgeIndicators is in the right one on every channel.\n            find: "showBadgeIndicators",\n`;
+export const BADGES_DIRECTORY_MATCH_ANCHOR = "                match: /(\\i\\.\\i\\.getBadges\\((\\i)\\))(?=:\\[\\],\\[\\2\\]\\))/,\n";
+export const BADGES_DIRECTORY_MATCH_FIXED = "                // Canary 698453: the find's module also holds an earlier getBadges memo; patch only the one followed by another const.\n                match: /(\\i\\.\\i\\.getBadges\\((\\i)\\))(?=:\\[\\],\\[\\2\\]\\),\\i=)/,\n";
+
 /**
  * Discord build 692354 (Stable, PTB and Canary, 2026-12-11) shipped badge
  * discovery to everyone: the profile's badge row no longer has the old
@@ -714,6 +719,18 @@ export const UPSTREAM_PATCH_FIXES = [
         what: "BadgeAPI's badge-discovery OFF replacement (removed upstream; gone from Discord 692354)",
         from: BADGES_OFF_PATH_ANCHOR,
         to: BADGES_OFF_PATH_REMOVED
+    },
+    {
+        file: "src/plugins/_api/badges/index.tsx",
+        what: "BadgeAPI find badge_directory_closed (Canary 698453)",
+        from: BADGES_DIRECTORY_FIND_ANCHOR,
+        to: BADGES_DIRECTORY_FIND_FIXED
+    },
+    {
+        file: "src/plugins/_api/badges/index.tsx",
+        what: "BadgeAPI getBadges match (Canary 698453)",
+        from: BADGES_DIRECTORY_MATCH_ANCHOR,
+        to: BADGES_DIRECTORY_MATCH_FIXED
     }
 ];
 
