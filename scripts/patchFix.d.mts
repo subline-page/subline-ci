@@ -18,13 +18,14 @@ export const REFUSED_STEP: string;
 export const FIX_TITLES: { live: string; main: string; "main-canary": string };
 export const NOT_A_TRY_STEP: string;
 export const PER_BUILD_TRIES: number;
+export const UNTAGGED_MS: number;
 export const DAILY_CEILING: number;
 export const NOT_A_TRY_HOLD_MS: number;
 export interface FixRun { id: number | string; title: string; createdAt: string; status?: string }
 export function buildTokens(rows: Array<{ channel: string; build: number | null }>): string[];
 export function titleKind(title: string): string;
 export function titleTokens(title: string): string[];
-export function budget(options: { kind: string; tokens?: string[]; runs?: FixRun[]; exempt?: Array<number | string>; selfId?: number | string | null; now?: number; perBuild?: number; ceiling?: number; windowMs?: number | null }): { ok: boolean; why: string; counts: Record<string, number>; attempt: number; left: number };
+export function budget(options: { kind: string; tokens?: string[]; runs?: FixRun[]; exempt?: Array<number | string>; selfId?: number | string | null; now?: number; perBuild?: number; ceiling?: number; windowMs?: number | null; since?: number | null }): { ok: boolean; why: string; counts: Record<string, number>; attempt: number; left: number };
 export function targetTokens(dir: string, channels: string[]): { live?: string[]; main?: string[]; "main-canary"?: string[] };
 export function retryTargets(options: { tokens?: { live?: string[]; main?: string[]; "main-canary"?: string[] }; runs?: FixRun[]; exempt?: Array<number | string>; started?: string[]; now?: number }): string[];
 export function retryCompat(options: { failing?: string[]; runs?: FixRun[]; refused?: Array<number | string>; started?: string[]; now?: number; compat?: boolean }): string[];

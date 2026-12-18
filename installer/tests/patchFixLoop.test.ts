@@ -56,6 +56,18 @@ describe("budget: 3 tries per Discord build, kind and target; a new build gets i
         expect(budget({ kind: "Patch fix (live)", tokens: ["canary-9"], runs, exempt: ["2", 3], now: NOW })).toMatchObject({ ok: true, attempt: 2 });
         expect(budget({ kind: "Patch fix (live)", tokens: ["canary-9"], runs, selfId: 3, now: NOW })).toMatchObject({ ok: true, attempt: 3 });
     });
+    it("a run started without builds (by hand, a drill's first try) counts for every build for 6 hours (the 2026-12-18 double try 2)", () => {
+        expect(budget({ kind: "Patch fix (live)", tokens: ["canary-9"], runs: [run(1, "Patch fix (live)", 1)], now: NOW }).attempt).toBe(2);
+        expect(budget({ kind: "Patch fix (live)", tokens: ["canary-9"], runs: [run(1, "Patch fix (live)", 7)], now: NOW }).attempt).toBe(1);
+    });
+    it("since (by hand): tries before it leave the build's count, the runaway guard still counts them", () => {
+        const runs = [run(1, "Patch fix (live) [canary-9] try 3", 3), run(2, "Patch fix (live) [canary-9] try 2", 3.5), run(3, "Patch fix (live) [canary-9]", 4)];
+        expect(budget({ kind: "Patch fix (live)", tokens: ["canary-9"], runs, now: NOW }).ok).toBe(false);
+        const r = budget({ kind: "Patch fix (live)", tokens: ["canary-9"], runs, now: NOW, since: NOW - 2 * 3_600_000 });
+        expect([r.ok, r.attempt]).toEqual([true, 1]);
+        const many = Array.from({ length: 17 }, (_, i) => run(10 + i, `Patch fix (live) [canary-${i}]`, 3));
+        expect(budget({ kind: "Patch fix (live)", tokens: ["canary-9"], runs: many, now: NOW, since: NOW - 3_600_000 }).ok).toBe(false);
+    });
     it("each kind has its own count: live, main, main Canary, each drill kind", () => {
         const runs = [run(1, "Patch fix (main) [canary-9]", 1), run(2, "Patch fix (main, canary) [canary-9]", 1), run(3, "Patch fix (drill, find) [canary-9]", 1)];
         expect(budget({ kind: "Patch fix (live)", tokens: ["canary-9"], runs, now: NOW }).attempt).toBe(1);

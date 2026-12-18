@@ -285,6 +285,8 @@ export const NOT_A_TRY_STEP = "Not a try (Claude login refused, or a pipeline de
 export const PER_BUILD_TRIES = 3;
 /** The runaway guard: fix runs a UTC day, all targets (drills and probes left out), runs that were no try left out. */
 export const DAILY_CEILING = 16;
+/** A run whose title names no builds (started by hand, a drill's first try) counts for every build this long. */
+export const UNTAGGED_MS = 6 * 3_600_000;
 /** A run that was no try (a refused login, a pipeline defect) holds back the next start of its target this long. */
 export const NOT_A_TRY_HOLD_MS = REFUSED_RETRY_MS;
 
@@ -320,12 +322,15 @@ const runDay = r => String(r?.createdAt ?? "").slice(0, 10);
  *   windowMs  only runs younger than this count (a drill: one chain of tries)
  * Returns { ok, why, counts, attempt (this run's try number), left (tries after this one) }.
  */
-export function budget({ kind, tokens = [], runs = [], exempt = [], selfId = null, now = Date.now(), perBuild = PER_BUILD_TRIES, ceiling = DAILY_CEILING, windowMs = null }) {
+export function budget({ kind, tokens = [], runs = [], exempt = [], selfId = null, now = Date.now(), perBuild = PER_BUILD_TRIES, ceiling = DAILY_CEILING, windowMs = null, since = null }) {
     const ex = new Set(exempt.map(String));
     const counted = (runs ?? []).filter(r => r && typeof r.title === "string" && !ex.has(String(r.id))
         && (windowMs === null || now - Date.parse(r.createdAt) < windowMs));
-    const others = counted.filter(r => selfId === null || String(r.id) !== String(selfId));
-    const counts = Object.fromEntries(tokens.map(t => [t, others.filter(r => titleKind(r.title) === kind && titleTokens(r.title).includes(t)).length]));
+    // since: tries before it (spent by a pipeline defect) leave the build's count; the runaway guard still counts them.
+    const others = counted.filter(r => (selfId === null || String(r.id) !== String(selfId)) && (since === null || Date.parse(r.createdAt) >= since));
+    // A run started without builds (by hand, a drill's first try) counts for every build while it is recent.
+    const hit = (r, t) => { const tt = titleTokens(r.title); return tt.length ? tt.includes(t) : now - Date.parse(r.createdAt) < UNTAGGED_MS; };
+    const counts = Object.fromEntries(tokens.map(t => [t, others.filter(r => titleKind(r.title) === kind && hit(r, t)).length]));
     const day = new Date(now).toISOString().slice(0, 10);
     const today = counted.filter(r => runDay(r) === day && !/^Patch fix \((drill|probe)[,)]/.test(r.title)).length + (selfId !== null && !counted.some(r => String(r.id) === String(selfId)) ? 1 : 0);
     const fewest = tokens.length ? Math.min(...tokens.map(t => counts[t])) : 0;
@@ -907,7 +912,9 @@ async function main(argv) {
         const lines = f => (f && existsSync(f) ? readFileSync(f, "utf8").split("\n").map(s => s.trim()).filter(Boolean) : []);
         const runs = readJson(arg("--runs"), null);
         if (!Array.isArray(runs)) throw new Error("--runs: no list of runs");
-        const r = budget({
+        const since = arg("--since") ? Date.parse(arg("--since")) : null;
+        if (since !== null && !Number.isFinite(since)) throw new Error("--since: not a time");
+        const r = budget({ since,
             kind: arg("--kind"), tokens: String(arg("--tokens") ?? "").split(/[\s,]+/).filter(Boolean), runs, exempt: lines(arg("--exempt")),
             selfId: arg("--self"), now: arg("--now") ? Date.parse(arg("--now")) : Date.now(),
             windowMs: arg("--window-hours") ? Number(arg("--window-hours")) * 3600_000 : null

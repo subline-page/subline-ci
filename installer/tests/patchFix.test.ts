@@ -172,7 +172,7 @@ describe("patch-fix.yml", () => {
         expect(on.workflow_dispatch.inputs.canary).toEqual(expect.objectContaining({ type: "boolean", default: false }));
         // The title carries the kind (budget per kind), the failing builds (budget per build) and the try.
         expect(wf["run-name"]).toBe("Patch fix (${{ inputs.target }}${{ inputs.canary && ', canary' || '' }}${{ inputs.target == 'drill' && format(', {0}', inputs.drill) || '' }})${{ inputs.builds != '' && format(' [{0}]', inputs.builds) || '' }}${{ inputs.attempt != '' && inputs.attempt != '1' && format(' try {0}', inputs.attempt) || '' }}");
-        expect(Object.keys(on.workflow_dispatch.inputs)).toEqual(["target", "canary", "early", "drill", "builds", "attempt", "feedback_run"]);
+        expect(Object.keys(on.workflow_dispatch.inputs)).toEqual(["target", "canary", "early", "drill", "builds", "attempt", "feedback_run", "budget_since"]);
         expect(on.workflow_dispatch.inputs.drill.options).toEqual(["find", "vencord", "helper", "multi"]);
         expect(wf.concurrency).toEqual({ group: "patch-fix-${{ inputs.target }}${{ inputs.target == 'drill' && format('-{0}', inputs.drill) || '' }}", "cancel-in-progress": false });
     });
@@ -426,6 +426,7 @@ describe("patch-fix.yml: the Canary run, the reuse from main, the probe", () => 
     it("live tries main's fix first; Claude only when that did not pass, and never past the budget", () => {
         const reuse = byId("reuse");
         expect(reuse.if).toContain("env.TARGET == 'live'");
+        expect(reuse.if).toContain("env.FEEDBACK_RUN == ''");
         expect(reuse.run).toContain('patchFix.mjs" reuse --repo . --main origin/main --failing "$RUNNER_TEMP/failing.json"');
         expect(reuse.run).toContain("for ch in stable ptb canary; do");
         expect(reuse.run.trim().split("\n").at(-1)).toBe("exit 0");

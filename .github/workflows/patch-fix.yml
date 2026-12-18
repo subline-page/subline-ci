@@ -104,6 +104,10 @@ on:
         description: "The refused run whose refusal this try reads (set by that run)."
         type: string
         default: ""
+      budget_since:
+        description: "By hand only, rarely: count tries from this UTC time on (2026-12-18T07:00:00Z), when earlier tries were spent by a pipeline defect. Empty: the last 7 days."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -205,6 +209,7 @@ jobs:
       DRILL: ${{ inputs.drill }}
       ATTEMPT: ${{ inputs.attempt }}
       FEEDBACK_RUN: ${{ inputs.feedback_run }}
+      BUDGET_SINCE: ${{ inputs.budget_since }}
     steps:
       - name: Check out
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -368,13 +373,19 @@ jobs:
           kind="Patch fix ($TARGET)"; [ "$CANARY" = true ] && kind="Patch fix ($TARGET, canary)"
           # A drill counts only its own kind's runs of the last 12 hours: one weekly drill is one chain of tries.
           window=(); [ "$TARGET" = drill ] && { kind="Patch fix (drill, $DRILL)"; window=(--window-hours 12); }
+          if [ -n "$BUDGET_SINCE" ]; then
+            printf '%s' "$BUDGET_SINCE" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' || { echo "why=budget_since is not a UTC time like 2026-12-18T07:00:00Z." >> "$GITHUB_OUTPUT"; exit 1; }
+            window+=(--since "$BUDGET_SINCE")
+          fi
           node "$TRUSTED/scripts/patchFix.mjs" budget --kind "$kind" --tokens "$TOKENS" --runs "$RUNNER_TEMP/runs.json" --exempt "$RUNNER_TEMP/exempt.txt" --self "$GITHUB_RUN_ID" "${window[@]}" > "$RUNNER_TEMP/budget.json"
           node -e 'const b=require(process.argv[1]);console.log(`ok=${b.ok}`);console.log(`left=${b.left}`);console.log(`attempt=${b.attempt}`);if(!b.ok)console.log(`why=${b.why}`)' "$RUNNER_TEMP/budget.json" >> "$GITHUB_OUTPUT"
           echo "Budget for $kind ($TOKENS): $(cat "$RUNNER_TEMP/budget.json")"
 
       - name: "live: try the fix already on main (no Claude call when it passes)"
         id: reuse
-        if: env.TARGET == 'live' && steps.need.outputs.go == 'true' && !contains(steps.*.outcome, 'failure')
+        # The first try only: a refused try's next one is Claude's, with the refusal
+        # (2026-12-18: main's BadgeAPI fix was refused on Stable, and taken again on every try).
+        if: env.TARGET == 'live' && env.FEEDBACK_RUN == '' && steps.need.outputs.go == 'true' && !contains(steps.*.outcome, 'failure')
         continue-on-error: true
         run: |
           # Never fails the run: a reuse that does not pass is undone, and Claude writes the fix.
@@ -519,7 +530,7 @@ jobs:
           TOKENS: ${{ steps.need.outputs.tokens }}
           NEXT: ${{ steps.budget.outputs.attempt }}
         run: |
-          gh workflow run patch-fix.yml -f target="$TARGET" -f canary="$CANARY" -f early="$EARLY" -f drill="$DRILL" -f builds="$TOKENS" -f attempt="$((NEXT + 1))" -f feedback_run="$GITHUB_RUN_ID" \
+          gh workflow run patch-fix.yml -f target="$TARGET" -f canary="$CANARY" -f early="$EARLY" -f drill="$DRILL" -f builds="$TOKENS" -f attempt="$((NEXT + 1))" -f feedback_run="$GITHUB_RUN_ID" -f budget_since="$BUDGET_SINCE" \
             || { echo "::error::The next try did not start."; exit 1; }
           echo "Refused: the next try (try $((NEXT + 1))) is started with the refusal." | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -578,6 +589,7 @@ jobs:
       TOKENS: ${{ needs.fix.outputs.tokens }}
       LEFT: ${{ needs.fix.outputs.left }}
       TRY: ${{ needs.fix.outputs.attempt }}
+      BUDGET_SINCE: ${{ inputs.budget_since }}
     steps:
       - name: Check out main (the gates come from here, never from the fix)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -829,7 +841,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh workflow run patch-fix.yml -f target="$TARGET" -f canary="$CANARY" -f early="$EARLY" -f drill="$DRILL" -f builds="$TOKENS" -f attempt="$((TRY + 1))" -f feedback_run="$GITHUB_RUN_ID" \
+          gh workflow run patch-fix.yml -f target="$TARGET" -f canary="$CANARY" -f early="$EARLY" -f drill="$DRILL" -f builds="$TOKENS" -f attempt="$((TRY + 1))" -f feedback_run="$GITHUB_RUN_ID" -f budget_since="$BUDGET_SINCE" \
             || { echo "::error::The next try did not start."; exit 1; }
           echo "Refused: the next try (try $((TRY + 1))) is started with the refusal." | tee -a "$GITHUB_STEP_SUMMARY"
 
