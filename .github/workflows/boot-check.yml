@@ -80,7 +80,8 @@ jobs:
           mkdir -p "$T"
           if [ -n "$SCRIPT_REF" ]; then
             printf '%s' "$SCRIPT_REF" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "::error::script_ref is not a branch name"; exit 1; }
-            git fetch --quiet origin "refs/heads/$SCRIPT_REF:refs/remotes/origin/$SCRIPT_REF"
+            # The checkout (fetch-depth 0) has every branch already; a fetch here has no credentials.
+            git rev-parse --verify -q "origin/$SCRIPT_REF^{commit}" >/dev/null || { echo "::error::branch $SCRIPT_REF is not in the dev repo"; exit 1; }
             git show "origin/$SCRIPT_REF:scripts/bootCheck.mjs" > "$T/bootCheck.mjs"
             echo "bootCheck.mjs from $SCRIPT_REF"
           else
