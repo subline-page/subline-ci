@@ -63,7 +63,8 @@ on:
       reason:
         description: "Why it runs."
         type: choice
-        options: [boot-fail, patch-fail, vencord-urgent, manual]
+        # drill: the weekly drill (patch-fix-drill.yml kind "rewrite"), always a dry run; a failure is a pipeline row, never a mail.
+        options: [boot-fail, patch-fail, vencord-urgent, manual, drill]
         default: manual
       vencord_tag:
         description: "A Vencord tag (v1.15.17). Empty: the newest."
@@ -111,7 +112,8 @@ jobs:
       REASON: ${{ inputs.reason }}
       WANT_TAG: ${{ inputs.vencord_tag }}
       WANT_COMMIT: ${{ inputs.vencord_commit }}
-      DRY_RUN: ${{ inputs.dry_run }}
+      # A drill is always a dry run: nothing is made, whatever dry_run says.
+      DRY_RUN: ${{ inputs.dry_run || inputs.reason == 'drill' }}
     steps:
       - name: Check out main (the trusted scripts)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -501,7 +503,7 @@ jobs:
       - name: Tell the relay
         # A failed check was found and is mailed here, once: the run stays green.
         # Only a relay that cannot be told turns it red (curl fails, no secret).
-        if: always() && env.DRY_RUN != 'true' && steps.vencord.outputs.waiting != 'true'
+        if: always() && (env.DRY_RUN != 'true' || inputs.reason == 'drill') && steps.vencord.outputs.waiting != 'true'
         env:
           WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
           OK: ${{ job.status == 'success' && !contains(steps.*.outcome, 'failure') }}
@@ -524,6 +526,16 @@ jobs:
           FAILED_AT: ${{ (steps.cap.outcome == 'failure' && 'cap') || (steps.base.outcome == 'failure' && 'base') || (steps.vencord.outcome == 'failure' && 'vencord') || (steps.commits.outcome == 'failure' && 'commits') || (steps.patches.outcome == 'failure' && 'patches') || (steps.boot.outcome == 'failure' && 'boot') || (steps.tests.outcome == 'failure' && 'tests') || (steps.release_gate.outcome == 'failure' && 'gate') || (steps.draft.outcome == 'failure' && 'draft') || 'setup' }}
           WHY: ${{ steps.cap.outputs.why || steps.base.outputs.why || steps.vencord.outputs.why || steps.patches.outputs.why || steps.boot.outputs.why || steps.tests.outputs.why || steps.release_gate.outputs.why || steps.draft.outputs.why || 'The candidate run stopped. See the run log.' }}
         run: |
+          if [ "$REASON" = drill ]; then
+            # The drill: the live release on the newest Vencord through every compat gate (fit-rewrites, build, patches,
+            # behaviour gate, boot with translation, tests). Passed: the summary says so. Failed: a pipeline row, no mail.
+            if [ "$OK" = true ]; then echo "DRILL passed: the compat track builds and checks the live release on the newest Vencord." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+            node scripts/patchFix.mjs event --kind human --track pipeline --id "drill-compat-$(date -u +%F)-$FAILED_AT" --target live --base-version "$BASE_VERSION" \
+              --reason "DRILL: the compat track could not build and check the live release on the newest Vencord | $WHY" --gates "$RUNNER_TEMP/gates.json" > event.json
+            [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
+            printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"
+            exit 0
+          fi
           case "$REASON" in
             vencord-urgent) because="Upstream Vencord $LABEL has an urgent fix for code Subline ships, and live Subline $BASE_VERSION does not have it." ;;
             boot-fail) because="The live boot check found Discord does not start with Subline $BASE_VERSION." ;;

@@ -10,6 +10,10 @@
 #   vencord  a Vencord-owned patch is broken (the BadgeAPI case, 2026-12-17)
 #   helper   a constant the matches use is broken (the fix needs a helper change)
 #   multi    all three at once
+#   rewrite  upstream Vencord changed code a live Vencord rewrite targets:
+#            compat-candidate.yml (reason drill, a dry run) builds the live
+#            release on the newest Vencord through every compat gate; a
+#            failure is a pipeline row (no mail)
 # Each drill ends on the owner page: "DRILL passed", or a pipeline defect row
 # (track pipeline). No drill ever mails (owner rule 2026-12-05).
 #
@@ -23,9 +27,9 @@ on:
   workflow_dispatch:
     inputs:
       kinds:
-        description: "The drills to start (space separated): find vencord helper multi"
+        description: "The drills to start (space separated): find vencord helper multi rewrite"
         type: string
-        default: "find vencord helper multi"
+        default: "find vencord helper multi rewrite"
 
 permissions:
   contents: read
@@ -44,7 +48,7 @@ jobs:
       contents: read
       actions: write
     env:
-      KINDS: ${{ inputs.kinds || 'find vencord helper multi' }}
+      KINDS: ${{ inputs.kinds || 'find vencord helper multi rewrite' }}
     steps:
       - name: Start patch-fix.yml once per kind of break
         env:
@@ -52,7 +56,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           for k in $KINDS; do
-            case "$k" in find|vencord|helper|multi) ;; *) echo "::error::Not a drill kind: $k"; exit 1 ;; esac
-            gh workflow run patch-fix.yml -f target=drill -f drill="$k" || { echo "::error::The $k drill did not start."; exit 1; }
+            case "$k" in find|vencord|helper|multi|rewrite) ;; *) echo "::error::Not a drill kind: $k"; exit 1 ;; esac
+            if [ "$k" = rewrite ]; then
+              # Upstream changed code a live Vencord rewrite targets: the compat track on the newest Vencord, a dry run.
+              gh workflow run compat-candidate.yml -f reason=drill -f dry_run=true || { echo "::error::The rewrite drill did not start."; exit 1; }
+            else
+              gh workflow run patch-fix.yml -f target=drill -f drill="$k" || { echo "::error::The $k drill did not start."; exit 1; }
+            fi
             echo "Started the $k drill." | tee -a "$GITHUB_STEP_SUMMARY"
           done

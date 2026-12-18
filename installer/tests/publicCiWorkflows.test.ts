@@ -134,8 +134,10 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
     it("the weekly drill starts every kind of break; each runs the whole track to a dry-run publish", () => {
         const { wf } = load("patch-fix-drill.yml");
         const run = String(wf.jobs.start.steps[0].run);
-        expect(wf.jobs.start.env.KINDS).toBe("${{ inputs.kinds || 'find vencord helper multi' }}");
+        expect(wf.jobs.start.env.KINDS).toBe("${{ inputs.kinds || 'find vencord helper multi rewrite' }}");
         expect(run).toContain('gh workflow run patch-fix.yml -f target=drill -f drill="$k"');
+        // rewrite: upstream changed code a live Vencord rewrite targets; the compat track on the newest Vencord, always a dry run.
+        expect(run).toContain("gh workflow run compat-candidate.yml -f reason=drill -f dry_run=true");
         expect(wf.jobs.start.permissions).toEqual({ contents: "read", actions: "write" });
     });
 });

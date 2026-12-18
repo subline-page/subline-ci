@@ -489,7 +489,12 @@ describe("the workflows of the compatibility track", () => {
         it("only when started, capped at 3 a UTC day, one at a time", () => {
             expect(Object.keys(on)).toEqual(["workflow_dispatch"]);
             // Never an ordinary Vencord release (owner rule 2026-11-07): only a live failure or an urgent fix.
-            expect(on.workflow_dispatch.inputs.reason.options).toEqual(["boot-fail", "patch-fail", "vencord-urgent", "manual"]);
+            expect(on.workflow_dispatch.inputs.reason.options).toEqual(["boot-fail", "patch-fail", "vencord-urgent", "manual", "drill"]);
+            // The weekly rewrite drill is always a dry run, and its failure is a pipeline row (no mail).
+            expect(wf.jobs.candidate.env.DRY_RUN).toBe("${{ inputs.dry_run || inputs.reason == 'drill' }}");
+            const relay = steps.find(s => s.name === "Tell the relay")!;
+            expect(relay.if).toContain("(env.DRY_RUN != 'true' || inputs.reason == 'drill')");
+            expect(relay.run).toContain('--track pipeline --id "drill-compat-');
             expect(wf.env.MAX_RUNS).toBe("3");
             expect(wf.concurrency).toEqual({ group: "compat-candidate", "cancel-in-progress": false });
         });
