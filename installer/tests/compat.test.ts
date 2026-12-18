@@ -553,6 +553,15 @@ describe("the workflows of the compatibility track", () => {
             expect(r.indexOf("patchFixGate.mjs\" compat")).toBeLessThan(r.indexOf("modRelease.mjs"));
             expect(step("boot").run).toContain('--translate "${relay[@]}"');
         });
+        it("a boot that only could not be checked (Discord down, the real relay down) is a pipeline row, never a compat failure mail", () => {
+            const b = step("boot").run as string;
+            expect(b).toContain('[ "$code" = 1 ] && failed="$failed $name"');
+            expect(b).toContain('if [ -n "$bad" ] && [ -z "$failed" ]; then echo "defect=true" >> "$GITHUB_OUTPUT"; fi');
+            const relay = steps.find(s => s.name === "Tell the relay")!;
+            expect(relay.env.BOOT_DEFECT).toBe("${{ steps.boot.outputs.defect }}");
+            expect(relay.run).toContain('track=compat; [ "$BOOT_DEFECT" = true ] && [ "$FAILED_AT" = boot ] && track=pipeline');
+            expect(relay.run).toContain('--track "$track"');
+        });
         it("checks everything before the draft: patches on 3 channels, boot with the built zip on 3, tests, release gate", () => {
             const order = steps.map(s => s.id);
             for (const id of ["patches", "boot", "tests", "release_gate"]) expect(order.indexOf(id)).toBeLessThan(order.indexOf("draft"));
