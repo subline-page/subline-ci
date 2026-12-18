@@ -696,6 +696,20 @@ export const BADGES_OFF_PATH_REMOVED = [
     ""
 ].join("\n");
 
+export const BADGES_DIRECTORY_FIND_ANCHOR = [
+    String.raw`            find: "badge_directory_closed",`,
+    String.raw`            replacement: {`,
+    String.raw`                match: /(\i\.\i\.getBadges\((\i)\))(?=:\[\],\[\2\]\))/,`,
+    ""
+].join("\n");
+export const BADGES_DIRECTORY_FIND_FIXED = [
+    String.raw`            // Canary 698681: badge_directory_closed left the module that holds the BadgeDirectoryPanel and Modal stores; find by the panel and patch its (first) store only`,
+    String.raw`            find: 'location:"BadgeDirectoryPanel"',`,
+    String.raw`            replacement: {`,
+    String.raw`                match: /(\i\.\i\.getBadges\((\i)\))(?=:\[\],\[\2\]\),\{earnable:)/,`,
+    ""
+].join("\n");
+
 export const UPSTREAM_PATCH_FIXES = [
     {
         file: "src/api/Notices.tsx",
@@ -714,6 +728,12 @@ export const UPSTREAM_PATCH_FIXES = [
         what: "BadgeAPI's badge-discovery OFF replacement (removed upstream; gone from Discord 692354)",
         from: BADGES_OFF_PATH_ANCHOR,
         to: BADGES_OFF_PATH_REMOVED
+    },
+    {
+        file: "src/plugins/_api/badges/index.tsx",
+        what: "BadgeAPI directory badges find (Canary 698681 moved badge_directory_closed to another module)",
+        from: BADGES_DIRECTORY_FIND_ANCHOR,
+        to: BADGES_DIRECTORY_FIND_FIXED
     }
 ];
 
