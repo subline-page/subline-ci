@@ -136,7 +136,7 @@ afterEach(() => { setSummaryUi(null); vi.restoreAllMocks(); });
 describe("Discord's unread state, read when needed (liveUnread, mergeUnread, afterMark)", () => {
     it("Discord's own count (the blue bar's), with + when Discord estimates it", () => {
         const d = discord({ total: 300, ackN: 100, count: 175, estimated: true });
-        expect(liveUnread(d.rs, CH, GUILD, () => d.loaded)).toEqual({ channelId: CH, guildId: GUILD, ackId: id(100), count: 175, more: true, source: "discord-estimated" });
+        expect(liveUnread(d.rs, CH, GUILD, () => d.loaded)).toEqual({ channelId: CH, guildId: GUILD, ackId: id(100), count: 175, more: true, source: "discord-estimated", top: id(299) });
         d.state.estimated = false;
         expect(liveUnread(d.rs, CH, GUILD, () => d.loaded)!.source).toBe("discord");
     });
@@ -144,7 +144,7 @@ describe("Discord's unread state, read when needed (liveUnread, mergeUnread, aft
     it("no count from Discord but still unread: the loaded messages after the last read one; + when the window starts after it", () => {
         const d = discord({ total: 200, ackN: 99, count: 0, loaded: Array.from({ length: 50 }, (_, i) => 150 + i) });
         d.rs.hasUnread.mockReturnValue(true);
-        expect(liveUnread(d.rs, CH, null, () => d.loaded)).toEqual({ channelId: CH, guildId: null, ackId: id(99), count: 50, more: true, source: "loaded" });
+        expect(liveUnread(d.rs, CH, null, () => d.loaded)).toEqual({ channelId: CH, guildId: null, ackId: id(99), count: 50, more: true, source: "loaded", top: id(199) });
         expect(liveUnread(d.rs, CH, null, () => Array.from({ length: 60 }, (_, i) => id(90 + i)))).toMatchObject({ count: 50, more: false });
         d.rs.hasUnread.mockReturnValue(false);
         d.state.tracked = true;
@@ -165,7 +165,11 @@ describe("Discord's unread state, read when needed (liveUnread, mergeUnread, aft
         expect(mergeUnread({ ...kept, count: 29 }, null)).toBeNull();
         expect(mergeUnread(kept, { ...kept, count: 45 })).toMatchObject({ count: 45, ackId: id(39) });
         expect(mergeUnread(kept, { ...kept, count: 12 })).toMatchObject({ count: 40, ackId: id(39) });
-        expect(mergeUnread(kept, { ...kept, ackId: id(79), count: 5 })).toEqual({ ...kept, count: 45, source: "kept", split: { before: 40, splitAck: id(79), after: 5 } });
+        // Discord read up to the newest message of the kept count (top): all 40 were read, 5 came since.
+        const withTop: Unread = { ...kept, top: id(79) };
+        expect(mergeUnread(withTop, { ...kept, ackId: id(79), count: 5, top: id(84) })).toEqual({ ...withTop, count: 45, source: "kept", split: { before: 40, splitAck: id(79), after: 5, top: id(84) } });
+        // Nothing says how many of Discord's 5 came since (no top, nothing loaded): as if none came, 40; never more than exist.
+        expect(mergeUnread(kept, { ...kept, ackId: id(79), count: 5 })).toMatchObject({ count: 40, source: "kept", split: { before: 35, splitAck: id(79), after: 5 } });
         expect(mergeUnread(kept, { ...kept, ackId: id(10), count: 69 })).toMatchObject({ ackId: id(10), count: 69 });
         const small: Unread = { ...kept, ackId: id(1), count: 3 };
         expect(mergeUnread(small, { ...kept, ackId: id(500), count: 35 })).toMatchObject({ ackId: id(500), count: 35 });
@@ -421,7 +425,7 @@ describe("THE APPROVED ROWS", () => {
         expect(sent.at(-1)).toBe(id(999));
         expect(d.fetchPage.mock.calls.length).toBeLessThanOrEqual(5);
         expect(open(c)).toMatchObject({ kind: "done", covered: 400, total: 989, more: false });
-        expect(SUMMARY_COPY.covers(400, 989, false)).toBe("The latest 400 of 989 new messages");
+        expect(SUMMARY_COPY.covers(400, 989, false)).toBe("The latest 400 of 989 new messages; the earlier ones are not in this summary");
         // All 989 are done: back later, Discord still says 989, nothing is offered.
         c.onChannelSelect(OTHER);
         c.onChannelSelect(CH);
@@ -1127,28 +1131,33 @@ describe("WHAT THE MODEL READS (owner, 2026-12-18: never mark a message done tha
         }
     });
 
-    it("S5 the pathological case (400 messages of 11-unit family emoji): the oldest go, the body says how many a person wrote", () => {
+    it("S5 the pathological case (400 messages of 11-unit family emoji): all 400 are sent, each shortened to whole emoji (the floor counts UTF-16 units)", () => {
         const fam = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}";
         const t0 = performance.now();
         const b = summaryBody(Array.from({ length: 400 }, (_, i) => raw(i, { content: fam.repeat(4000) })), "en")!;
         // The renderer must not stall: well under the 5 s test limit even on a loaded runner (about 0.3 s here).
         expect(performance.now() - t0).toBeLessThan(4000);
         expect(b.total).toBe(400);
-        expect(b.count).toBeLessThan(400);
+        expect(b.count).toBe(400);
         expect(textChars(b)).toBeLessThanOrEqual(SUMMARY_SEND_CHARS);
+        expect(sent(b)[0]!.id).toBe(id(0));
         expect(sent(b).at(-1)!.id).toBe(id(399));
+        // Whole emoji on both sides of the mark: every piece is the family, never a part of it.
+        for (const m of sent(b)) expect(m.t.split(MIDDLE_MARK).join("").split(fam).join("")).toBe("");
     });
 
-    it("S6 the relay read fewer than were sent (an older relay dropped the oldest): seen, nothing is marked done, the panel says so", async () => {
+    it("S6 the relay read fewer than were sent (an older relay dropped the oldest): seen, ALL are done (never the same summary twice), the panel says which", async () => {
         const { c, dp } = setup({}, { send: vi.fn(async () => ({ ok: true as const, summary: SUMMARY, left: 4, covered: 25 })) });
         await c.press(CH);
         const v = open(c) as any;
         expect(v.kind).toBe("done");
         expect(summaryCovers(v)).toBe(SUMMARY_COPY.covers(25, 40, false));
-        expect(dp.saved.data?.marks ?? []).toEqual([]);
+        expect(dp.saved.data.marks).toEqual([[CH, id(79)]]);
         c.close(CH);
-        // The offer stays: those messages were not summarised.
-        expect(c.view(CH, "chatbutton")?.kind).toBe("offer");
+        // No offer of the same 40 again: pressing reopens the same summary, no second request.
+        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        await c.press(CH);
+        expect(dp.send).toHaveBeenCalledTimes(1);
     });
 
     it("S7 the relay read every message: seen, they are done (no offer again), no partial line", async () => {
@@ -1579,8 +1588,8 @@ describe("THE 999+ BADGE (owner, 2026-12-18: a voice chat showed 999+; status.js
     });
 
     it("mergeUnread is idempotent: merging the same Discord state again never changes the count", () => {
-        const kept: Unread = { channelId: CH, guildId: GUILD, ackId: id(39), count: 40, more: false, source: "discord" };
-        const live: Unread = { ...kept, ackId: id(79), count: 3 };
+        const kept: Unread = { channelId: CH, guildId: GUILD, ackId: id(39), count: 40, more: false, source: "discord", top: id(79) };
+        const live: Unread = { ...kept, ackId: id(79), count: 3, top: id(82) };
         let u: Unread | null = kept;
         for (let i = 0; i < 1000; i++) u = mergeUnread(u, live);
         expect(u).toMatchObject({ ackId: id(39), count: 43, source: "kept" });

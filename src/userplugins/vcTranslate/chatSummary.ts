@@ -18,6 +18,12 @@
  *  - Discord marks the chat read while the reader looks (voice chats do on
  *    open): the offer is KEPT for this visit, until the reader leaves,
  *    summarises, or presses Mark As Read.
+ *  - A message the reader watches arrive is read: Discord marks it read
+ *    inside its own MESSAGE_CREATE (reader at the bottom of the open, focused
+ *    chat), before any listener runs, so it is never counted. One that came
+ *    while the chat was not on screen (scrolled up, window in the background,
+ *    idle) is unread in Discord and counts once. The count never exceeds the
+ *    messages after the read point (mergeUnread).
  *  - Free readers: the same offer; a tap opens the plan page and lets those
  *    messages go (no offer again until SUMMARY_MIN_UNREAD newer ones).
  *  - The relay's daily limit (summary_limit): said once in the panel, then no
@@ -32,8 +38,9 @@
  * until they leave or a new offer replaces it. Leaving or Mark As Read: gone
  * for good. Jump keeps it open (Discord centres the message; the panel stays
  * in the top half). An error shows in it with Try again; nothing is done.
- * Over SUMMARY_MAX_MESSAGES: the newest are summarised, the panel says so,
- * and all of them are done. Messages that come while it loads are not in it.
+ * Over SUMMARY_MAX_MESSAGES (or a relay that read only the latest): the newest
+ * are summarised, the panel says so, and all of them are done: no press ever
+ * pays for the same summary twice. Messages that come while it loads are not in it.
  * The reader leaves while it loads: the answer is kept and opens on return
  * only while its messages are still new.
  *
@@ -46,6 +53,7 @@ import {
     SUMMARY_DIAG_KINDS as CHANNEL_KINDS, SUMMARY_DIAG_REASONS as SUMMARY_REASONS, SUMMARY_DIAG_SOURCES as COUNT_SOURCES,
     type SummaryDiag
 } from "./statusShape";
+import { fitTexts, graphemes, MIDDLE_MARK, shortenMiddle, SUMMARY_FIT_FLOOR, SUMMARY_MAX_CHARS, SUMMARY_MAX_TEXT, summaryName, summaryText, withinMaxChars } from "./summaryText";
 
 export { CHANNEL_KINDS, COUNT_SOURCES, SUMMARY_REASONS, type SummaryDiag };
 
@@ -53,62 +61,13 @@ export const SUMMARY_MIN_UNREAD = 30;
 export const SUMMARY_MAX_MESSAGES = 400;
 /** Discord's REST page size for a channel's messages. */
 export const SUMMARY_PAGE = 100;
-/**
- * Visible characters of one message sent whole (Discord's longest message,
- * Nitro). A longer one is shortened FROM THE MIDDLE: its start and its end
- * stay (a decision at the end of a long message is never lost).
- */
-export const SUMMARY_SEND_TEXT = 4000;
-/** All texts together, in UTF-16 units: the relay's SUMMARY_MAX_CHARS. The request fits it before it is sent, so the relay never drops one. */
-export const SUMMARY_SEND_CHARS = 80_000;
-/** fitTexts never shortens a message below this many visible characters (the relay's SUMMARY_FIT_FLOOR). */
-export const SUMMARY_FIT_FLOOR = 40;
+/** UTF-16 units of one message sent whole; a longer one is shortened FROM THE MIDDLE (summaryText.ts). */
+export const SUMMARY_SEND_TEXT = SUMMARY_MAX_TEXT;
+/** All texts together, in UTF-16 units: the relay's SUMMARY_MAX_CHARS (the same constant, summaryText.ts). */
+export const SUMMARY_SEND_CHARS = SUMMARY_MAX_CHARS;
 /** The request's size limit (engines/relay.ts SUMMARY_MAX_JSON), with room to spare. */
 export const SUMMARY_SEND_BYTES = 250_000;
-/** The marker where a long message was shortened in its middle (the relay's MIDDLE_MARK). */
-export const MIDDLE_MARK = " [\u2026] ";
-
-let segmenter: Intl.Segmenter | null | undefined;
-/** The visible characters of `s` (a flag, an emoji with its modifiers, a letter with its marks: one each). */
-export function graphemes(s: string): string[] {
-    // Fast path: printable ASCII and CJK without combining marks are one character per unit.
-    if (/^[\x20-\x7e\u3000-\u3098\u309b-\u9fff]*$/.test(s)) return s.split("");
-    if (segmenter === undefined) {
-        try { segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" }); } catch { segmenter = null; }
-    }
-    return segmenter ? Array.from(segmenter.segment(s), x => x.segment) : [...s];
-}
-
-/** `s` at most `max` visible characters, shortened FROM THE MIDDLE (start and end stay, whole words where there are spaces). */
-export function shortenMiddle(s: string, max: number, g: readonly string[] = graphemes(s)): string {
-    if (g.length <= max) return s;
-    const room = Math.max(2, max - [...MIDDLE_MARK].length);
-    const headN = Math.ceil(room / 2), tailN = Math.floor(room / 2);
-    let head = g.slice(0, headN).join(""), tail = g.slice(g.length - tailN).join("");
-    const hs = head.lastIndexOf(" ");
-    if (hs > head.length * 2 / 3) head = head.slice(0, hs);
-    const ts = tail.indexOf(" ");
-    if (ts >= 0 && ts < tail.length / 3) tail = tail.slice(ts + 1);
-    return head.trimEnd() + MIDDLE_MARK + tail.trimStart();
-}
-
-/**
- * The texts, the longest shortened from the middle to one common length
- * (`fits` decides), or null when even SUMMARY_FIT_FLOOR each does not fit.
- */
-export function fitTexts(texts: readonly string[], fits: (texts: string[]) => boolean, floor = SUMMARY_FIT_FLOOR, split?: readonly (readonly string[])[]): string[] | null {
-    if (fits([...texts])) return [...texts];
-    // Each text split into visible characters once (400 texts of 4000: not again at every step).
-    const gs = split ?? texts.map(t => graphemes(t));
-    const at = (l: number) => texts.map((t, i) => shortenMiddle(t, l, gs[i]));
-    if (!fits(at(floor))) return null;
-    let lo = floor, hi = Math.max(floor, ...gs.map(g => g.length));
-    while (lo < hi) {
-        const mid = Math.ceil((lo + hi) / 2);
-        if (fits(at(mid))) lo = mid; else hi = mid - 1;
-    }
-    return at(lo);
-}
+export { fitTexts, graphemes, MIDDLE_MARK, shortenMiddle, SUMMARY_FIT_FLOOR };
 
 export const SUMMARY_COPY = {
     /** The offer in full words: the badge's and the bar button's tooltip. */
@@ -136,8 +95,8 @@ export const SUMMARY_COPY = {
     limit: "That's today's 5 summaries. More tomorrow.",
     failed: "The summary didn't work.",
     retry: "Try again",
-    /** Over SUMMARY_MAX_MESSAGES: what the summary covers. */
-    covers: (covered: number, total: number, more: boolean) => `The latest ${covered} of ${total}${more ? "+" : ""} new messages`,
+    /** Fewer read than were new (over SUMMARY_MAX_MESSAGES, or the relay left out the oldest): what the summary covers. The earlier ones are done all the same. */
+    covers: (covered: number, total: number, more: boolean) => `The latest ${covered} of ${total}${more ? "+" : ""} new messages; the earlier ones are not in this summary`,
     nothing: "No messages to summarize here."
 } as const;
 
@@ -204,6 +163,15 @@ export interface Unread {
     more: boolean;
     source: CountSource;
     /**
+     * Discord's newest message in the channel when this count was taken
+     * (ReadStateStore.lastMessageId), when known. A message newer than it that
+     * Discord had already marked read by the next look was read while it came
+     * (Discord marks a message read inside its own MESSAGE_CREATE when the
+     * reader is at the bottom of the open chat, before any listener runs): it
+     * is never counted.
+     */
+    top?: string | null;
+    /**
      * A kept count after Discord moved its last read message past `ackId`
      * (mergeUnread): `before` messages from `ackId` up to `splitAck` (fixed
      * once counted) and Discord's own count `after` it. count = before + after,
@@ -211,7 +179,7 @@ export interface Unread {
      * is counted once, however often the button is drawn (the 999+ badge,
      * 2026-12-18: the old merge added Discord's count again at every draw).
      */
-    split?: { before: number; splitAck: string; after: number; };
+    split?: { before: number; splitAck: string; after: number; top?: string | null; };
 }
 
 const idOrNull = (v: unknown): string | null => typeof v === "string" && ID_RE.test(v) ? v : null;
@@ -228,9 +196,11 @@ const countOf = (v: unknown): number => typeof v === "number" && Number.isFinite
 export function liveUnread(rs: ReadStateLike, channelId: string, guildId: string | null, loadedIds: () => readonly string[]): Unread | null {
     const count = countOf(rs.getUnreadCount(channelId));
     const ackId = idOrNull(rs.ackMessageId(channelId));
+    let top: string | null = null;
+    try { top = idOrNull(rs.lastMessageId?.(channelId)); } catch { top = null; }
     if (count > 0) {
         const more = rs.isEstimated?.(channelId) === true;
-        return { channelId, guildId, ackId, count, more, source: more ? "discord-estimated" : "discord" };
+        return { channelId, guildId, ackId, count, more, source: more ? "discord-estimated" : "discord", top };
     }
     const unread = rs.hasUnread(channelId) === true || rs.hasTrackedUnread?.(channelId) === true;
     if (!unread) return null;
@@ -240,7 +210,7 @@ export function liveUnread(rs: ReadStateLike, channelId: string, guildId: string
     if (newer.length === 0) return null;
     // Exactly these when the last read message is loaded too; a lower bound otherwise.
     const covers = ack !== null && ids.some(id => compareIds(id, ack) <= 0);
-    return { channelId, guildId, ackId: ack, count: newer.length, more: !covers, source: "loaded" };
+    return { channelId, guildId, ackId: ack, count: newer.length, more: !covers, source: "loaded", top };
 }
 
 /**
@@ -256,9 +226,17 @@ export function liveUnread(rs: ReadStateLike, channelId: string, guildId: string
  *    counted once) plus Discord's count after it (`after`, replaced, never
  *    added again). Idempotent: the same `live` merged again changes nothing.
  *
- * `before` grows only when Discord's last read message moves: by the loaded
- * messages between the old and the new one when the old one is loaded (exact),
- * else by what Discord counted after the old one (each counted once).
+ * `before` grows only when Discord's last read message moves, by the
+ * messages counted before that are now read (never by one that came and was
+ * read at once: Discord reads a message the reader watches arrive inside its
+ * own MESSAGE_CREATE, so it is never seen unread here):
+ *  - the new last read message is at or past the newest message of the last
+ *    count (`top`): every message counted after the old one (`after`);
+ *  - else the loaded messages between the old and the new one, when the old
+ *    one is loaded (exact: all of them were counted, none is newer than `top`);
+ *  - else `after` less what Discord still counts after the new one, the
+ *    messages newer than `top` taken out when the loaded window shows them;
+ *    when it does not, as if none came (fewer, never more than exist).
  */
 export function mergeUnread(kept: Unread | null, live: Unread | null, loadedIds?: () => readonly string[]): Unread | null {
     // A kept state that is not whole (a count that is not a count, a split that does not add up) is dropped: Discord's counts again.
@@ -275,24 +253,54 @@ export function mergeUnread(kept: Unread | null, live: Unread | null, loadedIds?
     const at = live.ackId!;
     const prevAck = k.split?.splitAck ?? k.ackId;
     const prevAfter = k.split ? k.split.after : k.count;
+    const prevTop = k.split ? k.split.top ?? null : k.top ?? null;
     const base = k.split?.before ?? 0;
     const step = compareAcks(at, prevAck);
     let before: number;
     if (step === 0) before = base;
-    else if (step > 0) before = base + (between(prevAck, at, loadedIds) ?? prevAfter);
+    else if (step > 0) before = base + readSince(prevAck, prevAfter, prevTop, at, live, loadedIds);
     // Discord moved back, still after kept's start: recount from the start, never more than before.
     else before = between(k.ackId, at, loadedIds) ?? Math.min(base, k.count);
-    return { ...k, count: before + live.count, more: k.more || live.more, source: "kept", split: { before, splitAck: at, after: live.count } };
+    const top = live.top ?? prevTop;
+    return { ...k, count: before + live.count, more: k.more || live.more, source: "kept", split: { before, splitAck: at, after: live.count, top } };
+}
+
+/**
+ * Of the `prevAfter` messages counted after `prevAck` (the newest of them
+ * `prevTop`), how many Discord has read now that its last read message is
+ * `at` (mergeUnread). Never more than `prevAfter`. Never throws.
+ */
+function readSince(prevAck: string | null, prevAfter: number, prevTop: string | null, at: string, live: Unread, loadedIds?: () => readonly string[]): number {
+    if (prevTop !== null && compareIds(at, prevTop) >= 0) return prevAfter;
+    const exact = between(prevAck, at, loadedIds);
+    if (exact !== null) return Math.min(exact, prevAfter);
+    // Still counted after `at`: Discord's count now, less the messages newer than prevTop (when the window shows them all).
+    const came = prevTop === null ? null : newerLoaded(prevTop, live.top ?? null, loadedIds);
+    const left = Math.max(0, live.count - (came ?? 0));
+    return Math.max(0, Math.min(prevAfter, prevAfter - left));
+}
+
+/** The loaded messages newer than `from`, when the loaded window holds `from` (or older) and the newest `top`; else null. Never throws. */
+function newerLoaded(from: string, top: string | null, loadedIds?: () => readonly string[]): number | null {
+    if (!loadedIds || top === null) return null;
+    try {
+        const ids = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id));
+        if (!ids.some(id => compareIds(id, from) <= 0) || !ids.some(id => compareIds(id, top) >= 0)) return null;
+        return ids.filter(id => compareIds(id, from) > 0).length;
+    } catch {
+        return null;
+    }
 }
 
 const okCount = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 /** A kept state that adds up: counts that are counts, ids that are ids, before + after = count. */
 function wholeUnread(u: Unread): boolean {
-    if (!okCount(u.count) || typeof u.channelId !== "string" || (u.ackId !== null && !(typeof u.ackId === "string" && ID_RE.test(u.ackId)))) return false;
+    const idOrNone = (v: unknown) => v === undefined || v === null || (typeof v === "string" && ID_RE.test(v));
+    if (!okCount(u.count) || typeof u.channelId !== "string" || (u.ackId !== null && !(typeof u.ackId === "string" && ID_RE.test(u.ackId))) || !idOrNone(u.top)) return false;
     if (u.split === undefined) return true;
     const sp = u.split;
     return sp !== null && typeof sp === "object" && okCount(sp.before) && okCount(sp.after) && sp.before + sp.after === u.count
-        && typeof sp.splitAck === "string" && ID_RE.test(sp.splitAck);
+        && typeof sp.splitAck === "string" && ID_RE.test(sp.splitAck) && idOrNone(sp.top);
 }
 
 /** The loaded messages after `from` up to and including `to`; null when `from` is unknown or not loaded (not exact). Never throws. */
@@ -380,30 +388,37 @@ function readable(text: string, m: RawMessage, markup?: MarkupResolvers): string
     });
 }
 
-/** What a message says, as text for the summary: its text, else an embed's, else what it carries. */
+/**
+ * What a message says, as text for the summary: its text, else an embed's,
+ * else what it carries; cleaned as the relay cleans it (summaryText.ts, one
+ * copy), so a text sent here is never one the relay finds empty.
+ */
 export function messageText(m: RawMessage, markup?: MarkupResolvers): string {
     if (typeof m.type === "number" && !PERSON_TYPES.has(m.type)) return "";
     const parts: string[] = [];
-    if (typeof m.content === "string" && m.content.trim() !== "") parts.push(readable(m.content.trim(), m, markup));
+    const said = (t: unknown): string => typeof t === "string" && t.trim() !== "" ? summaryText(readable(t.trim(), m, markup)) : "";
+    const content = said(m.content);
+    if (content !== "") parts.push(content);
     if (parts.length === 0 && Array.isArray(m.embeds)) {
         for (const e of m.embeds) {
-            const t = [e?.title, e?.description].filter((x): x is string => typeof x === "string" && x.trim() !== "").join(": ");
-            if (t !== "") { parts.push(readable(t, m, markup)); break; }
+            const t = [said(e?.title), said(e?.description)].filter(x => x !== "").join(": ");
+            if (t !== "") { parts.push(t); break; }
         }
     }
     if (Array.isArray(m.attachments) && m.attachments.length > 0) parts.push(`[${m.attachments.length === 1 ? "an attachment" : `${m.attachments.length} attachments`}]`);
     if ((m.sticker_items ?? m.stickerItems ?? []).length > 0) parts.push("[a sticker]");
-    return shortenMiddle(parts.join(" "), SUMMARY_SEND_TEXT);
+    return summaryText(parts.join(" "));
 }
 
 /** The author's shown name (`nameOf` may know the server nickname). */
 export function authorName(m: RawMessage, nameOf?: (m: RawMessage) => string | null | undefined): string {
     let n: string | null | undefined = null;
     try { n = nameOf?.(m); } catch { n = null; }
-    if (typeof n === "string" && n.trim() !== "") return n.trim().slice(0, 64);
+    const shown = typeof n === "string" ? summaryName(n) : "";
+    if (shown !== "") return shown;
     const a = m.author;
     const name = a?.global_name ?? a?.globalName ?? a?.username;
-    return typeof name === "string" && name.trim() !== "" ? name.trim().slice(0, 64) : "someone";
+    return (typeof name === "string" ? summaryName(name) : "") || "someone";
 }
 
 /**
@@ -411,9 +426,11 @@ export function authorName(m: RawMessage, nameOf?: (m: RawMessage) => string | n
  * the relay's limits BEFORE it is sent (SUMMARY_SEND_CHARS of text,
  * SUMMARY_SEND_BYTES of JSON): the longest texts are shortened from the
  * middle to one common length, so every message reaches the model with its
- * start and its end. Only when even SUMMARY_FIT_FLOOR each does not fit
- * (never for 400 messages of text) do the oldest go; `count` says how many
- * were sent, `total` how many a person wrote. Null when nothing is left.
+ * start and its end. SUMMARY_FIT_FLOOR is counted in UTF-16 units, so 400
+ * messages at the floor always fit (16,000 units; at most ~150,000 bytes even
+ * with 64-unit names and 3-byte characters): the loop that drops the oldest
+ * is a guard that never runs for a real request. `count` says how many were
+ * sent, `total` how many a person wrote. Null when nothing is left.
  */
 export function summaryBody(messages: readonly RawMessage[], lang: string, nameOf?: (m: RawMessage) => string | null | undefined, markup?: MarkupResolvers): { json: string; count: number; total: number; } | null {
     const rows = messages
@@ -422,12 +439,10 @@ export function summaryBody(messages: readonly RawMessage[], lang: string, nameO
         .slice(-SUMMARY_MAX_MESSAGES);
     const enc = new TextEncoder();
     const jsonOf = (list: typeof rows, texts: string[]) => JSON.stringify({ lang, messages: list.map((r, i) => ({ ...r, t: texts[i] })) });
-    // Split once; every try below reuses it (the renderer must not stall on 400 long messages).
-    const split = rows.map(r => graphemes(r.t));
     for (let from = 0; from < rows.length; from += Math.max(1, Math.ceil((rows.length - from) / 20))) {
         const list = rows.slice(from);
         const fitted = fitTexts(list.map(r => r.t), texts =>
-            texts.reduce((n, t) => n + t.length, 0) <= SUMMARY_SEND_CHARS && enc.encode(jsonOf(list, texts)).length <= SUMMARY_SEND_BYTES, SUMMARY_FIT_FLOOR, split.slice(from));
+            withinMaxChars(texts) && enc.encode(jsonOf(list, texts)).length <= SUMMARY_SEND_BYTES);
         if (fitted) return { json: jsonOf(list, fitted), count: list.length, total: rows.length };
     }
     return null;
@@ -619,13 +634,17 @@ interface Result {
     summary: ChatSummary;
     /** Messages sent to the relay (with text). */
     count: number;
-    /** Messages read from Discord for it (all of them are done once seen, when markDone). */
+    /** Messages read from Discord for it (all of them are done once seen). */
     covered: number;
-    /** Messages a person wrote among them, and how many of those the model read (the relay's `covered`). */
+    /**
+     * Messages a person wrote among them, and how many of those the model read
+     * (the relay's `covered`; the relay leaves out only the oldest). Fewer
+     * read: the panel says "the latest X of Y". Seen, ALL of them are done all
+     * the same: an offer of the same messages again would cost another of the
+     * day's summaries for the same answer.
+     */
     persons: number;
     read: number;
-    /** The model read every message a person wrote: seen, they are done. Else nothing is marked done (the offer stays). */
-    markDone: boolean;
     /** What was new when the reader pressed. */
     total: number;
     more: boolean;
@@ -688,7 +707,8 @@ const errorClass = (e: unknown): string => {
 };
 const sameUnread = (a: Unread | null, b: Unread | null) =>
     a === b || (a !== null && b !== null && a.channelId === b.channelId && a.ackId === b.ackId && a.count === b.count && a.more === b.more && a.source === b.source
-        && a.split?.before === b.split?.before && a.split?.splitAck === b.split?.splitAck && a.split?.after === b.split?.after);
+        && (a.top ?? null) === (b.top ?? null)
+        && a.split?.before === b.split?.before && a.split?.splitAck === b.split?.splitAck && a.split?.after === b.split?.after && (a.split?.top ?? null) === (b.split?.top ?? null));
 const validId = (v: unknown): v is string => typeof v === "string" && ID_RE.test(v);
 const isThenable = (v: unknown): v is PromiseLike<unknown> => v !== null && typeof v === "object" && typeof (v as { then?: unknown; }).then === "function";
 
@@ -850,7 +870,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
      */
     const markOf = (channelId: string): string | null => {
         const r = states.get(channelId)?.result;
-        return laterMark(book.marks.get(channelId), r?.markDone ? r.mark : undefined);
+        return laterMark(book.marks.get(channelId), r?.mark);
     };
 
     /** What is new for the reader in `channelId`: Discord's (and kept) unread, after their mark. */
@@ -1139,8 +1159,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             if (v?.kind === "done" && r && !r.seen) {
                 // Drawn: the reader sees it, so its messages are done (never offered again).
                 r.seen = true;
-                // Only a summary that read every message makes them done (a partial one says so in the panel).
-                if (r.markDone) setMark(channelId, r.mark);
+                // All of them, also when the model read only the latest (the panel says so): never the same summary twice.
+                setMark(channelId, r.mark);
                 changedSoon();
             }
             return v;
@@ -1294,10 +1314,10 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             }
             // What the model read: the relay says (the newest of those sent); an older relay: all sent.
             const read = Math.min(body.count, res.covered ?? body.count);
-            if (read < body.total) d.log(`the summary covers ${read} of ${body.total} messages; none is marked done`);
+            if (read < body.total) d.log(`the summary covers the latest ${read} of ${body.total} messages; the earlier ones are left out`);
             const result: Result = {
                 summary: res.summary, count: body.count, covered: messages.length, total: Math.max(unread.count, messages.length),
-                persons: body.total, read, markDone: read >= body.total,
+                persons: body.total, read,
                 more: unread.more, mark: newest, guildId: unread.guildId ?? d.guildOf(channelId), seen: false
             };
             finish(() => {
