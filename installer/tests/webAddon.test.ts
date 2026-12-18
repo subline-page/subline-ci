@@ -24,6 +24,8 @@ import {
 } from "../scripts/webManifest.mjs";
 
 const INSTALLER_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
+/** The product version: the patch-fix publish raises it on main (0.2.16 on 2026-12-18). */
+const PRODUCT_VERSION: string = JSON.parse(readFileSync(join(INSTALLER_DIR, "package.json"), "utf8")).version;
 const BROWSER_DIR = join(INSTALLER_DIR, "packaging", "browser");
 const WEB_DIR = join(INSTALLER_DIR, "build", "web");
 
@@ -33,11 +35,12 @@ const DISCORD = "https://*.discord.com/*";
 describe("the Chromium manifest (MV3)", () => {
     const m = chromiumManifest();
 
-    it("is Subline 0.2.9", () => {
+    it("is Subline, at the product's version (installer/package.json)", () => {
         expect(m.manifest_version).toBe(3);
         expect(m.name).toBe("Subline");
-        expect(m.version).toBe("0.2.15");
-        expect(ADDON_VERSION).toBe("0.2.15");
+        expect(m.version).toBe(PRODUCT_VERSION);
+        expect(ADDON_VERSION).toBe(PRODUCT_VERSION);
+        expect(PRODUCT_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
         expect(m.homepage_url).toBe("https://subline.page");
     });
 
@@ -93,10 +96,10 @@ describe("the Chromium manifest (MV3)", () => {
 describe("the Firefox manifest (MV2)", () => {
     const m = firefoxManifest();
 
-    it("is Subline 0.2.9 with its own add-on id", () => {
+    it("is Subline at the product's version, with its own add-on id", () => {
         expect(m.manifest_version).toBe(2);
         expect(m.name).toBe(ADDON_NAME);
-        expect(m.version).toBe("0.2.15");
+        expect(m.version).toBe(PRODUCT_VERSION);
         expect(m.browser_specific_settings!.gecko.id).toBe("addon@subline.page");
         expect(m.browser_specific_settings!.gecko.strict_min_version).toBe("128.0");
         // Everything that leaves the device is declared; technical data
