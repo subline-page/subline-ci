@@ -722,12 +722,17 @@ jobs:
         id: boot
         if: ${{ !contains(steps.*.outcome, 'failure') }}
         continue-on-error: true
+        env:
+          # The real relay round trip (bootCheck.mjs THE REAL RELAY): the CI install linked to the CI Discord account.
+          SUBLINE_CI_INSTALL: ${{ secrets.SUBLINE_CI_INSTALL }}
+          SUBLINE_CI_CODE: ${{ secrets.SUBLINE_CI_CODE }}
         run: |
+          relay=(); [ -n "$SUBLINE_CI_INSTALL" ] && relay=(--require-relay)
           mkdir -p gate/boot
           for ch in stable ptb canary; do
             for try in 1 2; do
               set +e
-              (cd "$RUNNER_TEMP/boot" && node bootCheck.mjs --addon "$ADDON" --channel "$ch" --label candidate --translate --json "$GITHUB_WORKSPACE/gate/boot/boot-$ch.json")
+              (cd "$RUNNER_TEMP/boot" && node bootCheck.mjs --addon "$ADDON" --channel "$ch" --label candidate --translate "${relay[@]}" --json "$GITHUB_WORKSPACE/gate/boot/boot-$ch.json")
               code=$?
               set -e
               [ "$code" = 2 ] || break   # inconclusive (Discord, Cloudflare, the network): one more try

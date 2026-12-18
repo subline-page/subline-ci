@@ -56,6 +56,23 @@
  *       The relay event (track "watch") for the urgent fixes new to the issue.
  *       Its id hashes their SHAs, so the relay mails once. None new: exit 3.
  *
+ *   fit-rewrites --rewrites FILE --main-rewrites FILE --vencord DIR [--write]
+ *       THE LIVE RELEASE'S VENCORD FIXES ON A NEWER VENCORD (owner-page row
+ *       31, 2026-12-18: compat 0.2.15 on v1.15.22 stopped at "Cannot rewrite
+ *       chatButtons.ts ... found 0", because v1.15.22 already has that fix).
+ *       FILE: the candidate's installer/scripts/vencordRewrites.mjs (the live
+ *       release's). DIR: the new Vencord's untouched source. Each of FILE's
+ *       UPSTREAM_PATCH_FIXES whose anchor is gone is checked: the new Vencord
+ *       HAS it when the fix's result is there, or main's entry of the same
+ *       file and name proves it (main's upstreamHasFix). Only those are
+ *       skipped, and only on that exact file (its SHA-256): with --write a
+ *       machine block (fitBlock) goes at the end of FILE. Anything else (the
+ *       anchor changed, duplicated, the file gone) is left to stop the build
+ *       with its cause. Prints one line per fix; exit 0.
+ *       Without --write, with FILE already carrying a block: prints whether
+ *       the block is exactly what this computes (the publish step's recheck),
+ *       exit 1 when not.
+ *
  *   test-diff --base FILE --head FILE
  *       Two vitest JSON reports (--reporter=json): the live release's and the
  *       candidate's. Exit 1 when a test fails on the candidate that did not
@@ -66,9 +83,9 @@
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -360,6 +377,82 @@ export function testDiff(base, head) {
     return { ok: added.length === 0 && (head.numTotalTests ?? 1) > 0, added, shared: h.filter(t => b.has(t)) };
 }
 
+/* =========================================================== fit-rewrites == */
+
+/** The first line of the machine block fit-rewrites appends; nothing after it is the live release's own. */
+export const FIT_BLOCK_START = "// ==== Subline compat: fixes the new Vencord already has (machine block: scripts/compat.mjs fit-rewrites) ====";
+
+const occurrences = (text, sub) => { if (!sub) return 0; let n = 0; for (let i = text.indexOf(sub); i !== -1; i = text.indexOf(sub, i + sub.length)) n++; return n; };
+export const sha256 = text => createHash("sha256").update(text, "utf8").digest("hex");
+
+/**
+ * Which of the live release's UPSTREAM_PATCH_FIXES does the new Vencord
+ * already have? fixes: the live entries; mainFixes: main's; read(file): the
+ * new Vencord's untouched file, or null. Skipped only on proof: the anchor is
+ * gone AND the fix's result is in the file (a non-empty `to`), or main's
+ * entry of the same file and name has its anchor gone and its result there.
+ * Everything else stays, so the build stops with its cause.
+ */
+export function fitRewrites(fixes, mainFixes, read) {
+    const has = [], rows = [];
+    for (const fix of fixes) {
+        const src = read(fix.file);
+        const row = { file: fix.file, what: fix.what };
+        if (typeof src !== "string") { rows.push({ ...row, skip: false, why: "the file is gone from the new Vencord: the build stops" }); continue; }
+        const n = occurrences(src, fix.from);
+        if (n === 1) { rows.push({ ...row, skip: false, why: "applies (its anchor is there once)" }); continue; }
+        if (n > 1) { rows.push({ ...row, skip: false, why: `its anchor is there ${n} times: the build stops` }); continue; }
+        const own = fix.to !== "" && src.includes(fix.to);
+        const main = !own && (mainFixes ?? []).find(m => m.file === fix.file && m.what === fix.what && m.to !== "" && occurrences(src, m.from) === 0 && src.includes(m.to));
+        if (own || main) {
+            const why = own ? "the new Vencord has its result" : "the new Vencord has it (main's same fix proves it)";
+            has.push({ file: fix.file, what: fix.what, sha256: sha256(src) });
+            rows.push({ ...row, skip: true, why });
+        } else {
+            rows.push({ ...row, skip: false, why: "its anchor is gone and the new Vencord does not have the fix: the build stops" });
+        }
+    }
+    return { has, rows };
+}
+
+/**
+ * The machine block for `has` (fitRewrites). It wraps the live release's
+ * fixUpstreamPatches: on a file whose SHA-256 is one proven, the fixes proven
+ * there are skipped and every other fix applies exactly as before; any other
+ * source (another Vencord, a test's fixture) goes to the live function
+ * unchanged, so the live release's own tests keep their results.
+ */
+export function fitBlock(has) {
+    if (has.length === 0) return "";
+    return [
+        "",
+        FIT_BLOCK_START,
+        "// The pinned Vencord already has these fixes; on exactly these files (SHA-256) they are skipped.",
+        "// Anything else goes to the live release's fixUpstreamPatches unchanged.",
+        'import { createHash as sublineCompatHash } from "node:crypto";',
+        `const SUBLINE_COMPAT_HAS = ${JSON.stringify(has)};`,
+        "const sublineLiveFixUpstreamPatches = fixUpstreamPatches;",
+        "// eslint-disable-next-line no-func-assign",
+        "fixUpstreamPatches = function (file, source, ...rest) {",
+        '    const sha = sublineCompatHash("sha256").update(source, "utf8").digest("hex");',
+        "    const skip = SUBLINE_COMPAT_HAS.filter(h => h.file === file && h.sha256 === sha).map(h => h.what);",
+        "    if (skip.length === 0) return sublineLiveFixUpstreamPatches(file, source, ...rest);",
+        "    let out = source;",
+        "    for (const fix of UPSTREAM_PATCH_FIXES) {",
+        "        if (fix.file === file && !skip.includes(fix.what)) out = rewriteExactlyOnce(out, fix.from, fix.to, { file, what: fix.what });",
+        "    }",
+        "    return out;",
+        "};",
+        ""
+    ].join("\n");
+}
+
+/** FILE's text without a machine block (the live release's own), and the block found, or "". */
+export function splitFitBlock(text) {
+    const i = text.indexOf("\n" + FIT_BLOCK_START);
+    return i === -1 ? { own: text, block: "" } : { own: text.slice(0, i), block: text.slice(i) };
+}
+
 /* =================================================================== main == */
 
 function ghHeaders() {
@@ -404,6 +497,35 @@ function preparedIo(repo) {
 function runUrlFromEnv() {
     const env = process.env;
     return `${env.GITHUB_SERVER_URL ?? "https://github.com"}/${env.GITHUB_REPOSITORY ?? "surfer05/subline-dev"}/actions/runs/${env.GITHUB_RUN_ID ?? "0"}`;
+}
+
+async function fitRewritesCli(arg, write) {
+    const file = resolve(arg("--rewrites")), mainFile = resolve(arg("--main-rewrites")), dir = resolve(arg("--vencord"));
+    const text = readFileSync(file, "utf8");
+    const { own, block } = splitFitBlock(text);
+    // The live release's module, as it was (a copy without any block), and main's.
+    const tmp = join(dirname(file), `.compat-live-${process.pid}.mjs`);
+    writeFileSync(tmp, own);
+    let live, mainMod;
+    try {
+        live = await import(`${pathToFileURL(tmp).href}?t=${Date.now()}`);
+        mainMod = await import(`${pathToFileURL(mainFile).href}?t=${Date.now()}`);
+    } finally {
+        try { unlinkSync(tmp); } catch { /* gone */ }
+    }
+    const read = f => { const p = join(dir, f); return existsSync(p) ? readFileSync(p, "utf8") : null; };
+    const { has, rows } = fitRewrites(live.UPSTREAM_PATCH_FIXES ?? [], mainMod.UPSTREAM_PATCH_FIXES ?? [], read);
+    for (const r of rows) console.log(`${r.skip ? "SKIP" : "keep"}  ${r.file}: ${r.what} — ${r.why}`);
+    const want = fitBlock(has);
+    if (write) {
+        if (block !== "") { console.error("compat: the file already has a machine block"); return 2; }
+        if (want !== "") writeFileSync(file, own + want);
+        console.log(want === "" ? "Nothing to skip: the file is unchanged." : `Machine block written: ${has.length} fix(es) skipped on the proven files.`);
+        return 0;
+    }
+    if (block === want) { console.log(block === "" ? "No machine block, and none is due." : "The machine block is exactly the proven one."); return 0; }
+    console.log("The machine block is NOT the proven one.");
+    return 1;
 }
 
 function main(argv) {
@@ -484,6 +606,7 @@ function main(argv) {
         process.stdout.write(compatNotes(arg("--version"), arg("--from"), arg("--to")));
         return 0;
     }
+    if (cmd === "fit-rewrites") return fitRewritesCli(arg, rest.includes("--write"));
     if (cmd === "test-diff") {
         const r = testDiff(readJson(arg("--base")), readJson(arg("--head")));
         for (const t of r.shared) console.log(`fails on the live release too (not counted): ${t}`);
@@ -491,7 +614,7 @@ function main(argv) {
         console.log(r.ok ? `No new test failure (${r.shared.length} shared with the live release).` : `${r.added.length} new test failure(s).`);
         return r.ok ? 0 : 1;
     }
-    console.error("usage: compat.mjs newest-tag|pin|bump|boot-decide|boot-event|urgent-plan|prepared|urgent-event|release-gate|notes|test-diff ...");
+    console.error("usage: compat.mjs newest-tag|pin|bump|boot-decide|boot-event|urgent-plan|prepared|urgent-event|release-gate|notes|fit-rewrites|test-diff ...");
     return 2;
 }
 

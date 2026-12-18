@@ -42,6 +42,29 @@
  * a `translate` object { ok, status, why, ...diagnostics }.
  * --translate-negative (test only): the stub answers "no translation needed"
  * instead, which must read FAIL (proves the check can fail).
+ *
+ * THE REAL RELAY (owner, 2026-12-18: "we should have real proof"). With a CI
+ * credential in the environment (SUBLINE_CI_INSTALL: a free_<hex> install
+ * linked to the CI Discord account, which holds an AI plan; SUBLINE_CI_CODE:
+ * optional, the code it presents, else the install itself), the test
+ * message's translation is NOT canned: the request the plugin built in the
+ * page (only the test message kept, no context lines) goes from this Node
+ * process to the real relay
+ * (relay.subline.page/v1/translate, the headers engines/relay.ts
+ * relayHeaders sends) and the relay's real answer (the real model's
+ * translation) goes back to the plugin, which must draw it. The browser
+ * itself still never reaches the relay. One short message per run and
+ * channel. Pass needs: the relay answered, its translation of the test
+ * message is a real English translation (not the source, not empty, the
+ * meaning's words there), and that text is on screen.
+ * Every relay problem (no credential with --require-relay, unreachable, a
+ * timeout, 429, the CI code's daily cap, a refusal, a wrong answer) is a
+ * PIPELINE DEFECT: the plugin side still runs on the offline stand-in (so a
+ * broken add-on still reads FAIL), but the verdict is inconclusive (exit 2,
+ * never a pass) and `translate.relay` says which. The workflows file
+ * inconclusive as a pipeline defect: the owner page shows it, no mail.
+ * Without a credential and without --require-relay: the canned stand-in, and
+ * `translate.relay` says "not tested" (the why says so too).
  */
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -49,6 +72,92 @@ import { fileURLToPath } from "node:url";
 
 /** The relay's host. With --translate it does not resolve in the browser at all. */
 export const RELAY_HOST = "relay.subline.page";
+export const RELAY_TRANSLATE_URL = `https://${RELAY_HOST}/v1/translate`;
+/** The real relay's answer must come within this: inside the in-page wait for the drawn line (translateOptions renderMs, 15 s). */
+export const RELAY_TIMEOUT_MS = 12_000;
+
+/**
+ * One translation request, as the plugin built it, to the REAL relay, with
+ * the headers engines/relay.ts relayHeaders sends. Never throws. Resolves
+ * { ok: true, status, body } or { ok: false, kind, status?, error?, ms }:
+ * kind "unreachable" (no answer), "timeout", "rate" (429 with a retry),
+ * "cap" (429: the CI code's day is used up), "refused" (401/402/403/409: the
+ * credential), "relay" (5xx or a body that is not the relay's JSON).
+ */
+export async function realRelayTranslate({ reqJson, credential, install, clientVersion, fetchImpl = fetch, timeoutMs = RELAY_TIMEOUT_MS, url = RELAY_TRANSLATE_URL }) {
+    const t0 = Date.now();
+    const headers = {
+        authorization: `Bearer ${credential}`,
+        "x-subline-client": `vcTranslate/${clientVersion}`,
+        "x-subline-api": "3",
+        "x-subline-ai-only": "1",
+        "x-subline-install": install,
+        "content-type": "application/json"
+    };
+    let res;
+    try {
+        res = await fetchImpl(url, { method: "POST", headers, body: reqJson, signal: AbortSignal.timeout(timeoutMs) });
+    } catch (err) {
+        const name = err?.name ?? "";
+        const kind = name === "TimeoutError" || name === "AbortError" ? "timeout" : "unreachable";
+        return { ok: false, kind, error: String(err?.message ?? err).slice(0, 200), ms: Date.now() - t0 };
+    }
+    let body = null;
+    try { body = await res.json(); } catch { body = null; }
+    const word = body && typeof body.error === "string" ? body.error.slice(0, 80) : "";
+    if (res.status === 200 && body && body.ok === true && Array.isArray(body.results)) return { ok: true, status: 200, body, ms: Date.now() - t0 };
+    let kind;
+    if (res.status === 429) kind = /limit|cap|daily|quota|paused/i.test(word) && !(typeof body?.retryAfterMs === "number" && body.retryAfterMs < 120_000) ? "cap" : "rate";
+    else if ([401, 402, 403, 409].includes(res.status)) kind = "refused";
+    else kind = "relay";
+    return { ok: false, kind, status: res.status, error: word || `HTTP ${res.status}`, ms: Date.now() - t0 };
+}
+
+/**
+ * Words of the test message's meaning, per reading language: a real
+ * translation has one. The test message is Spanish, or German for a Spanish
+ * reader (driveTranslation); a fresh CI profile reads English.
+ */
+export const MEANING_WORDS = {
+    en: /\b(tomorrow|meeting|team|hello|hi|hey|everyone|today|see you)\b/i,
+    es: /(mañana|reunión|equipo|hola|todos|hoy)/i
+};
+
+/**
+ * Is the relay's answer a real translation of the test message? Resolves
+ * { ok: true, text, lang } or { ok: false, kind: "wrong", error }.
+ */
+export function judgeRelayAnswer(body, messageId, sourceText, targetLang = "en") {
+    const lang = String(targetLang ?? "en").toLowerCase().slice(0, 2);
+    const words = MEANING_WORDS[lang];
+    if (!words) return { ok: false, kind: "wrong", error: `the check cannot judge a translation into ${JSON.stringify(String(targetLang).slice(0, 12))}` };
+    const rows = Array.isArray(body?.results) ? body.results : [];
+    const row = rows.find(r => r && r.id === messageId);
+    if (!row) return { ok: false, kind: "wrong", error: "the relay's answer has no row for the test message" };
+    if (row.failed === true) return { ok: false, kind: "wrong", error: "the relay answered the test message as failed" };
+    if (row.skip === true) return { ok: false, kind: "wrong", error: "the relay said the test message needs no translation" };
+    const text = typeof row.text === "string" ? row.text.trim() : "";
+    if (text === "") return { ok: false, kind: "wrong", error: "the relay's translation is empty" };
+    if (text.toLowerCase() === String(sourceText).trim().toLowerCase()) return { ok: false, kind: "wrong", error: "the relay answered the source text unchanged" };
+    if (!words.test(text)) return { ok: false, kind: "wrong", error: `the relay's translation does not carry the message's meaning: ${JSON.stringify(text.slice(0, 120))}` };
+    return { ok: true, text, lang: typeof row.lang === "string" ? row.lang : null };
+}
+
+/** The one line a relay problem is reported with (pipeline defect, never the add-on's fault). */
+export function relayDefect(r) {
+    const what = {
+        "no-credential": "no CI relay credential (secret SUBLINE_CI_INSTALL) was given",
+        unreachable: "the real relay could not be reached",
+        timeout: `the real relay did not answer within ${RELAY_TIMEOUT_MS / 1000} s`,
+        rate: "the real relay rate-limited the check (429)",
+        cap: "the CI code's daily cap is used up (429)",
+        refused: "the real relay refused the CI credential",
+        relay: "the real relay answered with an error",
+        wrong: "the real relay's answer was not a real translation",
+        "not-called": "the plugin's request never reached the real relay"
+    }[r?.kind] ?? "the real relay round trip did not complete";
+    return `Pipeline defect: ${what}${r?.error ? ` (${r.error})` : ""}.`;
+}
 
 /**
  * The offline stand-in for the add-on's web transport (transport.ts contract).
@@ -81,6 +190,17 @@ export function makeStubTransport(o) {
             const msgs = Array.isArray(req?.messages) ? req.messages.filter(m => m && typeof m.id === "string") : [];
             note("translateBatch", { engine, ids: msgs.map(m => m.id), targetLang: req?.targetLang ?? null, mode: req?.mode ?? null });
             if (req === null) return { ok: false, error: "HTTP 400 the request was not JSON" };
+            // The REAL relay (Node side, page.exposeFunction): the plugin's own request, its real answer.
+            if (o.real === true && typeof globalThis.__sublineBootRelay === "function" && o.negative !== true) {
+                let r = null;
+                try { r = await globalThis.__sublineBootRelay(reqJson); } catch (err) { r = { ok: false, kind: "unreachable", error: String(err?.message ?? err).slice(0, 200) }; }
+                note("realRelay", { ok: r?.ok === true, kind: r?.kind ?? null, status: r?.status ?? null });
+                if (r?.ok === true && r.body && Array.isArray(r.body.results)) {
+                    try { globalThis.__sublineBootRelayAnswers = Object.assign(globalThis.__sublineBootRelayAnswers ?? {}, r.answers ?? {}); } catch { /* checked on screen */ }
+                    return { ok: true, results: r.body.results, quotaLimitPerMinute: r.body.rpmLimit ?? 60, serverNow: typeof r.body.now === "number" ? r.body.now : now() };
+                }
+                // A relay problem: the canned answer, so the plugin side is still tested (the verdict is a pipeline defect).
+            }
             const results = msgs.map(m => o.negative === true
                 ? { id: m.id, skip: true }
                 : { id: m.id, lang: o.sourceLang, text: o.canned, skip: false });
@@ -139,8 +259,13 @@ export function bootVerdict(control, withAddon) {
  * did not appear: the add-on's fault), "harness" (the test could not run, for
  * a reason that is not the add-on's). Anything else is a broken harness too.
  */
-export function translateVerdict(boot, t) {
+export function translateVerdict(boot, t, relay = null) {
     if (boot.verdict !== "pass") return boot;
+    if (t?.status === "ok" && relay && relay.ok !== true && relay.required !== false) {
+        return { verdict: "inconclusive", why: `Discord rendered with Vencord and Subline running and the plugin drew a translation, but the real relay was not proven: ${relayDefect(relay)}` };
+    }
+    if (t?.status === "ok" && relay?.ok === true) return { verdict: "pass", why: `Discord rendered with Vencord and Subline running, and a test message was translated end to end through the REAL relay (${JSON.stringify(String(relay.text ?? "").slice(0, 80))}).` };
+    if (t?.status === "ok" && relay && relay.required === false) return { verdict: "pass", why: "Discord rendered with Vencord and Subline running, and a test message was translated end to end (offline stand-in: the real relay was NOT tested, no CI credential)." };
     if (t?.status === "ok") return { verdict: "pass", why: "Discord rendered with Vencord and Subline running, and a test message was translated end to end." };
     if (t?.status === "broken") return { verdict: "fail", why: `Discord rendered with Vencord and Subline running, but translation is broken: ${t.why}` };
     return { verdict: "inconclusive", why: `Discord rendered with Vencord and Subline running, but the translation check could not run: ${t?.why ?? "no result"}` };
@@ -304,13 +429,25 @@ async function driveTranslation(o) {
         if (sentId === null) return result("broken", `The plugin never sent the test message to the relay (${o.attempts} tries, ${o.requestMs / 1000} s each).`);
         step("the plugin sent the test message to the stub relay");
 
-        const shown = () => (box.textContent ?? "").includes(o.canned);
+        // What must be on screen: the real relay's translation when it answered, else the canned stand-in.
+        // Read at each look, not once: the real relay answers after the request is sent, and the
+        // plugin draws only what the transport returned (so the record is final by the time it draws).
+        // Compared on letters and digits only, so the plugin's markdown and quote rendering never matter.
+        const bare = t => String(t ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+        const expected = () => {
+            const real = (globalThis.__sublineBootRelayAnswers ?? {})[sentId];
+            return typeof real === "string" && bare(real) !== "" ? real : o.canned;
+        };
+        const shown = () => bare(box.textContent).includes(bare(expected()));
         const shownBy = Date.now() + o.renderMs;
         while (Date.now() < shownBy && !shown()) await sleep(200);
         d.shown = (box.textContent ?? "").slice(0, 300);
+        d.expected = expected() === o.canned ? "canned" : "relay";
         if (!shown()) return result("broken", `The relay answered the test message, but its translation never appeared under it (shown: ${JSON.stringify(d.shown)}).`);
         step("the translation is on screen");
-        return result("ok", "The test message was translated end to end: the plugin sent it to the (stub) relay and drew the answer under the message.");
+        return result("ok", d.expected === "relay"
+            ? "The test message was translated end to end: the plugin sent it to the REAL relay (through this check) and drew the relay's real translation under the message."
+            : "The test message was translated end to end: the plugin sent it to the (stub) relay and drew the answer under the message.");
     } catch (err) {
         return result("harness", `The test itself threw: ${String(err?.message ?? err).slice(0, 300)}`);
     } finally {
@@ -321,11 +458,12 @@ async function driveTranslation(o) {
 }
 
 /** The in-page options for one translation test. */
-export function translateOptions(negative, nonce) {
+export function translateOptions(negative, nonce, real = false) {
     return {
         canned: `Subline boot check translation ${nonce}`,
         sourceLang: "es",
         negative,
+        real: real === true,
         ids: {
             user: "1180000000000000001", channel: "1180000000000000002", guild: "1180000000000000003",
             author: "1180000000000000004", messageBase: "1180000000000000101"
@@ -343,13 +481,36 @@ async function main() {
     const label = arg("label") ?? "store";
     const negative = flag("translate-negative");
     const translate = flag("translate") || negative;
+    // The real relay: the CI install (linked to the CI Discord account) and, optionally, the code it presents.
+    const ciInstall = (process.env.SUBLINE_CI_INSTALL ?? "").trim();
+    const ciCode = (process.env.SUBLINE_CI_CODE ?? "").trim();
+    const requireRelay = flag("require-relay");
+    const realRelay = translate && !negative && /^free_[0-9a-f]{32}$/.test(ciInstall);
     const HOST = { stable: "discord.com", ptb: "ptb.discord.com", canary: "canary.discord.com" }[channel];
     if (!addon || !HOST) { console.error("usage: bootCheck.mjs --addon <dir> --channel stable|ptb|canary [--json out]"); process.exit(64); }
 
     const RENDER_MS = 45_000;   // Discord's UI must appear within this, counted from navigation
     const SETTLE_MS = 8_000;    // after it appears, keep listening for late crashes
     const { default: puppeteer } = await import("puppeteer");
-    const tOpts = translate ? translateOptions(negative, Math.random().toString(36).slice(2, 10)) : null;
+    const tOpts = translate ? translateOptions(negative, Math.random().toString(36).slice(2, 10), realRelay) : null;
+    let addonVersion = null;
+    try { addonVersion = JSON.parse(readFileSync(join(addon, "manifest.json"), "utf8")).version ?? null; } catch { /* reported as null */ }
+    /** The real relay's outcome for the test message: the first success, else the last problem. */
+    let relayOutcome = translate && !negative ? (realRelay ? { ok: false, kind: "not-called" } : { ok: false, kind: "no-credential", required: requireRelay }) : null;
+    const testIds = tOpts ? new Set(Array.from({ length: tOpts.attempts }, (_, i) => (BigInt(tOpts.ids.messageBase) + BigInt(i)).toString())) : new Set();
+    const relayCall = async reqJson => {
+        let req = null;
+        try { req = JSON.parse(reqJson); } catch { /* the relay refuses it */ }
+        const test = (Array.isArray(req?.messages) ? req.messages : []).find(m => testIds.has(m?.id));
+        // Only the test message goes to the real relay (one short message per run): anything else the plugin sends is answered canned.
+        if (!test) return { ok: false, kind: "not-test" };
+        const r = await realRelayTranslate({ reqJson: JSON.stringify({ ...req, messages: [test], context: [] }), credential: ciCode || ciInstall, install: ciInstall, clientVersion: addonVersion ?? "0.0.0" });
+        if (!r.ok) { if (relayOutcome?.ok !== true) relayOutcome = { ok: false, kind: r.kind, status: r.status ?? null, error: r.error ?? null, ms: r.ms }; return r; }
+        const j = judgeRelayAnswer(r.body, test.id, test.text, typeof req?.targetLang === "string" ? req.targetLang : "en");
+        if (!j.ok) { if (relayOutcome?.ok !== true) relayOutcome = { ok: false, kind: j.kind, status: 200, error: j.error, ms: r.ms }; return { ok: false, kind: j.kind, error: j.error }; }
+        relayOutcome = { ok: true, text: j.text, lang: j.lang, status: 200, ms: r.ms };
+        return { ok: true, body: r.body, answers: { [test.id]: j.text } };
+    };
 
     /** One run. withAddon=false is the control: same browser, same page, no add-on. */
     async function run(withAddon) {
@@ -372,6 +533,7 @@ async function main() {
                 if (m.type() === "error") errors.push("console: " + t.slice(0, 500));
                 if (/Vencord|Patcher|Subline|VcTranslate/i.test(t)) logs.push(m.type() + ": " + t.slice(0, 300));
             });
+            if (testing && realRelay) await page.exposeFunction("__sublineBootRelay", relayCall);
             if (testing) await page.evaluateOnNewDocument(stubInstallSource(tOpts));
             await page.goto(`https://${HOST}/login`, { waitUntil: "domcontentloaded", timeout: 60_000 });
 
@@ -432,12 +594,9 @@ async function main() {
         const { status = "skipped", why = "no result", ...rest } = withAddon.translate ?? {};
         delete withAddon.translate;
         // What the verdict was decided on comes first.
-        tr = { ok: status === "ok", status, why, ...rest };
+        tr = { ok: status === "ok", status, why, ...rest, relay: relayOutcome };
     }
-    const { verdict, why } = translate ? translateVerdict(boot, tr) : boot;
-
-    let addonVersion = null;
-    try { addonVersion = JSON.parse(readFileSync(join(addon, "manifest.json"), "utf8")).version ?? null; } catch { /* reported as null */ }
+    const { verdict, why } = translate ? translateVerdict(boot, tr, relayOutcome) : boot;
     const report = { label, addonVersion, channel, host: HOST, addon, verdict, why, control, withAddon };
     if (translate) report.translate = tr;
     if (jsonOut) writeFileSync(jsonOut, JSON.stringify(report, null, 2));
@@ -446,6 +605,7 @@ async function main() {
     for (const e of (withAddon.errors ?? []).slice(0, 15)) console.log("  ! " + e);
     if (translate) {
         console.log(`  translate${negative ? " (negative test)" : ""}: ${tr.status} in ${tr.totalMs ?? 0} ms — ${tr.why}`);
+        if (relayOutcome) console.log(`  real relay: ${relayOutcome.ok ? `OK ${JSON.stringify(String(relayOutcome.text).slice(0, 80))} in ${relayOutcome.ms} ms` : relayDefect(relayOutcome)}`);
         for (const s of tr.steps ?? []) console.log("    " + s);
         for (const e of tr.pageErrors ?? []) console.log("  ! " + e);
     }

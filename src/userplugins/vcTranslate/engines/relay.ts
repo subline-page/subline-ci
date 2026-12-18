@@ -1113,11 +1113,24 @@ export interface ChatSummary { gist: string; topics: SummaryTopic[]; }
  * sense), "network" (no answer).
  */
 export type RelaySummaryResult =
-    | { ok: true; summary: ChatSummary; left?: number; }
+    | { ok: true; summary: ChatSummary; left?: number; /** How many of the sent messages the model read (the newest ones); absent from older relays. */ covered?: number; }
     | { ok: false; error: "ai_required" | "summary_limit" | "off" | "not_linked" | "rejected" | "unavailable" | "network"; status?: number; retryAfterMs?: number; };
 
 const SUMMARY_ID_RE = /^\d{1,20}$/;
-const str = (v: unknown, max: number): string | null => typeof v === "string" && v.trim() !== "" ? v.slice(0, max) : null;
+let segmenter: Intl.Segmenter | null | undefined;
+/**
+ * A text field of the answer, or null. At most `max` visible characters,
+ * never cut inside a flag, an emoji or a letter with its marks. The relay cuts
+ * first and at a word (summary.ts ceilings); this only keeps a wrong answer
+ * from drawing a wall of text.
+ */
+const str = (v: unknown, max: number): string | null => {
+    if (typeof v !== "string" || v.trim() === "") return null;
+    if (v.length <= max) return v;
+    if (segmenter === undefined) { try { segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" }); } catch { segmenter = null; } }
+    const g = segmenter ? Array.from(segmenter.segment(v), x => x.segment) : [...v];
+    return g.length <= max ? v : g.slice(0, max).join("");
+};
 
 /**
  * The summary in an answer, read strictly, or null. At most 5 topics, 5
@@ -1127,11 +1140,11 @@ const str = (v: unknown, max: number): string | null => typeof v === "string" &&
  */
 export function summaryFrom(raw: unknown): ChatSummary | null {
     const o = raw as any;
-    const gist = str(o?.gist, 80);
+    const gist = str(o?.gist, 120);
     if (gist === null || !Array.isArray(o?.topics)) return null;
     const topics: SummaryTopic[] = [];
     for (const t of o.topics.slice(0, 5)) {
-        const name = str(t?.name, 60), text = str(t?.text, 600);
+        const name = str(t?.name, 80), text = str(t?.text, 600);
         if (name === null || text === null) continue;
         const people = Array.isArray(t.people) ? t.people.filter((p: unknown): p is string => typeof p === "string" && p !== "").slice(0, 5).map((p: string) => p.slice(0, 64)) : [];
         const start = typeof t.start === "string" && SUMMARY_ID_RE.test(t.start) ? t.start : null;
@@ -1157,7 +1170,11 @@ export async function fetchRelaySummary(
         if (res.ok && body?.ok === true) {
             const summary = summaryFrom(body);
             if (summary === null) return { ok: false, error: "unavailable", status: res.status };
-            return { ok: true, summary, ...(typeof body.left === "number" && body.left >= 0 ? { left: body.left } : {}) };
+            return {
+                ok: true, summary,
+                ...(typeof body.left === "number" && body.left >= 0 ? { left: body.left } : {}),
+                ...(Number.isSafeInteger(body.covered) && body.covered >= 0 ? { covered: body.covered } : {})
+            };
         }
         const word = body && typeof body.error === "string" ? body.error : "";
         const retryAfterMs = typeof body?.retryAfterMs === "number" && body.retryAfterMs > 0 ? body.retryAfterMs : undefined;

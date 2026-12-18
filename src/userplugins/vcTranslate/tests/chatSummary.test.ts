@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
     afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, mergeUnread, messageText,
     nextUtcMidnight, parseDoneBook, type RawMessage, serializeDoneBook, SUMMARY_COPY, SUMMARY_DONE_CAP, SUMMARY_LIMIT_MAX_MS, SUMMARY_MAX_MESSAGES,
-    SUMMARY_MIN_UNREAD, SUMMARY_PAGE, SUMMARY_SEND_BYTES, summaryBody, type SummaryDeps, type SummaryDiag, type Unread
+    SUMMARY_MIN_UNREAD, SUMMARY_PAGE, SUMMARY_SEND_BYTES, summaryBody, type SummaryDeps, type SummaryDiag, type Unread,
+    MIDDLE_MARK, SUMMARY_SEND_CHARS, SUMMARY_SEND_TEXT, summaryCovers
 } from "../chatSummary";
 import { type ChatSummary, fetchRelaySummary, FUNNEL_EVENTS, RELAY_SUMMARY_URL, summaryFrom } from "../engines/relay";
 import { sanitizeBeacon, sanitizeSummaryDiag, SUMMARY_DIAG_REASONS, SUMMARY_DIAG_SOURCES } from "../statusShape";
@@ -164,7 +165,7 @@ describe("Discord's unread state, read when needed (liveUnread, mergeUnread, aft
         expect(mergeUnread({ ...kept, count: 29 }, null)).toBeNull();
         expect(mergeUnread(kept, { ...kept, count: 45 })).toMatchObject({ count: 45, ackId: id(39) });
         expect(mergeUnread(kept, { ...kept, count: 12 })).toMatchObject({ count: 40, ackId: id(39) });
-        expect(mergeUnread(kept, { ...kept, ackId: id(79), count: 5 })).toEqual({ ...kept, count: 45, source: "kept" });
+        expect(mergeUnread(kept, { ...kept, ackId: id(79), count: 5 })).toEqual({ ...kept, count: 45, source: "kept", split: { before: 40, splitAck: id(79), after: 5 } });
         expect(mergeUnread(kept, { ...kept, ackId: id(10), count: 69 })).toMatchObject({ ackId: id(10), count: 69 });
         const small: Unread = { ...kept, ackId: id(1), count: 3 };
         expect(mergeUnread(small, { ...kept, ackId: id(500), count: 35 })).toMatchObject({ ackId: id(500), count: 35 });
@@ -1037,7 +1038,12 @@ describe("what is sent", () => {
         expect(messageText(raw(1, { content: "", embeds: [{ title: "Patch notes", description: "v2 is out" }] }))).toBe("Patch notes: v2 is out");
         expect(messageText(raw(1, { content: "look", attachments: [{}, {}] }))).toBe("look [2 attachments]");
         expect(messageText(raw(1, { type: 7, content: "joined" }))).toBe("");
-        expect([...messageText(raw(1, { content: "x".repeat(5000) }))].length).toBe(600);
+        // Longer than Discord's longest message: shortened from the middle, its start and end kept.
+        const long = messageText(raw(1, { content: "START " + "x".repeat(5000) + " END" }));
+        expect([...long].length).toBeLessThanOrEqual(SUMMARY_SEND_TEXT);
+        expect(long.startsWith("START")).toBe(true);
+        expect(long.endsWith("END")).toBe(true);
+        expect(messageText(raw(1, { content: "y".repeat(3000) }))).toBe("y".repeat(3000));
     });
 
     describe("mentions become names, never the number (owner screenshot 2026-12-06: <@302103675755692032> in a summary)", () => {
@@ -1081,6 +1087,82 @@ describe("what is sent", () => {
         const big = summaryBody(Array.from({ length: 400 }, (_, i) => raw(i, { content: "語".repeat(600) })), "en")!;
         expect(new TextEncoder().encode(big.json).length).toBeLessThanOrEqual(SUMMARY_SEND_BYTES);
         expect(summaryBody([raw(1, { content: "" })], "en")).toBeNull();
+    });
+});
+
+describe("WHAT THE MODEL READS (owner, 2026-12-18: never mark a message done that was not summarised; never drop a message's end)", () => {
+    const enc = new TextEncoder();
+    const sent = (b: { json: string; }) => JSON.parse(b.json).messages as Array<{ id: string; t: string; }>;
+    const textChars = (b: { json: string; }) => sent(b).reduce((n, m) => n + m.t.length, 0);
+
+    it("S1 the audit's case: 300 messages of ~400 characters: all 300 are sent, within the relay's limits, each with its start and end", () => {
+        const b = summaryBody(Array.from({ length: 300 }, (_, i) => raw(i, { content: `message ${i} ` + "palabra ".repeat(50) + `fin${i}` })), "en")!;
+        expect(b.count).toBe(300);
+        expect(b.total).toBe(300);
+        expect(textChars(b)).toBeLessThanOrEqual(SUMMARY_SEND_CHARS);
+        expect(enc.encode(b.json).length).toBeLessThanOrEqual(SUMMARY_SEND_BYTES);
+        sent(b).forEach((m, i) => { expect(m.t.startsWith(`message ${i} `)).toBe(true); expect(m.t.endsWith(`fin${i}`)).toBe(true); });
+    });
+
+    it("S2 the audit's case: the decision at the end of a 2,000-character message is sent", () => {
+        const long = "start " + "detalle ".repeat(240) + "DECISION: we meet friday at 6";
+        const b = summaryBody([raw(1, { content: long }), ...Array.from({ length: 29 }, (_, i) => raw(i + 2, { content: "ok" }))], "en")!;
+        expect(sent(b)[0]!.t).toContain("DECISION: we meet friday at 6");
+    });
+
+    it("S3 400 messages of 4,000 CJK characters (3 bytes each): all 400 sent, under the bytes limit, ends kept", () => {
+        const b = summaryBody(Array.from({ length: 400 }, (_, i) => raw(i, { content: "語".repeat(3990) + `終${i}` })), "en")!;
+        expect(b.count).toBe(400);
+        expect(enc.encode(b.json).length).toBeLessThanOrEqual(SUMMARY_SEND_BYTES);
+        expect(textChars(b)).toBeLessThanOrEqual(SUMMARY_SEND_CHARS);
+        sent(b).forEach((m, i) => expect(m.t.endsWith(`終${i}`)).toBe(true));
+    });
+
+    it("S4 visible characters: a shortened text never splits a flag, a skin-toned emoji or a letter with its mark", () => {
+        for (const unit of ["\u{1F1EE}\u{1F1F3}", "\u{1F44D}\u{1F3FD}", "e\u0301"]) {
+            const t = messageText(raw(1, { content: unit.repeat(5000) }));
+            expect([...t].filter(c => /\p{Regional_Indicator}/u.test(c)).length % 2).toBe(0);
+            expect(/(^|[^\u{1F44D}])\u{1F3FD}/u.test(t.replace(MIDDLE_MARK, ""))).toBe(false);
+            expect(/(^|[^e])\u0301/u.test(t)).toBe(false);
+        }
+    });
+
+    it("S5 the pathological case (400 messages of 11-unit family emoji): the oldest go, the body says how many a person wrote", () => {
+        const fam = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}";
+        const t0 = performance.now();
+        const b = summaryBody(Array.from({ length: 400 }, (_, i) => raw(i, { content: fam.repeat(4000) })), "en")!;
+        // The renderer must not stall: well under the 5 s test limit even on a loaded runner (about 0.3 s here).
+        expect(performance.now() - t0).toBeLessThan(4000);
+        expect(b.total).toBe(400);
+        expect(b.count).toBeLessThan(400);
+        expect(textChars(b)).toBeLessThanOrEqual(SUMMARY_SEND_CHARS);
+        expect(sent(b).at(-1)!.id).toBe(id(399));
+    });
+
+    it("S6 the relay read fewer than were sent (an older relay dropped the oldest): seen, nothing is marked done, the panel says so", async () => {
+        const { c, dp } = setup({}, { send: vi.fn(async () => ({ ok: true as const, summary: SUMMARY, left: 4, covered: 25 })) });
+        await c.press(CH);
+        const v = open(c) as any;
+        expect(v.kind).toBe("done");
+        expect(summaryCovers(v)).toBe(SUMMARY_COPY.covers(25, 40, false));
+        expect(dp.saved.data?.marks ?? []).toEqual([]);
+        c.close(CH);
+        // The offer stays: those messages were not summarised.
+        expect(c.view(CH, "chatbutton")?.kind).toBe("offer");
+    });
+
+    it("S7 the relay read every message: seen, they are done (no offer again), no partial line", async () => {
+        const { c, dp } = setup({}, { send: vi.fn(async () => ({ ok: true as const, summary: SUMMARY, left: 4, covered: 40 })) });
+        await c.press(CH);
+        const v = open(c) as any;
+        expect(summaryCovers(v)).toBeNull();
+        expect(dp.saved.data.marks).toEqual([[CH, id(79)]]);
+    });
+
+    it("S8 the answer's fields are capped by visible character, never inside a flag (engines/relay.ts summaryFrom)", () => {
+        const flags = "\u{1F1EE}\u{1F1F3}".repeat(300);
+        const s = summaryFrom({ gist: flags, topics: [{ name: flags, text: flags, people: [], start: null }] })!;
+        for (const x of [s.gist, s.topics[0]!.name, s.topics[0]!.text]) expect([...x].filter(c => /\p{Regional_Indicator}/u.test(c)).length % 2).toBe(0);
     });
 });
 
@@ -1314,5 +1396,197 @@ describe("on screen (summaryUi.tsx)", () => {
         expect(["subscribed", "buyer"].map(isPaidState)).toEqual([true, true]);
         expect(["on", "not_started", "ended", "off", "pending", undefined].map(isPaidState)).toEqual([false, false, false, false, false, false]);
         expect(SUMMARY_MIN_UNREAD).toBe(30);
+    });
+});
+
+describe("THE 999+ BADGE (owner, 2026-12-18: a voice chat showed 999+; status.json said 999999 kept)", () => {
+    const badge = (c: ReturnType<typeof createSummaryController>) => c.view(CH, "chatbutton")?.text;
+
+    it("RUNAWAY: Discord marks a voice chat read on open, 3 new messages stay unread; drawing it 50 times keeps 43", () => {
+        const { d, dp, c } = setup();
+        d.ackAll();
+        c.refresh(CH);
+        expect(badge(c)).toBe("40");
+        d.arrive(3);
+        for (let i = 0; i < 50; i++) expect(badge(c)).toBe("43");
+        for (let i = 0; i < 10; i++) c.refresh(CH);
+        expect(badge(c)).toBe("43");
+        expect(lastDiag(dp)).toMatchObject({ unread: 43, source: "kept" });
+    });
+
+    it("voice chat: Discord reads each new message too (nothing unread now): the kept count stays, new ones add once", () => {
+        const { d, dp, c } = setup();
+        d.ackAll();
+        c.refresh(CH);
+        d.arrive(3);
+        expect(badge(c)).toBe("43");
+        d.ackAll();
+        for (let i = 0; i < 5; i++) expect(badge(c)).toBe("43");
+        d.arrive(2);
+        for (let i = 0; i < 5; i++) expect(badge(c)).toBe("45");
+        d.ackAll();
+        d.arrive(1);
+        for (let i = 0; i < 5; i++) expect(badge(c)).toBe("46");
+        expect(lastDiag(dp)).toMatchObject({ unread: 46, source: "kept" });
+    });
+
+    it("partial read: Discord reads 20 of the 40, then 5 more come: 45, never 60 or more", () => {
+        const { d, c } = setup();
+        expect(badge(c)).toBe("40");
+        d.state.ackN = 59;
+        for (let i = 0; i < 5; i++) expect(badge(c)).toBe("40");
+        d.arrive(5);
+        for (let i = 0; i < 5; i++) expect(badge(c)).toBe("45");
+        d.state.ackN = 70;
+        for (let i = 0; i < 5; i++) expect(badge(c)).toBe("45");
+    });
+
+    it("the last read message not loaded (a short window): the count still never grows without new messages", () => {
+        const { d, c } = setup({ window: 10 });
+        d.ackAll();
+        c.refresh(CH);
+        expect(badge(c)).toBe("40");
+        d.arrive(3);
+        for (let i = 0; i < 20; i++) expect(badge(c)).toBe("43");
+        d.ackAll();
+        d.arrive(2);
+        for (let i = 0; i < 20; i++) expect(badge(c)).toBe("45");
+    });
+
+    it("WC1 10,000 draws and refreshes with no new message: the count never moves", () => {
+        const { d, dp, c } = setup();
+        d.ackAll();
+        c.refresh(CH);
+        d.arrive(3);
+        for (let i = 0; i < 10_000; i++) { c.view(CH, "chatbutton"); c.refresh(CH); }
+        expect(badge(c)).toBe("43");
+        expect(dp.diags.every(x => x.unread <= 43)).toBe(true);
+    });
+
+    it("WC2 partial read, then a flood of 5,000 messages: each counted once (5,040), stable", () => {
+        const { d, dp, c } = setup();
+        d.state.ackN = 59;
+        expect(badge(c)).toBe("40");
+        d.arrive(5000);
+        for (let i = 0; i < 100; i++) expect(badge(c)).toBe("999+");
+        expect(lastDiag(dp)).toMatchObject({ unread: 5040, source: "kept" });
+        d.ackAll();
+        d.arrive(10);
+        for (let i = 0; i < 100; i++) badge(c);
+        expect(lastDiag(dp)).toMatchObject({ unread: 5050 });
+    });
+
+    it("WC3 channel switch (also while a summary loads) and back: a fresh count from Discord, never the old one plus more", async () => {
+        const s = slowSend();
+        const { d, dp, c } = setup({}, { send: s.send });
+        d.ackAll();
+        c.refresh(CH);
+        d.arrive(3);
+        expect(badge(c)).toBe("43");
+        const p = c.press(CH);
+        await tick();
+        c.onChannelSelect(OTHER);
+        for (let i = 0; i < 50; i++) c.view(OTHER, "chatbutton");
+        c.onChannelSelect(CH);
+        s.answer({ ok: true, summary: SUMMARY });
+        await p;
+        for (let i = 0; i < 50; i++) c.view(CH, "chatbutton");
+        // Discord says 3 unread now: below 30, so no offer; never 43 + 3 + ...
+        expect(dp.diags.filter(x => x.unread > 43)).toEqual([]);
+    });
+
+    it("WC4 a kept state that is not whole (NaN, negative, huge, Infinity, a split that does not add up) is dropped, never grown", () => {
+        const good: Unread = { channelId: CH, guildId: GUILD, ackId: id(39), count: 40, more: false, source: "discord" };
+        const live: Unread = { ...good, ackId: id(79), count: 3 };
+        for (const bad of [NaN, -5, Infinity, 2 ** 60, 40.5] as number[]) {
+            expect(mergeUnread({ ...good, count: bad }, live)).toEqual(live);
+            expect(mergeUnread({ ...good, count: bad }, null)).toBeNull();
+        }
+        expect(mergeUnread({ ...good, count: 999_999, split: { before: 40, splitAck: id(79), after: 3 } }, live)).toEqual(live);
+        expect(mergeUnread({ ...good, ackId: "x" as any }, live)).toEqual(live);
+        // Discord itself saying something absurd: never more than the status limit, never NaN.
+        const dd = discord();
+        dd.rs.getUnreadCount.mockImplementation(() => 1e300);
+        expect(liveUnread(dd.rs, CH, null, () => dd.loaded)!.count).toBe(1_000_000);
+        for (const v of [NaN, -1, undefined, null, "12", 0]) {
+            dd.rs.getUnreadCount.mockImplementation(() => v as any);
+            expect(liveUnread(dd.rs, CH, null, () => dd.loaded)?.count ?? 0).toBeLessThanOrEqual(40);
+        }
+    });
+
+    it("WC5 restart: nothing of the count is stored (the done book keeps marks and the limit day only), so a new start counts from Discord", () => {
+        const { d, dp, c } = setup();
+        d.ackAll();
+        c.refresh(CH);
+        d.arrive(3);
+        badge(c);
+        // The only thing stored has no count in it.
+        expect(JSON.stringify(dp.saved.data ?? {})).not.toMatch(/count|unread|split/);
+        expect(parseDoneBook({ v: 1, marks: [[CH, id(5)]], count: 999999, kept: { count: 999999 } })).toEqual(parseDoneBook({ v: 1, marks: [[CH, id(5)]] }));
+        // Restarted: Discord says 3 unread, so no offer.
+        const c2 = createSummaryController(deps({}, d));
+        c2.onChannelSelect(CH);
+        expect(c2.view(CH, "chatbutton")).toBeNull();
+    });
+
+    it("WC6 the Discord account changes mid-visit, the clock jumps a day back and forward: the count stays", () => {
+        let acct: string | null = ME;
+        const { d, dp, c } = setup({}, { account: vi.fn(() => acct) });
+        d.ackAll();
+        c.refresh(CH);
+        d.arrive(3);
+        expect(badge(c)).toBe("43");
+        acct = "8";
+        for (let i = 0; i < 20; i++) c.view(CH, "chatbutton");
+        acct = ME;
+        dp.clock.now = NOW - 86_400_000;
+        for (let i = 0; i < 20; i++) c.view(CH, "chatbutton");
+        dp.clock.now = NOW + 86_400_000 * 3;
+        expect(badge(c)).toBe("43");
+        expect(dp.diags.every(x => x.unread <= 43)).toBe(true);
+    });
+
+    it("WC7 messages deleted: the count goes down with them, never up", () => {
+        const { d, c } = setup();
+        d.ackAll();
+        c.refresh(CH);
+        d.arrive(3);
+        expect(badge(c)).toBe("43");
+        d.remove(2);
+        for (let i = 0; i < 20; i++) expect(badge(c)).toBe("41");
+    });
+
+    it("WC8 Discord's estimated counts: shown with +, still counted once", () => {
+        const { d, c } = setup({ estimated: true });
+        expect(badge(c)).toBe("40+");
+        d.ackAll();
+        c.refresh(CH);
+        d.arrive(3);
+        for (let i = 0; i < 50; i++) expect(badge(c)).toBe("43+");
+    });
+
+    it("WC9 Discord's store throws, then works again: no badge while it throws, the same count after", () => {
+        const { d, c } = setup();
+        d.ackAll();
+        c.refresh(CH);
+        d.arrive(3);
+        expect(badge(c)).toBe("43");
+        const real = d.rs.getUnreadCount.getMockImplementation()!;
+        d.rs.getUnreadCount.mockImplementation(() => { throw new TypeError("renamed"); });
+        for (let i = 0; i < 20; i++) expect(badge(c)).toBeUndefined();
+        d.rs.getUnreadCount.mockImplementation(real);
+        for (let i = 0; i < 20; i++) expect(badge(c)).toBe("43");
+    });
+
+    it("mergeUnread is idempotent: merging the same Discord state again never changes the count", () => {
+        const kept: Unread = { channelId: CH, guildId: GUILD, ackId: id(39), count: 40, more: false, source: "discord" };
+        const live: Unread = { ...kept, ackId: id(79), count: 3 };
+        let u: Unread | null = kept;
+        for (let i = 0; i < 1000; i++) u = mergeUnread(u, live);
+        expect(u).toMatchObject({ ackId: id(39), count: 43, source: "kept" });
+        const loaded = () => Array.from({ length: 50 }, (_, i) => id(30 + i));
+        let p: Unread | null = kept;
+        for (let i = 0; i < 1000; i++) p = mergeUnread(p, { ...kept, ackId: id(59), count: 20 }, loaded);
+        expect(p).toMatchObject({ ackId: id(39), count: 40 });
     });
 });

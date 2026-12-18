@@ -247,7 +247,13 @@ describe("patch-fix.yml", () => {
     });
     it("secrets reach only the steps that need them, and never a command line", () => {
         const secrets = [...source.matchAll(/secrets\.([A-Z_]+)/g)].map(m => m[1]);
-        expect(new Set(secrets)).toEqual(new Set(["CLAUDE_CODE_OAUTH_TOKEN", "WATCH_REPORT_SECRET", "DEV_PUSH_TOKEN"]));
+        expect(new Set(secrets)).toEqual(new Set(["CLAUDE_CODE_OAUTH_TOKEN", "WATCH_REPORT_SECRET", "DEV_PUSH_TOKEN", "SUBLINE_CI_INSTALL", "SUBLINE_CI_CODE"]));
+        // The CI relay credential (bootCheck.mjs THE REAL RELAY) reaches the boot gate only, as env, never the Claude step.
+        for (const name of ["SUBLINE_CI_INSTALL", "SUBLINE_CI_CODE"]) {
+            const holders = ["probe", "fix", "gate"].flatMap(job => all(job)).filter(st => JSON.stringify(st).includes(`secrets.${name}`));
+            expect(holders.map(st => st.id)).toEqual(["boot"]);
+            expect(holders[0]!.env[name]).toBe(`\${{ secrets.${name} }}`);
+        }
         // The dev-repo token reaches only the checkouts and the steps that push or
         // read drafts there, as env (or the checkout's token), never on a command
         // line, and never the Claude step.

@@ -39,3 +39,13 @@ export function bundleGate(options: { baseVencord: string; headVencord: string; 
     changes: any[]; channels: Record<string, { build: number | null; modules: number; ok: boolean; failed: any[]; code: ChannelJudged["code"]; parse: ChannelJudged["parse"] }>;
 }>;
 export function refusalOf(r: { scope?: { ok: boolean; problems: string[] } | null; built?: { ok: boolean; problems: string[] } | null; channels?: Record<string, any>; problems?: string[] }): Refusal;
+export function judgeSubline(base: Shipped, head: Shipped, baseSources?: Map<string, string> | null, headSources?: Map<string, string> | null): { ok: boolean; problems: string[] };
+export function judgeCompatChannel(options: { base: Shipped; head: Shipped; modules: Map<string, string>; channel: string }): {
+    subline: { ok: boolean; moved: Array<{ key: string; was: string; now: string; same: boolean }> };
+    parse: { ok: boolean; unparsable: string[] };
+    problems: string[];
+};
+export function compatGate(options: { baseVencord: string; headVencord: string; bundles: Record<string, string>; ts: any; log?: (m: string) => void }): Promise<{
+    ok: boolean; problems: string[]; refusal: { gate: string; channel: string | null; detail: string } | null;
+    subline: { ok: boolean; problems: string[] }; channels: Record<string, any>;
+}>;

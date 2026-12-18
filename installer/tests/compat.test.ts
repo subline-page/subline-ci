@@ -519,8 +519,19 @@ describe("the workflows of the compatibility track", () => {
             expect(body).toContain('contents/package.json?ref=$WANT_COMMIT');
             // Then the same path as a tag: newer than the live pin, not waiting already, every gate.
             expect(at).toBeLessThan(v.indexOf('gh api "repos/Vendicated/Vencord/compare/$commit...$fromc" --jq .status'));
-            expect(String(step("commits").run)).toContain('-m "Compat: Vencord $FROM -> $LABEL (the pin only)"');
+            expect(String(step("commits").run)).toContain('-m "Compat: Vencord $FROM -> $LABEL (the pin, and the live fixes it already has skipped)"');
             expect(String(step("commits").run)).toContain('pin --file installer/vencord.pin.json --version "$TO" --commit "$COMMIT"');
+        });
+        it("the fix commit: the pin, and the live Vencord fixes the new Vencord already has skipped by main's fit-rewrites (row 31), nothing else", () => {
+            const c = step("commits").run as string;
+            const fix = c.slice(0, c.indexOf("Compat: Vencord"));
+            expect(fix).toContain('git add installer/vencord.pin.json installer/scripts/vencordRewrites.mjs\n');
+            // The rewrites are changed by main's trusted script alone, against the new Vencord's untouched source, with main's proofs.
+            expect(fix).toContain('node "$TRUSTED/scripts/compat.mjs" fit-rewrites --rewrites installer/scripts/vencordRewrites.mjs --main-rewrites "$TRUSTED/installer/scripts/vencordRewrites.mjs"');
+            expect(fix).toContain('git -C "$VS" fetch --quiet --depth 1');
+            const keep = steps.find(st => st.name === "Keep main's scripts apart from the code being built")!.run as string;
+            expect(keep).toContain('cp installer/scripts/vencordRewrites.mjs "$T/installer/scripts/vencordRewrites.mjs"');
+            expect(fix.match(/compat\.mjs" fit-rewrites/g)).toHaveLength(1); // one call, with --write
         });
         it("the base is the live release (never main's code), the fix commit is the pin only", () => {
             expect(step("base").run).toContain('patchCheckReport.mjs" --live pf');
@@ -528,6 +539,14 @@ describe("the workflows of the compatibility track", () => {
             expect(c).toContain('git worktree add --quiet --detach "$N" "$BASE"');
             expect(c.indexOf("git add installer/vencord.pin.json")).toBeLessThan(c.indexOf("compat.mjs\" bump"));
             expect(c.slice(0, c.indexOf("Compat: Vencord"))).not.toMatch(/git add (?!installer\/vencord\.pin\.json)/);
+        });
+        it("the same behavioural gate as a patch fix: patchFixGate compat against the live release built as it is, on the 3 channels' bundles, from main's trusted copy; the boot check translates", () => {
+            const r = step("patches").run as string;
+            expect(r).toContain('node --max-old-space-size=6144 "$TRUSTED/scripts/patchFixGate.mjs" compat --base-vencord "$B/installer/build/vencord" --head-vencord "$N/installer/build/vencord"');
+            for (const ch of ["stable", "ptb", "canary"]) expect(r).toContain(`--bundle "${ch}=$RUNNER_TEMP/b/${ch}"`);
+            expect(r).toContain('git worktree add --quiet --detach "$B" "$BASE"');
+            expect(r.indexOf("patchFixGate.mjs\" compat")).toBeLessThan(r.indexOf("modRelease.mjs"));
+            expect(step("boot").run).toContain('--translate "${relay[@]}"');
         });
         it("checks everything before the draft: patches on 3 channels, boot with the built zip on 3, tests, release gate", () => {
             const order = steps.map(s => s.id);
@@ -550,7 +569,11 @@ describe("the workflows of the compatibility track", () => {
             // Since 2026-12-11 the run is in the public CI repo: the same token checks out the dev repo, reads its drafts
             // and tag names (vencord, commits) and pushes the branch and the draft there (draft).
             expect(steps.filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN")).map(st => st.id ?? st.name)).toEqual(["Check out main (the trusted scripts)", "vencord", "commits", "draft"]);
-            expect(new Set(source.match(/secrets\.([A-Z_]+)/g))).toEqual(new Set(["secrets.WATCH_REPORT_SECRET", "secrets.DEV_PUSH_TOKEN"]));
+            expect(new Set(source.match(/secrets\.([A-Z_]+)/g))).toEqual(new Set(["secrets.WATCH_REPORT_SECRET", "secrets.DEV_PUSH_TOKEN", "secrets.SUBLINE_CI_INSTALL", "secrets.SUBLINE_CI_CODE"]));
+            // The CI relay credential (bootCheck.mjs THE REAL RELAY) reaches the boot step only, as env.
+            expect(secretSteps(steps, "SUBLINE_CI_INSTALL")).toEqual([step("boot").name]);
+            expect(secretSteps(steps, "SUBLINE_CI_CODE")).toEqual([step("boot").name]);
+            expect(step("boot").run).toContain('--translate "${relay[@]}"');
             pinned(steps); noInputsInRun(steps);
         });
         it("a failed check is a result: it may fail without failing the run, and every later check is skipped", () => {
@@ -579,11 +602,23 @@ describe("the workflows of the compatibility track", () => {
             expect(order.indexOf("Release gate (feed version = add-on version = build id)")).toBeLessThan(order.indexOf("Publish"));
             expect(steps.find(s => s.id === "release_gate")!.run).toContain("scripts/compat.mjs release-gate");
         });
-        it("the compat track: the fix commit is the pin only, and patches pass on all channels", () => {
+        it("the compat track: the fix commit is the pin only, or the pin and exactly the proven machine block (made again here), and patches pass on all channels", () => {
             const g = steps.find(s => s.id === "gates")!.run as string;
-            expect(g).toContain('[ "$changed" = installer/vencord.pin.json ]');
+            expect(g).toContain('if [ "$changed" = "installer/scripts/vencordRewrites.mjs installer/vencord.pin.json" ]; then');
+            expect(g).toContain('elif [ "$changed" != installer/vencord.pin.json ]; then');
+            // Made again from the BASE's file, with main's rewrites, on the FIX's pin, and compared byte for byte.
+            expect(g).toContain('git show "$BASE:installer/scripts/vencordRewrites.mjs" > "$FR/vencordRewrites.mjs"');
+            expect(g).toContain('git show "$FIX:installer/vencord.pin.json" > "$FR/pin.json"');
+            expect(g).toContain('node scripts/compat.mjs fit-rewrites --rewrites "$FR/vencordRewrites.mjs" --main-rewrites installer/scripts/vencordRewrites.mjs');
+            expect(g).toContain('git show "$FIX:installer/scripts/vencordRewrites.mjs" | cmp -s - "$FR/vencordRewrites.mjs"');
             expect(g).toContain("installer/scripts/webManifest.mjs");
             expect(g).toContain("subline-chromium-$VERSION.zip");
+        });
+        it("the compat track runs the compat behavioural gate again on Discord's code of now", () => {
+            const g = steps.find(s => s.id === "gates")!.run as string;
+            const compat = g.slice(g.indexOf('if [ "$TRACK" = compat ]'), g.indexOf("exit 0"));
+            expect(compat).toContain("node --max-old-space-size=6144 scripts/patchFixGate.mjs compat");
+            expect(compat).toContain('--base-vencord "$RUNNER_TEMP/old/installer/build/vencord" --head-vencord "$RUNNER_TEMP/new/installer/build/vencord"');
         });
         it("a check that fails may not fail the run, and nothing public runs after it", () => {
             const checks = ["draft", "live", "gates", "boot", "release_gate", "publish"];

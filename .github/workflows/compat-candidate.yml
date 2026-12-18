@@ -134,6 +134,8 @@ jobs:
           mkdir -p "$T/installer" "$RUNNER_TEMP/boot" "$RUNNER_TEMP/draft" "$RUNNER_TEMP/reports"
           cp -R scripts "$T/scripts"
           cp installer/package.json "$T/installer/package.json"
+          # main's Vencord fixes: their proofs let fit-rewrites skip a live fix the new Vencord already has.
+          mkdir -p "$T/installer/scripts" && cp installer/scripts/vencordRewrites.mjs "$T/installer/scripts/vencordRewrites.mjs"
           echo "Installing typescript and vitest (main checkout)"
           npm install --no-save --no-package-lock --ignore-scripts --legacy-peer-deps typescript@5.9.3 vitest@4.1.10 >/dev/null
           # The trusted copy resolves typescript from the same packages.
@@ -263,8 +265,17 @@ jobs:
           cd "$N"
           G=(-c user.name="Subline compat" -c user.email="compat@users.noreply.github.com")
           node "$TRUSTED/scripts/compat.mjs" pin --file installer/vencord.pin.json --version "$TO" --commit "$COMMIT"
-          git add installer/vencord.pin.json
-          git "${G[@]}" commit --quiet --allow-empty -m "Compat: Vencord $FROM -> $LABEL (the pin only)"
+          # The live release's own Vencord fixes the new Vencord already has (row 31, 2026-12-18: v1.15.22 has the
+          # chatButtons fix, so the live rewrite found 0 anchors and the build stopped). Each skip is proven on the new
+          # Vencord's untouched file (scripts/compat.mjs fit-rewrites); every other fix applies as before.
+          VS="$RUNNER_TEMP/vencord-src"; rm -rf "$VS"; git init --quiet "$VS"
+          git -C "$VS" fetch --quiet --depth 1 "$(node -p 'require("./installer/vencord.pin.json").repository')" "$COMMIT"
+          git -C "$VS" checkout --quiet --detach FETCH_HEAD
+          node "$TRUSTED/scripts/compat.mjs" fit-rewrites --rewrites installer/scripts/vencordRewrites.mjs --main-rewrites "$TRUSTED/installer/scripts/vencordRewrites.mjs" \
+            --vencord "$VS" --write > "$RUNNER_TEMP/fit-rewrites.txt"
+          cat "$RUNNER_TEMP/fit-rewrites.txt"
+          git add installer/vencord.pin.json installer/scripts/vencordRewrites.mjs
+          git "${G[@]}" commit --quiet --allow-empty -m "Compat: Vencord $FROM -> $LABEL (the pin, and the live fixes it already has skipped)"
           fix=$(git rev-parse HEAD)
           main_version=$(git -C "$GITHUB_WORKSPACE" show origin/main:package.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).version))')
           taken="$(git tag -l 'v*' | tr '\n' ' ') $(gh release list -R "$DEV_REPO" --limit 50 --json tagName --jq '.[].tagName' | tr '\n' ' ')"
@@ -281,6 +292,8 @@ jobs:
         id: patches
         if: steps.commits.outputs.version != '' && !contains(steps.*.outcome, 'failure')
         continue-on-error: true
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
         run: |
           . "$RUNNER_TEMP/gate.sh"
           N="$RUNNER_TEMP/new"
@@ -305,15 +318,41 @@ jobs:
             fi
           done
           [ -z "$bad" ] || { echo "why=Patches fail on the new Vencord on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
+          # The behavioural gate, as for a patch fix (scripts/patchFixGate.mjs compat): the live release built as it is,
+          # against the candidate, on Discord's bundles of now: Subline's patches unchanged and hitting the same code,
+          # every patched module parsing, every patch passing on Stable, PTB and Canary.
+          B="$RUNNER_TEMP/base-build"
+          git worktree add --quiet --detach "$B" "$BASE"
+          if ! (cd "$B" && node installer/scripts/buildMod.mjs > "$RUNNER_TEMP/build-base.log" 2>&1); then
+            tail -n 40 "$RUNNER_TEMP/build-base.log"
+            gate "Behaviour gate (Subline unchanged, code parses)" false "the live release itself did not build here (a pipeline defect)"
+            echo "why=The live release did not build for the behaviour gate." >> "$GITHUB_OUTPUT"; exit 1
+          fi
+          set +e
+          node --max-old-space-size=6144 "$TRUSTED/scripts/patchFixGate.mjs" compat --base-vencord "$B/installer/build/vencord" --head-vencord "$N/installer/build/vencord" \
+            --bundle "stable=$RUNNER_TEMP/b/stable" --bundle "ptb=$RUNNER_TEMP/b/ptb" --bundle "canary=$RUNNER_TEMP/b/canary" --out "$RUNNER_TEMP/reports/compat-gate.json"
+          code=$?
+          set -e
+          if [ "$code" != 0 ]; then
+            why=$(node -p 'const r=require(process.argv[1]);(r.refusal?r.refusal.gate+": "+r.refusal.detail:r.problems.join("; ")).slice(0,400)' "$RUNNER_TEMP/reports/compat-gate.json" 2>/dev/null || echo "the gate could not run (exit $code)")
+            gate "Behaviour gate (Subline unchanged, code parses)" false "$why"
+            echo "why=The behaviour gate refused the candidate: $why" >> "$GITHUB_OUTPUT"; exit 1
+          fi
+          gate "Behaviour gate (Subline unchanged, code parses)" true
           (cd "$N" && node installer/scripts/modRelease.mjs --out "$RUNNER_TEMP/draft")
 
-      - name: Build the add-on and boot Discord with it on the three channels
+      - name: Build the add-on and boot Discord with it on the three channels (starts, Subline runs, translates through the real relay)
         id: boot
         if: steps.commits.outputs.version != '' && !contains(steps.*.outcome, 'failure')
         continue-on-error: true
         env:
           V: ${{ steps.commits.outputs.version }}
+          # The real relay round trip (bootCheck.mjs THE REAL RELAY): the CI install linked to the CI Discord account.
+          SUBLINE_CI_INSTALL: ${{ secrets.SUBLINE_CI_INSTALL }}
+          SUBLINE_CI_CODE: ${{ secrets.SUBLINE_CI_CODE }}
         run: |
+          # The same behavioural gate as a patch fix and the publish step: --translate (owner, 2026-12-18).
+          relay=(); [ -n "$SUBLINE_CI_INSTALL" ] && relay=(--require-relay)
           . "$RUNNER_TEMP/gate.sh"
           N="$RUNNER_TEMP/new"
           if ! (cd "$N/installer" && node scripts/buildWeb.mjs > "$RUNNER_TEMP/build-web.log" 2>&1); then
@@ -323,12 +362,12 @@ jobs:
           cp "$N/installer/build/web/subline-chromium-$V.zip" "$RUNNER_TEMP/draft/"
           # Boot what ships: the zip itself, unpacked.
           A="$RUNNER_TEMP/addon-candidate"; mkdir -p "$A"; (cd "$A" && unzip -q "$RUNNER_TEMP/draft/subline-chromium-$V.zip")
-          bad=""
+          bad=""; failed=""
           for ch in stable ptb canary; do
             name=$(node -p '({stable:"Stable",ptb:"PTB",canary:"Canary"})[process.argv[1]]' "$ch")
             for try in 1 2; do
               set +e
-              (cd "$RUNNER_TEMP/boot" && node bootCheck.mjs --addon "$A" --channel "$ch" --label candidate --json "$RUNNER_TEMP/reports/boot-$ch.json")
+              (cd "$RUNNER_TEMP/boot" && node bootCheck.mjs --addon "$A" --channel "$ch" --label candidate --translate "${relay[@]}" --json "$RUNNER_TEMP/reports/boot-$ch.json")
               code=$?
               set -e
               [ "$code" = 2 ] || break   # inconclusive: one more try
@@ -336,8 +375,11 @@ jobs:
             build=$(node -p 'const r=require(process.argv[1]);r.withAddon?.buildNumber??r.control?.buildNumber??""' "$RUNNER_TEMP/reports/boot-$ch.json" 2>/dev/null || true)
             why=$(node -p 'require(process.argv[1]).why' "$RUNNER_TEMP/reports/boot-$ch.json" 2>/dev/null || echo "no report")
             if [ "$code" = 0 ]; then gate "$name $build boot check" true; else gate "$name $build boot check" false "$why"; bad="$bad $name"; fi
+            # A FAIL is the candidate's; inconclusive twice (Discord down, the real relay down) is a pipeline defect of ours.
+            [ "$code" = 1 ] && failed="$failed $name"
           done
-          [ -z "$bad" ] || { echo "why=Discord did not start (or could not be checked) with the candidate add-on on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
+          if [ -n "$bad" ] && [ -z "$failed" ]; then echo "defect=true" >> "$GITHUB_OUTPUT"; fi
+          [ -z "$bad" ] || { echo "why=Discord did not start or translate (or could not be checked) with the candidate add-on on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
 
       - name: The plugin tests and the patch tests
         id: tests
@@ -476,6 +518,7 @@ jobs:
           TO_COMMIT: ${{ steps.vencord.outputs.commit }}
           NOTHING: ${{ steps.vencord.outputs.nothing }}
           CAPPED: ${{ steps.cap.outputs.why }}
+          BOOT_DEFECT: ${{ steps.boot.outputs.defect }}
           # The first step that failed: with the live version and the Vencord
           # tag it makes the mail id, so a check that keeps failing mails once.
           FAILED_AT: ${{ (steps.cap.outcome == 'failure' && 'cap') || (steps.base.outcome == 'failure' && 'base') || (steps.vencord.outcome == 'failure' && 'vencord') || (steps.commits.outcome == 'failure' && 'commits') || (steps.patches.outcome == 'failure' && 'patches') || (steps.boot.outcome == 'failure' && 'boot') || (steps.tests.outcome == 'failure' && 'tests') || (steps.release_gate.outcome == 'failure' && 'gate') || (steps.draft.outcome == 'failure' && 'draft') || 'setup' }}
@@ -504,7 +547,9 @@ jobs:
             if [ -n "$CAPPED" ]; then id="compat-cap-$(date -u +%F)"
             elif [ -n "$BASE_VERSION" ] && [ -n "$TO_ID" ]; then id="compat-failed-$BASE_VERSION-v$TO_ID-$FAILED_AT"
             else id="compat-failed-$FAILED_AT-$(date -u +%F)"; fi
-            node scripts/patchFix.mjs event --kind human --track compat --id "$id" --target live --base-version "$BASE_VERSION" \
+            # Could not be checked (Discord down, the real relay down): a pipeline defect, shown on the owner page, no mail.
+            track=compat; [ "$BOOT_DEFECT" = true ] && [ "$FAILED_AT" = boot ] && track=pipeline
+            node scripts/patchFix.mjs event --kind human --track "$track" --id "$id" --target live --base-version "$BASE_VERSION" \
               --reason "$WHY | $because" --gates "$RUNNER_TEMP/gates.json" > event.json
           fi
           [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }

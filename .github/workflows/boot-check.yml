@@ -110,8 +110,13 @@ jobs:
       - name: Boot Discord on Stable, PTB and Canary
         env:
           TRANSLATE: ${{ inputs.translate }}
+          # The real relay round trip (bootCheck.mjs THE REAL RELAY): the CI install linked to the CI Discord account.
+          SUBLINE_CI_INSTALL: ${{ secrets.SUBLINE_CI_INSTALL }}
+          SUBLINE_CI_CODE: ${{ secrets.SUBLINE_CI_CODE }}
         run: |
           extra=(); [ "$TRANSLATE" = true ] && extra=(--translate)
+          # With the CI credential the real relay round trip is required (a relay problem: inconclusive, a pipeline defect).
+          [ "$TRANSLATE" = true ] && [ -n "$SUBLINE_CI_INSTALL" ] && extra+=(--require-relay)
           for ch in stable ptb canary; do
             (cd "$BOOT" && node bootCheck.mjs --addon "$ADDON" --channel "$ch" --json "$RUNNER_TEMP/boot-$ch.json" "${extra[@]}") || true
           done

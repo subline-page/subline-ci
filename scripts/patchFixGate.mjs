@@ -51,8 +51,25 @@
  *           and the unit tests before/after, are the workflow's other gates
  *           (scripts/bootCheck.mjs, scripts/testGate.mjs).
  *
+ *   compat  the behavioural gate of a COMPAT candidate (the live release on a
+ *           newer Vencord: compat-candidate.yml, patch-fix-publish.yml), the
+ *           same bundles and the same rules where they apply to a Vencord
+ *           change (owner, 2026-12-18: every path through the same gate).
+ *           Vencord's own patches change with Vencord; Subline's must not.
+ *           (subline) Subline's plugin: the same patches, field for field, the
+ *             same running; its built source identical (the build stamp aside).
+ *           And on EACH channel given (stable, ptb, canary):
+ *           (a) every active patch, Subline's and Vencord's, passes checkPatches;
+ *           (b) every Subline patch that works on that channel in the base
+ *               patches exactly the same modules with the candidate, and makes
+ *               the same code of them (the code before the other plugins);
+ *           (c) every module the candidate patches still parses where
+ *               Discord's own module parsed.
+ *
  * Usage:
  *   node scripts/patchFixGate.mjs diff --repo DIR --base SHA --head SHA [--out FILE]
+ *   node scripts/patchFixGate.mjs compat --base-vencord DIR --head-vencord DIR \
+ *        --bundle stable=DIR --bundle ptb=DIR --bundle canary=DIR [--out FILE]
  *   node scripts/patchFixGate.mjs bundle --base-vencord DIR --head-vencord DIR \
  *        --bundle stable=DIR --bundle ptb=DIR --bundle canary=DIR [--out FILE]
  * Both print (or write) JSON { ok, problems: [...], refusal, ... }. Exit 0 when
@@ -536,6 +553,112 @@ export async function bundleGate({ baseVencord, headVencord, bundles, ts, upstre
     return { ok, problems, refusal: ok ? null : refusalOf({ scope, built, channels, problems }), scope, built, changes, channels };
 }
 
+/* ============================================================ the compat gate == */
+
+/** Subline's plugin source files (built checkout), the build stamp left out: path → text. */
+function sublineSources(vencordDir) {
+    const dir = join(vencordDir, "src", "userplugins", "vcTranslate");
+    const out = new Map();
+    if (!existsSync(dir)) return out;
+    for (const f of listFiles(dir)) if (f !== "buildStamp.ts" && !/(^|\/)tests\//.test(f)) out.set(f, readFileSync(join(dir, f), "utf8"));
+    return out;
+}
+
+/** (subline) Subline's patches field for field, its plugins running, its source the same. */
+export function judgeSubline(base, head, baseSources = null, headSources = null) {
+    const problems = [];
+    const sub = list => list.filter(p => p.subline);
+    const b = sub(base.plugins), h = sub(head.plugins);
+    if (b.map(p => p.name).join(",") !== h.map(p => p.name).join(",")) problems.push("Subline's plugin changed name or went missing");
+    const byName = new Map(h.map(p => [p.name, p]));
+    for (const bp of b) {
+        const hp = byName.get(bp.name);
+        if (!hp) continue;
+        const bl = bp.patches ?? [], hl = hp.patches ?? [];
+        if (bl.length !== hl.length) { problems.push(`${bp.name}: ${bl.length} patches in the release, ${hl.length} in the candidate`); continue; }
+        bl.forEach((pa, i) => {
+            if (skeleton(pa) !== skeleton(hl[i]) || fmText(pa.find) !== fmText(hl[i].find)) problems.push(`${bp.name}: patch ${i + 1} differs from the release`);
+        });
+        if (base.active.has(bp.name) !== head.active.has(bp.name)) problems.push(`${bp.name}: runs in one and not the other`);
+    }
+    if (baseSources && headSources) {
+        const names = new Set([...baseSources.keys(), ...headSources.keys()]);
+        const differ = [...names].filter(n => baseSources.get(n) !== headSources.get(n)).sort();
+        if (differ.length > 0) problems.push(`Subline's plugin source differs from the release: ${differ.slice(0, 5).join(", ")}${differ.length > 5 ? ` and ${differ.length - 5} more` : ""}`);
+    }
+    return { ok: problems.length === 0, problems };
+}
+
+/** (b), (c) on one channel, for a compat candidate. */
+export function judgeCompatChannel({ base, head, modules, channel }) {
+    const broken = brokenPatches(base.plugins, base.active, modules, base.hashKey);
+    const b = patchAll(base.plugins, base.active, modules, base.hashKey);
+    const h = patchAll(head.plugins, head.active, modules, head.hashKey);
+    const problems = [], moved = [];
+    const headByName = new Map(head.plugins.map(p => [p.name, p]));
+    for (const bp of base.plugins.filter(p => p.subline && base.active.has(p.name))) {
+        const hp = headByName.get(bp.name);
+        (bp.patches ?? []).forEach((pa, i) => {
+            const key = `${bp.name}#${i}`;
+            if (broken.has(key) || !hp?.patches?.[i]) return;
+            const was = [...(b.touched.get(key) ?? [])].sort().join(","), now = [...(h.touched.get(key) ?? [])].sort().join(",");
+            const opts = { pluginPath: `Vencord.Plugins.plugins[${JSON.stringify(bp.name)}]` };
+            const same = [...patchOutput(pa, modules, { ...opts, hashKey: base.hashKey })].join("\0") === [...patchOutput(hp.patches[i], modules, { ...opts, hashKey: head.hashKey })].join("\0");
+            if (was !== now || !same) moved.push({ key, was, now, same });
+        });
+    }
+    for (const m of moved.slice(0, 5)) problems.push(`${channel}: Subline's patch ${m.key} ${m.was !== m.now ? `now patches modules ${m.now || "none"} (the release: ${m.was || "none"})` : "makes different code of its modules"}`);
+    const unparsable = [];
+    for (const [id, code] of h.code) if (parses(modules.get(id)) && !parses(code)) unparsable.push(id);
+    for (const id of unparsable.slice(0, 5)) problems.push(`${channel}: module ${id} no longer parses after patching`);
+    return { subline: { ok: moved.length === 0, moved: moved.slice(0, 10) }, parse: { ok: unparsable.length === 0, unparsable }, problems };
+}
+
+/** The compat gate. `bundles`: channel → directory (downloaded into when empty). */
+export async function compatGate({ baseVencord, headVencord, bundles, ts, log = () => { } }) {
+    const problems = [];
+    log("loading the live release's patches");
+    const base = await loadShipped(baseVencord);
+    log("loading the candidate's patches");
+    const head = await loadShipped(headVencord);
+    const subline = judgeSubline(base, head, sublineSources(baseVencord), sublineSources(headVencord));
+    problems.push(...subline.problems);
+    const channels = {};
+    for (const [channel, dir] of Object.entries(bundles)) {
+        if (originFor(channel) === null) { problems.push(`unknown channel ${channel}`); continue; }
+        log(`${channel}: loading Discord's bundle`);
+        const { files, runtime } = await fetchBundle(dir, () => { }, originFor(channel));
+        const build = buildFromHtml(readFileSync(join(dir, "app.html"), "utf8"));
+        const modules = loadModules(dir, files, runtime, ts);
+        const label = `${channel} ${build ?? ""}`.trim();
+        const { failed } = checkPlugins(head.plugins, head.active, modules, { hashKey: head.hashKey });
+        if (failed.length > 0) problems.push(`${label}: ${failed.length} patch check(s) fail`);
+        log(`${channel}: Subline's patches with the release and with the candidate`);
+        const judged = judgeCompatChannel({ base, head, modules, channel: label });
+        problems.push(...judged.problems);
+        channels[channel] = {
+            build, modules: modules.size, ok: failed.length === 0,
+            failed: failed.map(r => ({ plugin: r.plugin, find: r.find, why: r.why, features: r.features ?? [] })),
+            subline: judged.subline, parse: judged.parse
+        };
+        modules.clear();
+    }
+    for (const ch of ["stable", "ptb", "canary"]) if (!(ch in bundles)) problems.push(`${ch} was not checked`);
+    const ok = problems.length === 0;
+    let refusal = null;
+    if (!ok) {
+        refusal = !subline.ok ? { gate: "Subline unchanged", channel: null, detail: subline.problems.join("; ") } : null;
+        for (const [ch, r] of Object.entries(channels)) {
+            if (refusal) break;
+            if (!r.ok) refusal = { gate: `${ch} patch check`, channel: ch, detail: r.failed.slice(0, 8).map(f => `${f.plugin} find ${f.find}: ${f.why}`).join("; ") };
+            else if (!r.subline.ok) refusal = { gate: `${ch} Subline's patches hit the same code`, channel: ch, detail: r.subline.moved.map(m => m.key).join(", ") };
+            else if (!r.parse.ok) refusal = { gate: "Patched code still parses", channel: ch, detail: `modules ${r.parse.unparsable.slice(0, 5).join(", ")} no longer parse` };
+        }
+        refusal ??= { gate: "Compat behaviour gate", channel: null, detail: problems.join("; ") };
+    }
+    return { ok, problems, refusal, subline, channels };
+}
+
 /** The first refusal in gate order, named the way the owner page and the fix agent read it. */
 export function refusalOf({ scope, built, channels, problems }) {
     if (scope && !scope.ok) return { gate: "Restores existing features only", channel: null, detail: scope.problems.join("; ") };
@@ -568,8 +691,15 @@ async function main(argv) {
             baseVencord: resolve(arg("--base-vencord")), headVencord: resolve(arg("--head-vencord")), bundles, ts,
             log: m => console.error(`patchFixGate: ${m}`)
         });
+    } else if (cmd === "compat") {
+        const bundles = {};
+        for (const b of all("--bundle")) { const [ch, dir] = b.split("="); bundles[ch] = resolve(dir); }
+        result = await compatGate({
+            baseVencord: resolve(arg("--base-vencord")), headVencord: resolve(arg("--head-vencord")), bundles, ts,
+            log: m => console.error(`patchFixGate: ${m}`)
+        });
     } else {
-        console.error("usage: patchFixGate.mjs diff|bundle ...");
+        console.error("usage: patchFixGate.mjs diff|bundle|compat ...");
         return 2;
     }
     const text = JSON.stringify(result, null, 2);

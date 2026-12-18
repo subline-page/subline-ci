@@ -32,3 +32,13 @@ export interface PreparedIo {
 export interface Prepared { state: "free" | "prepared" | "prepared-lacks" | "prepared-unread"; next: string; branch: string; why?: string; pin?: { commit: string; version: string }; lacking?: string[]; tagged?: string[] }
 export function preparedRelease(o: { live: string; urgent: UrgentFix[]; tag: string; io: PreparedIo; basePin?: string | null }): Promise<Prepared>;
 export function preparedText(r: Prepared, tag: string, urgent?: UrgentFix[]): string;
+export declare const FIT_BLOCK_START: string;
+export declare function sha256(text: string): string;
+export interface UpstreamFix { file: string; what: string; from: string; to: string; }
+export interface FitProof { file: string; what: string; sha256: string; }
+export declare function fitRewrites(fixes: UpstreamFix[], mainFixes: UpstreamFix[] | null | undefined, read: (file: string) => string | null): {
+    has: FitProof[];
+    rows: Array<{ file: string; what: string; skip: boolean; why: string }>;
+};
+export declare function fitBlock(has: FitProof[]): string;
+export declare function splitFitBlock(text: string): { own: string; block: string };

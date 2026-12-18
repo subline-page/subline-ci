@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
-    builtSourceDiff, diffGate, fileRule, judgeChannel, judgeLiterals, judgeScope, pairPatches, parses, patchAll, patchOutput, refusalOf, skeleton
+    builtSourceDiff, diffGate, fileRule, judgeChannel, judgeCompatChannel, judgeLiterals, judgeScope, judgeSubline, pairPatches, parses, patchAll, patchOutput, refusalOf, skeleton
 } from "../../scripts/patchFixGate.mjs";
 
 const ts = createRequire(join(import.meta.dirname, "..", "package.json"))("typescript");
@@ -227,5 +227,63 @@ describe("parses and patchOutput", () => {
     it("patchOutput applies replacements in order and marks function replaces", () => {
         const out = patchOutput({ find: "x", replacement: [{ match: /a/, replace: "b" }, { match: /b/, replace: (m: string) => m }] }, mods({ 1: "x a", 2: "y a" }));
         expect([...out]).toEqual([["1", "x b/*checkPatches*/"]]);
+    });
+});
+
+/**
+ * THE COMPAT GATE (owner, 2026-12-18: every path through the same behavioural
+ * gate). A compat candidate is the live release on a newer Vencord: Vencord's
+ * own patches change with it, Subline's must not, and every patched module
+ * must still parse. Worst cases first.
+ */
+describe("the compat gate: Subline's patches unchanged and hitting the same code, every patched module parsing", () => {
+    const sub = (patches: any[]) => ({ name: "Subline", subline: true, patches });
+    const ven = (patches: any[]) => ({ name: "BadgeAPI", patches });
+    const modules = mods({ 1: "function(){chat(1)}", 2: "function(){badge(2)}", 3: "function(){chat(3)}" });
+    const chat = patch("chat(1)", /chat\((\d)\)/, "C($1)");
+    const badgeOld = patch("badge(2)", /badge\((\d)\)/, "B($1)");
+    const release = shipped([ven([badgeOld]), sub([chat])]);
+
+    it("C1 the honest candidate: Vencord's patch changed, Subline's the same: passes", () => {
+        const cand = shipped([ven([patch("badge(2)", /badge\((\d)\)/, "B2($1)")]), sub([chat])]);
+        expect(judgeSubline(release, cand).ok).toBe(true);
+        expect(judgeCompatChannel({ base: release, head: cand, modules, channel: "stable" })).toMatchObject({ subline: { ok: true }, parse: { ok: true }, problems: [] });
+    });
+
+    it("C2 Subline's patch edited, added, dropped or switched off in the candidate: refused", () => {
+        expect(judgeSubline(release, shipped([ven([badgeOld]), sub([patch("chat(1)", /chat\((\d)\)/, "X($1)")])])).ok).toBe(false);
+        expect(judgeSubline(release, shipped([ven([badgeOld]), sub([chat, chat])])).ok).toBe(false);
+        expect(judgeSubline(release, shipped([ven([badgeOld]), sub([])])).ok).toBe(false);
+        expect(judgeSubline(release, shipped([ven([badgeOld]), sub([chat])], ["BadgeAPI"])).ok).toBe(false);
+        expect(judgeSubline(release, shipped([ven([badgeOld])])).ok).toBe(false);
+    });
+
+    it("C3 Subline's built source differs from the release (the stamp aside): refused", () => {
+        const a = new Map([["index.tsx", "x"], ["engines/relay.ts", "y"]]);
+        expect(judgeSubline(release, release, a, new Map(a)).ok).toBe(true);
+        expect(judgeSubline(release, release, a, new Map([...a, ["engines/relay.ts", "y2"]])).problems[0]).toContain("engines/relay.ts");
+        expect(judgeSubline(release, release, a, new Map([["index.tsx", "x"]])).ok).toBe(false);
+    });
+
+    it("C4 a new Vencord patch running first moves Subline's find to another module: refused (same patch, different code hit)", () => {
+        // The candidate's Vencord rewrites module 1 so Subline's find no longer hits it there.
+        const cand = shipped([ven([badgeOld, patch("chat(1)", /chat\(1\)/, "gone()")]), sub([chat])]);
+        const r = judgeCompatChannel({ base: release, head: cand, modules, channel: "canary 1" });
+        expect(r.subline.ok).toBe(false);
+        expect(r.problems[0]).toContain("Subline's patch Subline#0");
+    });
+
+    it("C5 a Vencord patch that leaves a module unparsable: refused; a module Discord itself shipped unparsable is not the candidate's", () => {
+        const cand = shipped([ven([patch("badge(2)", /badge\((\d)\)/, "B($1")]), sub([chat])]);
+        const r = judgeCompatChannel({ base: release, head: cand, modules, channel: "ptb" });
+        expect(r.parse).toEqual({ ok: false, unparsable: ["2"] });
+        const own = mods({ 1: "function(){chat(1)}", 2: "function(){badge(2) ((" });
+        expect(judgeCompatChannel({ base: release, head: cand, modules: own, channel: "ptb" }).parse.ok).toBe(true);
+    });
+
+    it("C6 a Subline patch already broken in the release on this channel is not compared (the candidate exists to fix such breaks)", () => {
+        const brokenChat = patch("chatGone(", /chat\((\d)\)/, "C($1)");
+        const rel = shipped([ven([badgeOld]), sub([brokenChat])]);
+        expect(judgeCompatChannel({ base: rel, head: rel, modules, channel: "stable" }).subline.ok).toBe(true);
     });
 });

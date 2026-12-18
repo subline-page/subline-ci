@@ -14,8 +14,11 @@
 #   - patch: the fix commit changes only find/match text (patchFixGate diff);
 #     Stable's code exactly as before, patched code parses, every patch passes
 #     on all three channels (patchFixGate bundle).
-#     compat: the fix commit changes only installer/vencord.pin.json; every
-#     patch passes on all three channels on the new Vencord.
+#     compat: the fix commit changes only installer/vencord.pin.json, and
+#     perhaps installer/scripts/vencordRewrites.mjs by exactly the machine
+#     block scripts/compat.mjs fit-rewrites makes again here (the live fixes
+#     the new Vencord already has, proven on its files); every patch passes
+#     on all three channels on the new Vencord.
 #   - both: the release commit after the fix changes only the version (feed
 #     and add-on), the stamp and the notes; Discord STARTS with the add-on zip
 #     that ships, on Stable, PTB and Canary (scripts/bootCheck.mjs); and the
@@ -148,8 +151,21 @@ jobs:
           [ -z "$extra" ] || { echo "why=The release commit changes more than the version: $extra" >> "$GITHUB_OUTPUT"; exit 1; }
           [ -f "$FILES/subline-chromium-$VERSION.zip" ] || { echo "why=The draft has no add-on zip subline-chromium-$VERSION.zip: a release goes out everywhere or not at all." >> "$GITHUB_OUTPUT"; exit 1; }
           if [ "$TRACK" = compat ]; then
-            changed=$(git diff --name-only "$BASE" "$FIX")
-            [ "$changed" = installer/vencord.pin.json ] || { echo "why=The compat fix commit changes more than the Vencord pin: $changed" >> "$GITHUB_OUTPUT"; exit 1; }
+            changed=$(git diff --name-only "$BASE" "$FIX" | tr '\n' ' ' | sed 's/ $//')
+            if [ "$changed" = "installer/scripts/vencordRewrites.mjs installer/vencord.pin.json" ]; then
+              # The rewrites may change only by the machine block, made again here from the base's file on the new Vencord.
+              VS="$RUNNER_TEMP/vencord-src"; FR="$RUNNER_TEMP/fit"; rm -rf "$VS" "$FR"; mkdir -p "$FR"; git init --quiet "$VS"
+              git show "$FIX:installer/vencord.pin.json" > "$FR/pin.json"
+              git -C "$VS" fetch --quiet --depth 1 "$(node -p 'require(process.argv[1]).repository' "$FR/pin.json")" "$(node -p 'require(process.argv[1]).commit' "$FR/pin.json")"
+              git -C "$VS" checkout --quiet --detach FETCH_HEAD
+              git show "$BASE:installer/scripts/vencordRewrites.mjs" > "$FR/vencordRewrites.mjs"
+              node scripts/compat.mjs fit-rewrites --rewrites "$FR/vencordRewrites.mjs" --main-rewrites installer/scripts/vencordRewrites.mjs \
+                --vencord "$VS" --write
+              git show "$FIX:installer/scripts/vencordRewrites.mjs" | cmp -s - "$FR/vencordRewrites.mjs" \
+                || { echo "why=The compat fix commit changes the Vencord fixes by more than the proven machine block." >> "$GITHUB_OUTPUT"; exit 1; }
+            elif [ "$changed" != installer/vencord.pin.json ]; then
+              echo "why=The compat fix commit changes more than the Vencord pin: $changed" >> "$GITHUB_OUTPUT"; exit 1
+            fi
             git worktree add --quiet --detach "$RUNNER_TEMP/new" "$RELEASE"
             (cd "$RUNNER_TEMP/new" && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/new/build.log"; echo "why=The candidate did not build." >> "$GITHUB_OUTPUT"; exit 1; }
             echo '[]' > gate/gates.json
@@ -163,6 +179,13 @@ jobs:
               [ "$code" = 0 ] || bad="$bad $ch"
             done
             [ -z "$bad" ] || { echo "why=On Discord's code of now, patches fail on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
+            # The behavioural gate again, on Discord's code of now (scripts/patchFixGate.mjs compat).
+            git worktree add --quiet --detach "$RUNNER_TEMP/old" "$BASE"
+            (cd "$RUNNER_TEMP/old" && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/old/build.log"; echo "why=The live release did not build for the behaviour gate." >> "$GITHUB_OUTPUT"; exit 1; }
+            node --max-old-space-size=6144 scripts/patchFixGate.mjs compat \
+              --base-vencord "$RUNNER_TEMP/old/installer/build/vencord" --head-vencord "$RUNNER_TEMP/new/installer/build/vencord" \
+              --bundle "stable=$RUNNER_TEMP/b/stable" --bundle "ptb=$RUNNER_TEMP/b/ptb" --bundle "canary=$RUNNER_TEMP/b/canary" --out gate/compat-gate.json \
+              || { echo "why=$(node -p 'const r=require("./gate/compat-gate.json");(r.refusal?r.refusal.gate+": "+r.refusal.detail:r.problems.join("; ")).slice(0,400)' 2>/dev/null || echo 'The compat behaviour gate refused the candidate.')" >> "$GITHUB_OUTPUT"; exit 1; }
             exit 0
           fi
           node scripts/patchFixGate.mjs diff --repo . --base "$BASE" --head "$FIX" --out gate/diff.json || { echo "why=The file check refused the fix: $(node -p 'require("./gate/diff.json").problems.slice(0,3).join("; ")' 2>/dev/null)" >> "$GITHUB_OUTPUT"; exit 1; }
@@ -181,7 +204,11 @@ jobs:
         continue-on-error: true
         env:
           VERSION: ${{ steps.draft.outputs.version }}
+          # The real relay round trip (bootCheck.mjs THE REAL RELAY): the CI install linked to the CI Discord account.
+          SUBLINE_CI_INSTALL: ${{ secrets.SUBLINE_CI_INSTALL }}
+          SUBLINE_CI_CODE: ${{ secrets.SUBLINE_CI_CODE }}
         run: |
+          relay=(); [ -n "$SUBLINE_CI_INSTALL" ] && relay=(--require-relay)
           B="$RUNNER_TEMP/boot"; A="$RUNNER_TEMP/addon"
           mkdir -p "$B" "$A" gate
           cp scripts/bootCheck.mjs "$B/"
@@ -192,8 +219,8 @@ jobs:
           for ch in stable ptb canary; do
             for try in 1 2; do
               set +e
-              # Real Discord starts, Subline runs, and a test message is translated (the plugin's transport stubbed: no paid call).
-              (cd "$B" && node bootCheck.mjs --addon "$A" --channel "$ch" --label candidate --translate --json "$GITHUB_WORKSPACE/gate/boot/boot-$ch.json")
+              # Real Discord starts, Subline runs, and a test message is translated (through the real relay with the CI credential; a relay problem is inconclusive, a pipeline defect).
+              (cd "$B" && node bootCheck.mjs --addon "$A" --channel "$ch" --label candidate --translate "${relay[@]}" --json "$GITHUB_WORKSPACE/gate/boot/boot-$ch.json")
               code=$?
               set -e
               [ "$code" = 2 ] || break   # inconclusive: one more try

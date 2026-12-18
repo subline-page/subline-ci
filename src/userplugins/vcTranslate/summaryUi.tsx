@@ -19,7 +19,7 @@
  */
 import { NavigationRouter, React } from "@webpack/common";
 
-import { jumpPath, type PanelView, type PanelWhere, SUMMARY_COPY, SUMMARY_MAX_MESSAGES, type SummaryController, type SummaryPlace } from "./chatSummary";
+import { jumpPath, type PanelView, type PanelWhere, SUMMARY_COPY, type SummaryController, summaryCovers, type SummaryPlace } from "./chatSummary";
 
 let controller: SummaryController | null = null;
 let log: (why: string) => void = () => { };
@@ -232,7 +232,7 @@ export function SummaryPanelContent({ channelId, view }: { channelId: string; vi
             ) : null}
             {view.kind === "done" ? (
                 <div className="subline-sum-body" data-subline-summary-body="">
-                    {view.covered >= SUMMARY_MAX_MESSAGES && view.total > view.covered ? <div className="subline-sum-covers">{SUMMARY_COPY.covers(view.covered, view.total, view.more)}</div> : null}
+                    {summaryCovers(view) !== null ? <div className="subline-sum-covers">{summaryCovers(view)}</div> : null}
                     {view.summary.topics.map((t, i) => (
                         <div key={i} className="subline-sum-topic">
                             <span className="subline-sum-dot" aria-hidden="true">•</span>
