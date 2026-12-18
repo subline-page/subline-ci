@@ -165,12 +165,12 @@ jobs:
             [ -z "$bad" ] || { echo "why=On Discord's code of now, patches fail on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
             exit 0
           fi
-          node scripts/patchFixGate.mjs diff --repo . --base "$BASE" --head "$FIX" --out gate/diff.json || { echo "why=The diff check refused the fix." >> "$GITHUB_OUTPUT"; exit 1; }
+          node scripts/patchFixGate.mjs diff --repo . --base "$BASE" --head "$FIX" --out gate/diff.json || { echo "why=The file check refused the fix: $(node -p 'require("./gate/diff.json").problems.slice(0,3).join("; ")' 2>/dev/null)" >> "$GITHUB_OUTPUT"; exit 1; }
           git worktree add --quiet --detach "$RUNNER_TEMP/old" "$BASE"
           git worktree add --quiet --detach "$RUNNER_TEMP/new" "$RELEASE"
           (cd "$RUNNER_TEMP/old" && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/old/build.log"; echo "why=The old code did not build." >> "$GITHUB_OUTPUT"; exit 1; }
           (cd "$RUNNER_TEMP/new" && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/new/build.log"; echo "why=The fixed code did not build." >> "$GITHUB_OUTPUT"; exit 1; }
-          node --max-old-space-size=6144 scripts/patchFixGate.mjs bundle --diff gate/diff.json \
+          node --max-old-space-size=6144 scripts/patchFixGate.mjs bundle \
             --base-vencord "$RUNNER_TEMP/old/installer/build/vencord" --head-vencord "$RUNNER_TEMP/new/installer/build/vencord" \
             --bundle "stable=$RUNNER_TEMP/b/stable" --bundle "ptb=$RUNNER_TEMP/b/ptb" --bundle "canary=$RUNNER_TEMP/b/canary" --out gate/bundle.json \
             || { echo "why=$(node -p 'require("./gate/bundle.json").problems.slice(0,3).join("; ")' 2>/dev/null || echo 'The bundle check refused the fix.')" >> "$GITHUB_OUTPUT"; exit 1; }
@@ -187,21 +187,26 @@ jobs:
           cp scripts/bootCheck.mjs "$B/"
           (cd "$B" && npm init -y >/dev/null && npm install --no-save --no-package-lock puppeteer@24.10.0 >/dev/null)
           (cd "$A" && unzip -q "$FILES/subline-chromium-$VERSION.zip")
+          mkdir -p gate/boot
           bad=""
           for ch in stable ptb canary; do
             for try in 1 2; do
               set +e
-              (cd "$B" && node bootCheck.mjs --addon "$A" --channel "$ch" --label candidate --json "$GITHUB_WORKSPACE/gate/boot-$ch.json")
+              # Real Discord starts, Subline runs, and a test message is translated (the plugin's transport stubbed: no paid call).
+              (cd "$B" && node bootCheck.mjs --addon "$A" --channel "$ch" --label candidate --translate --json "$GITHUB_WORKSPACE/gate/boot/boot-$ch.json")
               code=$?
               set -e
               [ "$code" = 2 ] || break   # inconclusive: one more try
             done
             # A FAIL stops it. Inconclusive twice (Cloudflare, an outage) does not:
-            # this zip already booted on all three channels when it was made.
+            # this zip already booted and translated on all three channels when it was made.
             if [ "$code" = 1 ]; then bad="$bad $ch"; fi
             if [ "$code" = 2 ]; then echo "::warning::$ch: the boot check could not tell (twice); publishing on the candidate run's result."; fi
           done
-          [ -z "$bad" ] || { echo "why=On Discord of now, Discord does not start with this add-on on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
+          # The verdicts, as gates for the relay (the owner page shows them).
+          node scripts/patchFix.mjs boot --dir gate/boot --out gate/boot.json --gates gate/boot-gates.json >/dev/null || true
+          node -e 'const fs=require("fs");let g=[];try{g=JSON.parse(fs.readFileSync("gate/gates.json","utf8"))}catch{};try{g.push(...JSON.parse(fs.readFileSync("gate/boot-gates.json","utf8")))}catch{};fs.writeFileSync("gate/gates.json",JSON.stringify(g))'
+          [ -z "$bad" ] || { echo "why=On Discord of now, Discord does not start or translate with this add-on on:$bad. $(node -p 'require("./gate/boot.json").why' 2>/dev/null)" >> "$GITHUB_OUTPUT"; exit 1; }
 
       - name: Release gate (feed version = add-on version = build id)
         id: release_gate
@@ -286,8 +291,10 @@ jobs:
           dev() { GH_TOKEN="$DEV_TOKEN" GH_REPO="$DEV_REPO" gh "$@"; }
           dev release delete "fix-$CANDIDATE" --yes || true
           if [ "$DRILL" = true ]; then
-            # The drill leaves nothing behind: its fix branch and its base branch go.
-            for b in "$BRANCH" $(dev api "repos/$DEV_REPO/git/matching-refs/heads/drill/base-" --jq '.[].ref' 2>/dev/null | sed 's|^refs/heads/||'); do
+            # The drill leaves nothing behind: its fix branch and its own base branch go
+            # (drill/base-<kind>: drills of other kinds may be running now).
+            kind=${BRANCH#autofix/drill-}; kind=${kind%%-*}
+            for b in "$BRANCH" "drill/base-$kind"; do
               [ -n "$b" ] && { dev api -X DELETE "repos/$DEV_REPO/git/refs/heads/$b" >/dev/null 2>&1 || echo "::warning::branch $b not deleted"; }
             done
             exit 0

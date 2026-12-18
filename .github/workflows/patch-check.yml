@@ -35,18 +35,21 @@
 # none for 7 days): the open issue's text, if one is left from before, else
 # nothing, and everything counts as new. A new failure starts the fixes below.
 #
-# STILL FAILING (2026-12-10). A failure that stays "known" gets a new fix
-# attempt once a UTC day per target (and a new compat candidate for live),
-# until it is fixed: on 2026-12-08 every fix try was stopped (Claude's login
-# refused, then the day's cap), every later check found the same failure
-# "known", and nothing was tried again while the break reached Stable (runs
-# 48208913910 to 48505327489: "Start a fix" skipped). The record of today's
-# tries is GitHub's own list of today's patch-fix.yml (compat-candidate.yml)
-# runs; a run whose Claude login was refused is no try (its step "Claude
-# refused the login (not a try)"), so the next check 3 h later tries again.
-# Failing groups carried from the last report count, so a relay run that
-# checks Canary alone still retries a known Stable break. A break that
+# STILL FAILING (2026-12-18, per Discord build). A failure that stays "known"
+# gets a new fix run whenever its Discord build still has tries left
+# (patchFix.mjs budget: 3 tries per build, channel and target), until it is
+# fixed: on 2026-12-08 every fix try was stopped (Claude's login refused, then
+# the day's cap), every later check found the same failure "known", and
+# nothing was tried again while the break reached Stable (runs 48208913910 to
+# 48505327489). A refused fix starts its own next try (patch-fix.yml), so this
+# step restarts a break after a pipeline defect (a run marked "Not a try ...",
+# held NOT_A_TRY_HOLD_MS) or when the patch check sees a new Discord build.
+# The record is GitHub's own list of patch-fix.yml runs (7 days); each run's
+# title carries its builds ("[stable-660103 canary-661900]"). A channel this
+# check did not check has no known build: its carried failure restarts at the
+# next check that includes it (the daily run checks all three). A break that
 # spreads to a channel it did not fail on is NEW, and starts a fix at once.
+# The Vencord update candidate (compat) keeps its once-a-UTC-day retry.
 #
 # EMAILS. Every run POSTs its results to the relay (/v1/watch/report, Bearer
 # WATCH_REPORT_SECRET); the relay's mail gate (relay/src/mailGate.ts) mails
@@ -301,39 +304,45 @@ jobs:
           started=""
           for t in $(node scripts/patchFix.mjs targets --dir patch-check --channels "$CHANNELS" --canary-new patch-check/new-groups.txt); do
             started="$started $t"
+            # The failing builds go into the run's title: patch-fix.yml's budget counts tries per build.
+            b=$(node scripts/patchFix.mjs target-tokens --dir patch-check --channels "$CHANNELS" --target "$t")
             if [ "$t" = main-canary ]; then
-              gh workflow run patch-fix.yml -f target=main -f canary=true || echo "::warning title=Fix not started::patch-fix.yml did not start for main (Canary)."
+              gh workflow run patch-fix.yml -f target=main -f canary=true -f builds="$b" || echo "::warning title=Fix not started::patch-fix.yml did not start for main (Canary)."
             else
-              gh workflow run patch-fix.yml -f target="$t" || echo "::warning title=Fix not started::patch-fix.yml did not start for $t."
+              gh workflow run patch-fix.yml -f target="$t" -f builds="$b" || echo "::warning title=Fix not started::patch-fix.yml did not start for $t."
             fi
           done
           echo "started=$started" >> "$GITHUB_OUTPUT"
 
-      - name: Start a fix again for a failure still failing (once a UTC day per target)
+      - name: Start a fix again for a failure still failing (while its Discord build has tries left)
         # See STILL FAILING above. Targets the step above started are left out.
-        # Today's runs that could not be read: nothing starts (never a storm);
-        # the next check decides again. patch-fix.yml's cap still holds.
+        # Runs that could not be read: nothing starts (never a storm); the next
+        # check decides again. patch-fix.yml's own budget still holds.
         if: always() && (steps.report.outputs.state == 'known' || steps.report.outputs.state == 'new')
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           STARTED: ${{ steps.start.outputs.started }}
+          CHANNELS: ${{ steps.channels.outputs.list }}
+          # The markers of runs that were no try (scripts/patchFix.mjs NOT_A_TRY_STEP; REFUSED_STEP before 2026-12-18).
+          NOT_A_TRY_STEP: "Not a try (Claude login refused, or a pipeline defect)"
           REFUSED_STEP: "Claude refused the login (not a try)"
         run: |
-          today=$(date -u +%F)
-          gh api "repos/$GH_REPO/actions/workflows/patch-fix.yml/runs?created=>=$today&per_page=100" --jq '[.workflow_runs[] | {id, title: .display_title, createdAt: .created_at}]' > patch-check/fix-runs.json \
-            || { echo "::warning title=Retry not decided::Today's fix runs could not be read; the next patch check decides again."; exit 0; }
-          : > patch-check/fix-refused.txt
-          for id in $(jq -r '.[].id' patch-check/fix-runs.json); do
-            n=$(gh api "repos/$GH_REPO/actions/runs/$id/jobs" --jq "[.jobs[].steps[]? | select(.name == \"$REFUSED_STEP\" and .conclusion == \"success\")] | length") || n=0
-            [ "$n" = 0 ] || echo "$id" >> patch-check/fix-refused.txt
+          since=$(date -u -d '7 days ago' +%F)
+          gh api "repos/$GH_REPO/actions/workflows/patch-fix.yml/runs?created=>=$since&per_page=100" --jq '[.workflow_runs[] | {id, title: .display_title, createdAt: .created_at, status}]' > patch-check/fix-runs.json \
+            || { echo "::warning title=Retry not decided::The fix runs could not be read; the next patch check decides again."; exit 0; }
+          : > patch-check/fix-exempt.txt
+          for id in $(jq -r '.[] | select(.title | test("\\[")) | .id' patch-check/fix-runs.json); do
+            n=$(gh api "repos/$GH_REPO/actions/runs/$id/jobs" --jq "[.jobs[].steps[]? | select((.name == \"$NOT_A_TRY_STEP\" or .name == \"$REFUSED_STEP\") and .conclusion == \"success\")] | length") || n=0
+            [ "$n" = 0 ] || echo "$id" >> patch-check/fix-exempt.txt
           done
-          for t in $(node scripts/patchFix.mjs retry --failing patch-check/failing-groups.txt --runs patch-check/fix-runs.json --refused patch-check/fix-refused.txt --started "$STARTED"); do
-            echo "No fix tried today for a failure that still fails: a new one for $t." | tee -a "$GITHUB_STEP_SUMMARY"
+          for t in $(node scripts/patchFix.mjs retry --dir patch-check --channels "$CHANNELS" --runs patch-check/fix-runs.json --exempt patch-check/fix-exempt.txt --started "$STARTED"); do
+            b=$(node scripts/patchFix.mjs target-tokens --dir patch-check --channels "$CHANNELS" --target "$t")
+            echo "A failure still fails and its Discord build has tries left: a new fix for $t ($b)." | tee -a "$GITHUB_STEP_SUMMARY"
             if [ "$t" = main-canary ]; then
-              gh workflow run patch-fix.yml -f target=main -f canary=true || echo "::warning title=Fix not started::patch-fix.yml did not start for main (Canary)."
+              gh workflow run patch-fix.yml -f target=main -f canary=true -f builds="$b" || echo "::warning title=Fix not started::patch-fix.yml did not start for main (Canary)."
             else
-              gh workflow run patch-fix.yml -f target="$t" || echo "::warning title=Fix not started::patch-fix.yml did not start for $t."
+              gh workflow run patch-fix.yml -f target="$t" -f builds="$b" || echo "::warning title=Fix not started::patch-fix.yml did not start for $t."
             fi
           done
 

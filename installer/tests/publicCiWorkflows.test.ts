@@ -23,7 +23,7 @@ const SPARSE = "git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.
 describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
     it("holds every check and auto-fix workflow, and none of them is left in .github/workflows", () => {
         expect(files).toEqual(["boot-check.yml", "boot-guard-check.yml", "compat-candidate.yml", "discord-host-watch.yml", "discord-update-first-start.yml",
-            "keepalive.yml", "live-boot.yml", "patch-check.yml", "patch-fix-publish.yml", "patch-fix.yml", "push-token-check.yml", "secrets-check.yml", "store-upload.yml", "vencord-watch.yml"]);
+            "keepalive.yml", "live-boot.yml", "patch-check.yml", "patch-fix-drill.yml", "patch-fix-publish.yml", "patch-fix.yml", "push-token-check.yml", "secrets-check.yml", "store-upload.yml", "vencord-watch.yml"]);
         const priv = readdirSync(join(ROOT, ".github", "workflows"));
         for (const f of files) expect(priv, f).not.toContain(f);
     });
@@ -82,7 +82,7 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
         const crons = Object.fromEntries(files.map(f => [f, ((load(f).wf.on ?? load(f).wf[true as any]).schedule ?? []).map((x: any) => x.cron)]));
         expect(crons).toMatchObject({
             "patch-check.yml": ["23 5 * * *"], "discord-host-watch.yml": ["17 3,15 * * *"], "live-boot.yml": ["41 11 * * *"],
-            "vencord-watch.yml": ["47 2,14 * * *"], "keepalive.yml": ["29 6 * * 1"]
+            "vencord-watch.yml": ["47 2,14 * * *"], "keepalive.yml": ["29 6 * * 1"], "patch-fix-drill.yml": ["37 7 * * 0"]
         });
         for (const f of files) for (const [name, job] of Object.entries(load(f).wf.jobs as Record<string, any>)) {
             const os = String(job["runs-on"]);
@@ -122,11 +122,21 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
         expect(sync).toContain('[ -d "$OUT/relay" ] && stop');
     });
     it("a new test failure gets one more run, one file at a time, before it refuses a fix (timing flakes, drill 48811790497)", () => {
-        for (const f of ["patch-fix.yml", "compat-candidate.yml"]) {
-            const { source } = load(f);
-            expect(source).toContain("--no-file-parallelism");
-            expect(source).toContain("-again.json");
-        }
+        const { source } = load("compat-candidate.yml");
+        expect(source).toContain("--no-file-parallelism");
+        expect(source).toContain("-again.json");
+        // patch-fix.yml: scripts/testGate.mjs, up to 3 more runs of a newly failing file alone.
+        expect(load("patch-fix.yml").source).toContain("node scripts/testGate.mjs");
+        const gate = readFileSync(join(ROOT, "scripts", "testGate.mjs"), "utf8");
+        expect(gate).toContain('["--no-file-parallelism"]');
+        expect(gate).toContain("export const RETRIES = 3;");
+    });
+    it("the weekly drill starts every kind of break; each runs the whole track to a dry-run publish", () => {
+        const { wf } = load("patch-fix-drill.yml");
+        const run = String(wf.jobs.start.steps[0].run);
+        expect(wf.jobs.start.env.KINDS).toBe("${{ inputs.kinds || 'find vencord helper multi' }}");
+        expect(run).toContain('gh workflow run patch-fix.yml -f target=drill -f drill="$k"');
+        expect(wf.jobs.start.permissions).toEqual({ contents: "read", actions: "write" });
     });
 });
 

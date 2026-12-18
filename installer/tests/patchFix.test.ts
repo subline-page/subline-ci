@@ -15,7 +15,7 @@ import { describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 
 import { brief, earlyScope, eventPayload, failingRows, hotfixNotes, hotfixVersion, needVerdict, reuseLiterals, reuseUpstream, SURFACES_FILE, surfaceName, surfaceNames, targetsFrom } from "../../scripts/patchFix.mjs";
-import { blankLiterals, judgeRewrites, upstreamArray } from "../../scripts/patchFixGate.mjs";
+import { blankLiterals, parseErrors, upstreamArray } from "../../scripts/patchFixGate.mjs";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const req = createRequire(import.meta.url);
@@ -73,17 +73,23 @@ describe("need, brief, version, notes, event", () => {
         expect(needVerdict(f.rows.filter(r => r.channel === "canary"))).toBe(3);
         expect(needVerdict([])).toBe(4);
     });
-    it("the brief states the rules the gate enforces and how to check", () => {
+    it("the brief states where a fix may go, what decides (behaviour, not shape) and how to check", () => {
         const b = brief(failingRows(dir).rows, { bundleDir: "/b", trusted: "/t" });
         expect(b).toContain("PTB 661871: plugin VcTranslate");
-        expect(b).toContain("Change ONLY the text of a patch's `find` or a replacement's `match`");
-        expect(b).toContain("must match the OLD code and the NEW code");
+        expect(b).toContain("## Where a fix may go");
+        expect(b).toContain("installer/scripts/vencordRewrites.mjs, UPSTREAM_PATCH_FIXES");
+        expect(b).toContain("never add or drop a patch or a plugin");
+        expect(b).toContain("byte for byte the code the old patches made, except in the modules a patch");
+        expect(b).toContain("Subline translates a test message");
+        expect(b).toContain("The unit tests that passed before your fix still pass");
         expect(b).toContain("node --max-old-space-size=4096 /t/scripts/checkPatches.mjs --vencord installer/build/vencord --channel stable --bundle-dir /b/stable");
         expect(b).toContain("node scripts/stampBuild.mjs");
-        // A Vencord patch fix: the shape judgeRewrites allows (entries, and new plain-text constants above the list).
-        expect(b).toContain("NAME of a new top-level constant declared ABOVE the list");
-        expect(b).toContain(".join(\"\\n\")");
-        expect(b).toContain("Outside the list and the constants only its entries use, change nothing in that file");
+        expect(b).not.toContain("## Attempt");
+    });
+    it("a retry's brief carries the exact refusal of the last try", () => {
+        const b = brief(failingRows(dir).rows, { bundleDir: "/b", trusted: "/t", feedback: "### Refused by: canary code unchanged outside the fixed patches", attempt: 2 });
+        expect(b).toContain("## Attempt 2: the last attempt was refused");
+        expect(b).toContain("### Refused by: canary code unchanged outside the fixed patches");
     });
     it("the hotfix version is one patch up, never a minor jump, skipping taken tags", () => {
         expect(hotfixVersion("0.2.9", "0.2.9")).toBe("0.2.10");
@@ -102,15 +108,28 @@ describe("need, brief, version, notes, event", () => {
             kind: "candidate", id: "live-0.2.10-1", target: "live", runUrl: "https://github.com/surfer05/subline-dev/actions/runs/1",
             version: "0.2.10", baseVersion: "0.2.9", branch: "autofix/live-ptb-661871", commit: "a".repeat(40),
             diff: { ok: true, problems: [] },
-            bundle: { ok: true, problems: [], channels: { stable: { build: 660103, ok: true, failed: [] }, ptb: { build: 661871, ok: true, failed: [] } },
-                changes: [{ plugin: "VcTranslate", index: 2, find: null, matches: [{ j: 1, old: "/a/", new: "/(?:a|b)/" }], stable: "identical", features: [] }] },
-            failing: failingRows(dir)
+            bundle: { ok: true, problems: [], scope: { ok: true, problems: [] }, built: { ok: true, refused: [] },
+                channels: {
+                    stable: { build: 660103, ok: true, failed: [], code: { ok: true, refused: [] }, parse: { ok: true, unparsable: [] } },
+                    ptb: { build: 661871, ok: true, failed: [], code: { ok: false, refused: [{ id: "4711" }] }, parse: { ok: true, unparsable: [] } }
+                },
+                changes: [{ plugin: "VcTranslate", index: 2, find: null, matches: [{ j: 1, old: "/a/", new: "/(?:a|b)/" }], other: true, stable: "identical", features: [] }] },
+            failing: failingRows(dir),
+            extraGates: [{ name: "Canary 661900 Discord starts and translates", ok: true, detail: "" }]
         });
-        expect(e.changes).toEqual([{ plugin: "VcTranslate", what: "match 2 of patch 3", old: "/a/", new: "/(?:a|b)/", stable: "identical", features: [] }]);
-        expect(e.gates.map(g => [g.name, g.ok])).toEqual([
-            ["Only find/match text changed", true], ["Patches identical except find/match", true], ["Stable code unchanged", true],
-            ["Patched code still parses", true], ["Stable 660103 patch check", true], ["PTB 661871 patch check", true]
+        expect(e.changes).toEqual([
+            { plugin: "VcTranslate", what: "match 2 of patch 3", old: "/a/", new: "/(?:a|b)/", stable: "identical", features: [] },
+            { plugin: "VcTranslate", what: "patch 3 (more than its find/match)", old: "", new: "changed", stable: "identical", features: [] }
         ]);
+        expect(e.gates.map(g => [g.name, g.ok])).toEqual([
+            ["Changed files are patch definitions", true], ["Restores existing features only", true], ["Built mod differs only in patch files", true],
+            ["Patched code still parses", true], ["Stable 660103 patch check", true], ["Stable 660103 code unchanged outside the fixed patches", true],
+            ["PTB 661871 patch check", true], ["PTB 661871 code unchanged outside the fixed patches", false], ["Canary 661900 Discord starts and translates", true]
+        ]);
+        expect(e.gates.find(g => g.name.startsWith("PTB 661871 code"))!.detail).toBe("modules 4711 differ");
+        // The relay's own names for these gates (it publishes by itself only with all of them passing).
+        for (const end of [" patch check", " code unchanged outside the fixed patches", " Discord starts and translates"]) expect(relayFixes).toContain(`"${end}"`);
+        expect(relayFixes).toContain('SCOPE_GATE = "Restores existing features only"');
         expect(e.builds).toEqual({ stable: 660103, ptb: 661871, canary: 661900 });
         // A Subline patch gets the plain name of its place when the names are known (the owner page and the mail show it).
         const named = eventPayload({
@@ -151,15 +170,43 @@ describe("patch-fix.yml", () => {
         expect(Object.keys(on)).toEqual(["workflow_dispatch"]);
         expect(on.workflow_dispatch.inputs.target.options).toEqual(["live", "main", "drill", "probe"]);
         expect(on.workflow_dispatch.inputs.canary).toEqual(expect.objectContaining({ type: "boolean", default: false }));
-        expect(wf["run-name"]).toBe("Patch fix (${{ inputs.target }}${{ inputs.canary && ', canary' || '' }})");
-        expect(wf.concurrency).toEqual({ group: "patch-fix-${{ inputs.target }}", "cancel-in-progress": false });
+        // The title carries the kind (budget per kind), the failing builds (budget per build) and the try.
+        expect(wf["run-name"]).toBe("Patch fix (${{ inputs.target }}${{ inputs.canary && ', canary' || '' }}${{ inputs.target == 'drill' && format(', {0}', inputs.drill) || '' }})${{ inputs.builds != '' && format(' [{0}]', inputs.builds) || '' }}${{ inputs.attempt != '' && inputs.attempt != '1' && format(' try {0}', inputs.attempt) || '' }}");
+        expect(Object.keys(on.workflow_dispatch.inputs)).toEqual(["target", "canary", "early", "drill", "builds", "attempt", "feedback_run"]);
+        expect(on.workflow_dispatch.inputs.drill.options).toEqual(["find", "vencord", "helper", "multi"]);
+        expect(wf.concurrency).toEqual({ group: "patch-fix-${{ inputs.target }}${{ inputs.target == 'drill' && format('-{0}', inputs.drill) || '' }}", "cancel-in-progress": false });
     });
-    it("caps runs at 3 a UTC day, Canary runs at 2 apart", () => {
-        expect(wf.env.MAX_RUNS).toBe("3");
-        expect(wf.env.MAX_CANARY_RUNS).toBe("2");
-        const run = all("fix").find(s => s.name === "At most MAX_RUNS runs a UTC day")!.run as string;
-        expect(run).toContain('if [ "$n" -gt "$max" ]');
-        expect(run).toContain('[ "$CANARY" = true ] && { kind=canary; max=$MAX_CANARY_RUNS; idk="canary-"; }');
+    it("the budget: tries per Discord build (runs of 7 days, runs that were no try left out), not a UTC day", () => {
+        expect(wf.env.MAX_RUNS).toBeUndefined();
+        const run = all("fix").find(s => s.id === "budget")!.run as string;
+        expect(run).toContain("since=$(date -u -d '7 days ago' +%F)");
+        expect(run).toContain('select(.name == \\"$NOT_A_TRY_STEP\\" and .conclusion == \\"success\\")');
+        expect(run).toContain('patchFix.mjs" budget --kind "$kind" --tokens "$TOKENS"');
+        expect(run).toContain('[ "$TARGET" = drill ] && { kind="Patch fix (drill, $DRILL)"; window=(--window-hours 12); }');
+        expect(wf.env.NOT_A_TRY_STEP).toBe("Not a try (Claude login refused, or a pipeline defect)");
+        for (const job of ["fix", "gate"]) expect(all(job).filter(s => s.name === wf.env.NOT_A_TRY_STEP).map(s => s.if)).toEqual(["always() && steps.decide.outputs.outcome == 'pipeline'"]);
+    });
+    it("the refusal loop: a refused try sends its exact refusal to the next try; the last one goes to a person; a pipeline defect is no try", () => {
+        for (const job of ["fix", "gate"]) {
+            const next = all(job).find(s => s.name === "Start the next try")!;
+            expect(next.if).toBe("always() && steps.decide.outputs.outcome == 'retry'");
+            expect(next.run).toContain('-f attempt="$((');
+            expect(next.run).toContain('-f feedback_run="$GITHUB_RUN_ID"');
+            expect(next.run).toContain('-f builds="$TOKENS"');
+            const up = all(job).find(s => s.name === "Upload the refusal")!;
+            expect(up.with.name).toBe("refusal-${{ github.run_id }}");
+        }
+        const decide = all("gate").find(s => s.id === "decide")!.run as string;
+        expect(decide).toContain('elif [ "$KIND" = fix ] && [ "${LEFT:-0}" -gt 0 ]; then echo "outcome=retry"');
+        expect(decide).toContain('node scripts/patchFix.mjs refusal "${args[@]}"');
+        // The next try reads it into the brief.
+        expect(all("fix").find(s => s.name === "The last try's refusal")!.run).toContain('gh run download "$FEEDBACK_RUN" -n "refusal-$FEEDBACK_RUN"');
+        expect(all("fix").find(s => s.id === "need")!.run).toContain('--feedback "$RUNNER_TEMP/feedback/refusal.md" --attempt "$ATTEMPT"');
+        // A pipeline defect tells the relay on the pipeline track (no mail); a real refusal after the last try, the patch track (one mail).
+        const told = all("gate").find(s => s.name === "Tell the relay")!.run as string;
+        expect(told).toContain('event --kind human --track pipeline --id "$id"');
+        expect(told).toContain('--id "refused-$TARGET-$hash"');
+        expect(all("fix").find(s => s.name === "Tell the relay (needs a person, or a pipeline defect)")!.run).toContain("extra=(--track pipeline)");
     });
     it("the agent: the owner's Claude plan, Sonnet, capped turns, only reading, editing and the build/check commands", () => {
         const agent = all("fix").find(s => String(s.uses ?? "").startsWith("anthropics/claude-code-action@"))!;
@@ -177,9 +224,16 @@ describe("patch-fix.yml", () => {
         expect(g[0]!.uses).toMatch(/^actions\/checkout@/);
         expect(g[0]!.with?.ref).toBeUndefined();
         const names = g.map(s => s.name);
-        expect(names.indexOf("Gate 1, the diff (text only, before anything of the fix runs)")).toBeLessThan(names.indexOf("Build the old code and the fixed code"));
+        expect(names.indexOf("Gate 1, the files (before anything of the fix runs)")).toBeLessThan(names.indexOf("Build the old code and the fixed code"));
         expect(g.find(s => s.name?.startsWith("Gate 2"))!.run).toContain("scripts/patchFixGate.mjs bundle");
-        expect(g.find(s => s.name?.startsWith("Gate 3"))!.run).toContain("vitest run");
+        expect(g.find(s => s.name?.startsWith("Gate 3"))!.run).toContain("node scripts/testGate.mjs --old");
+        // Gate 4: real Discord, all three channels, starting and translating, before any draft or merge.
+        const boot = g.find(s => s.id === "boot")!;
+        expect(boot.run).toContain("for ch in stable ptb canary; do");
+        expect(boot.run).toContain("--translate");
+        expect(boot.run).toContain("node scripts/patchFix.mjs boot --dir gate/boot");
+        expect(names.indexOf(boot.name)).toBeLessThan(names.indexOf("live (or drill): the draft release (nothing public)"));
+        expect(names.indexOf(boot.name)).toBeLessThan(names.indexOf("main: the fix goes onto main (restamped)"));
     });
     it("makes nothing public: a draft release in the private dev repo only", () => {
         expect(source).not.toMatch(/subline-page\/(subline|vctranslate)(?!-ci\b|\/releases\/latest\/download\/subline-release\.json)/);
@@ -199,7 +253,8 @@ describe("patch-fix.yml", () => {
         // line, and never the Claude step.
         const pushers = ["fix", "gate"].flatMap(job => all(job)).filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN"));
         expect(pushers.map(st => st.name)).toEqual(["Check out", "The code to fix", "Is a fix due (any channel for live), and not waiting already", "Push the fix branch",
-            "Check out main (the gates come from here, never from the fix)", "live (or drill): version bump and a draft release (nothing public)", "main: the fix goes onto main (restamped)"]);
+            "Check out main (the gates come from here, never from the fix)", "Build the candidate (live: version bump, mod, feed file, add-on zip; main: the add-on)",
+            "live (or drill): the draft release (nothing public)", "main: the fix goes onto main (restamped)"]);
         for (const st of pushers) {
             if (st.uses) { expect(st.with.token).toBe("${{ secrets.DEV_PUSH_TOKEN }}"); expect(st.with["persist-credentials"]).toBe(false); }
             else expect(st.env.PUSH_TOKEN ?? st.env.GH_TOKEN).toBe("${{ secrets.DEV_PUSH_TOKEN }}");
@@ -221,10 +276,10 @@ describe("patch-fix.yml", () => {
         }
         // Nothing of a failed agent run is pushed.
         expect(String(byId("fix", "push").if)).toContain("!contains(steps.*.outcome, 'failure')");
-        const needs = all("fix").find(s => s.name === "Tell the relay (needs a person)")!;
-        expect(needs.if).toContain("contains(steps.*.outcome, 'failure')");
+        const needs = all("fix").find(s => s.name === "Tell the relay (needs a person, or a pipeline defect)")!;
+        expect(needs.if).toContain("steps.decide.outputs.outcome == 'human' || steps.decide.outputs.outcome == 'pipeline'");
         const told = all("gate").find(s => s.name === "Tell the relay")!;
-        expect(told.env.OK).toBe("${{ job.status == 'success' && !contains(steps.*.outcome, 'failure') }}");
+        expect(all("gate").find(s => s.id === "decide")!.env.OK).toBe("${{ job.status == 'success' && !contains(steps.*.outcome, 'failure') }}");
         for (const s of [needs, told]) {
             expect(s["continue-on-error"]).toBeUndefined();
             expect(s.run).toContain('[ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }');
@@ -275,11 +330,11 @@ describe("the drill (patch-fix.yml target drill; patch-fix-publish.yml drill-* i
     const fix = load("patch-fix.yml"), pub = load("patch-fix-publish.yml");
     const steps = (w: { wf: any }, job: string) => w.wf.jobs[job].steps as any[];
 
-    it("breaks exactly one find on a branch of its own, and its ids say drill", () => {
+    it("breaks the live code the drill's way (patchFix.mjs drillBreak) on a branch of its own, and its ids say drill", () => {
         const base = steps(fix, "fix").find(s => s.name === "The code to fix")!;
-        expect(base.run).toContain("sed -i 's/find: \"postTitleRef:\",/find: \"postTitleReference:\",/'");
-        expect(base.run).toContain("[ \"$(grep -c 'find: \"postTitleRef:\",' \"$F\")\" = 1 ]");
-        expect(base.run).toContain("refs/heads/drill/base-$GITHUB_RUN_ID");
+        expect(base.run).toContain('patchFix.mjs" drill --kind "$DRILL" --repo .');
+        expect(base.run).toContain("refs/heads/drill/base-$DRILL");
+        expect(pub.wf.jobs.publish.steps.find((x: any) => x.name === "Tidy up and check again").run).toContain('for b in "$BRANCH" "drill/base-$kind"; do');
         expect(steps(fix, "gate").find(s => s.id === "candidate")!.run).toContain("echo drill || echo live");
         // The relay only knows live and main: a drill is told as live, with drill ids.
         expect(fix.source).not.toMatch(/--target "\$TARGET"/);
@@ -297,14 +352,14 @@ describe("the drill (patch-fix.yml target drill; patch-fix-publish.yml drill-* i
     });
 });
 
-describe("patch-fix.yml gate 3 counts only NEW test failures (drill run 43207945079)", () => {
+describe("patch-fix.yml gate 3 counts only NEW test failures (drill run 43207945079; 0.2.15's pinned test, 2026-12-17)", () => {
     const { wf } = load("patch-fix.yml");
-    it("runs the same tests on the code before the fix, with retries, and compares", () => {
+    it("runs the tests on the code before and after the fix (testGate.mjs), main's rewrites of a test excused for live", () => {
         const run = (wf.jobs.gate.steps as any[]).find(s => s.id === "tests")!.run as string;
         expect(run).toContain('for d in "$RUNNER_TEMP/new" "$RUNNER_TEMP/old"; do');
-        expect(run).toContain("--retry=2");
-        expect(run).toContain('node scripts/compat.mjs test-diff --base "$RUNNER_TEMP/old/$t.json" --head "$RUNNER_TEMP/new/$t.json"');
-        expect(run.trim().split("\n").at(-1)).toBe('[ "$ok" = 1 ]');
+        expect(run).toContain('node scripts/testGate.mjs --old "$RUNNER_TEMP/old" --new "$RUNNER_TEMP/new"');
+        expect(run).toContain('main=(--main "$GITHUB_WORKSPACE" --base-ref "$BASE")');
+        expect(run).toContain('if [ "$code" = 1 ]; then echo "kind=fix"');
     });
 });
 
@@ -355,32 +410,20 @@ describe("patch-fix.yml: the Canary run, the reuse from main, the probe", () => 
     const fix = wf.jobs.fix.steps as Array<Record<string, any>>;
     const byId = (id: string) => fix.find(s => s.id === id)!;
 
-    it("a Canary run fixes main only, and has its own count", () => {
-        const cap = byId("cap").run as string;
-        expect(cap).toContain('if [ "$CANARY" = true ] && [ "$TARGET" != main ]; then');
+    it("a Canary run fixes main only, and has its own budget (its own title)", () => {
+        expect(byId("trusted").run).toContain('if [ "$CANARY" = true ] && [ "$TARGET" != main ]; then');
         expect(wf.jobs.fix.env.CANARY).toBe("${{ inputs.canary }}");
         expect(wf.jobs.gate.env.CANARY).toBe("${{ inputs.canary }}");
-        expect(byId("base").if).toBe("steps.cap.outputs.early != 'true'");
-    });
-    it("the cap counts each kind apart: real, drill, canary, probe (the jq run on run titles)", () => {
-        const cap = byId("cap").run as string;
-        const m = /--jq "((?:[^"\\]|\\.)*)"\)/.exec(cap)!;
-        expect(m).toBeTruthy();
-        const titles = ["Patch fix (live)", "Patch fix (main)", "Patch fix (main, canary)", "Patch fix (drill)", "Patch fix (probe)", "Patch fix (main, canary)", "Patch fix (live)"];
-        const runs = JSON.stringify({ workflow_runs: titles.map(display_title => ({ display_title })) });
-        const jq = spawnSync("jq", ["--version"]);
-        if (jq.status !== 0) return; // no jq here; GitHub's runner has it
-        const count = (kind: string) => Number(execFileSync("jq", [m[1]!.replace(/\\"/g, "\"").replace("$kind", kind)], { input: runs, encoding: "utf8" }).trim());
-        expect([count("real"), count("drill"), count("canary"), count("probe")]).toEqual([3, 1, 2, 1]);
+        expect(byId("budget").run).toContain('[ "$CANARY" = true ] && kind="Patch fix ($TARGET, canary)"');
     });
     it("the Canary flag reaches need, the needs-a-person event and the gate's event", () => {
-        expect(byId("need").run).toContain('{ [ "$CANARY" = true ] || [ "$TARGET" = live ]; } && canary=(--canary)');
-        expect(fix.find(s => s.name === "Tell the relay (needs a person)")!.run).toContain('[ "$CANARY" = true ] && scope=(--scope canary)');
-        expect((wf.jobs.gate.steps as any[]).find(s => s.name === "Tell the relay")!.run).toContain('[ "$CANARY" = true ] && args+=(--scope canary)');
+        expect(byId("need").run).toContain('{ [ "$CANARY" = true ] || [ "$TARGET" = live ] || [ "$TARGET" = drill ]; } && canary=(--canary)');
+        expect(fix.find(s => s.name === "Tell the relay (needs a person, or a pipeline defect)")!.run).toContain('[ "$CANARY" = true ] && extra=(--scope canary)');
+        expect((wf.jobs.gate.steps as any[]).find(s => s.name === "Tell the relay")!.run).toContain('[ "$CANARY" = true ] && scope=(--scope canary)');
         // A Canary run still makes no live draft: the candidate step is live or drill only.
         expect((wf.jobs.gate.steps as any[]).find(s => s.id === "candidate")!.if).toContain("(env.TARGET == 'live' || env.TARGET == 'drill')");
     });
-    it("live tries main's fix first; Claude only when that did not pass, and never past the cap", () => {
+    it("live tries main's fix first; Claude only when that did not pass, and never past the budget", () => {
         const reuse = byId("reuse");
         expect(reuse.if).toContain("env.TARGET == 'live'");
         expect(reuse.run).toContain('patchFix.mjs" reuse --repo . --main origin/main --failing "$RUNNER_TEMP/failing.json"');
@@ -390,8 +433,8 @@ describe("patch-fix.yml: the Canary run, the reuse from main, the probe", () => 
         const names = fix.map(s => s.id);
         expect(names.indexOf("reuse")).toBeLessThan(names.indexOf("agent"));
         expect(byId("agent").if).toContain("steps.reuse.outputs.reused != 'true'");
-        expect(byId("agent").if).toContain("steps.cap.outputs.why == ''");
-        expect(byId("push").if).toContain("(steps.reuse.outputs.reused == 'true' || steps.cap.outputs.why == '')");
+        expect(byId("agent").if).toContain("steps.budget.outputs.ok == 'true'");
+        expect(byId("push").if).toContain("(steps.reuse.outputs.reused == 'true' || steps.budget.outputs.ok == 'true')");
         expect(byId("agent").with.claude_args).toContain("--max-turns 60");
     });
     it("the probe: the hand run starts a bot run; only the bot run calls Claude, with one turn and no relay", () => {
@@ -476,7 +519,7 @@ describe("reuse: the live track takes the fix main already has", () => {
         expect(r.text).toContain("export const A_TO = `y2`;");
         expect(r.text).toContain("export const B_FROM = [\"p\", \"\"].join(\"\\n\");");
         expect(r.text.indexOf("export const B_TO")).toBeLessThan(r.text.indexOf("export const UPSTREAM_PATCH_FIXES"));
-        expect(judgeRewrites(ts, live, r.text).ok).toBe(true);
+        expect(parseErrors(ts, r.text, "vencordRewrites.mjs")).toBe(0);
         expect(reuseUpstream(ts, upstreamArray, r.text, main).changed).toBe(false);
     });
     it("the command edits a checkout of the live code from main's commit (git), exit 0; nothing to take, exit 3", () => {
@@ -520,14 +563,14 @@ describe("claude-why: the cause of a failed Claude step, readable without the ru
         const why = fix.find(s => s.id === "agentwhy")!;
         expect(why.if).toBe("always() && steps.agent.outcome == 'failure'");
         expect(why.env.EXECUTION_FILE).toBe("${{ steps.agent.outputs.execution_file }}");
-        expect(fix.find(s => s.name === "Tell the relay (needs a person)")!.env.WHY).toContain("steps.agentwhy.outputs.why");
+        expect(fix.find(s => s.id === "decide")!.env.TRY_WHY).toContain("steps.agentwhy.outputs.why");
         expect((wf.jobs.probe.steps as any[]).find(s => s.name === "Note the outcome")!.run).toContain("patchFix.mjs claude-why");
     });
 });
 
 describe("features: the relay's names follow a changed find (0.2.15)", async () => {
     const { findChanges, findFeaturesUpdate, FEATURES_FILE, literalText } = await import("../../scripts/patchFix.mjs");
-    const { judgeFeatures, judgeLiterals, fileRule } = await import("../../scripts/patchFixGate.mjs");
+    const { judgeFeatures, fileRule } = await import("../../scripts/patchFixGate.mjs");
     const ts = req(join(ROOT, "installer", "node_modules", "typescript"));
     const features = readFileSync(join(ROOT, FEATURES_FILE), "utf8");
     const patches = readFileSync(join(ROOT, SURFACES_FILE), "utf8");
@@ -576,14 +619,15 @@ describe("features: the relay's names follow a changed find (0.2.15)", async () 
         expect(literalText(ts, "/re/")).toBeNull();
         const head = patches.replace("find: \"postTitleRef:\",", "find: \"postTitleRef:,forumPost\",");
         expect(head).not.toBe(patches);
-        expect(findChanges(ts, judgeLiterals, patches, head)).toEqual([{ old: "postTitleRef:", new: "postTitleRef:,forumPost" }]);
-        expect(findChanges(ts, judgeLiterals, patches, head + "\nexport const x = 1;\n")).toBeNull();
+        expect(findChanges(ts, patches, head)).toEqual([{ old: "postTitleRef:", new: "postTitleRef:,forumPost" }]);
+        // Whatever else the fix changed (behaviour decides), the names follow the finds.
+        expect(findChanges(ts, patches, head + "\nexport const x = 1;\n")).toEqual([{ old: "postTitleRef:", new: "postTitleRef:,forumPost" }]);
     });
 
     it("the gate takes exactly that edit of features.ts, and refuses any other", () => {
         expect(fileRule(FEATURES_FILE)).toBe("features");
         const head = patches.replace("find: \"postTitleRef:\",", "find: \"postTitleRef:,forumPost\",");
-        const changes = judgeLiterals(ts, patches, head, SURFACES_FILE).changes;
+        const changes = findChanges(ts, patches, head)!;
         const good = findFeaturesUpdate(features, [{ old: "postTitleRef:", new: "postTitleRef:,forumPost" }]).text;
         expect(judgeFeatures(ts, features, good, changes)).toBeNull();
         expect(judgeFeatures(ts, features, good.replace("\"forum-title\"]", "\"bio\"]"), changes)).toMatch(/changes more than/);
@@ -642,7 +686,7 @@ describe("early: a Canary or PTB break of the live code gets a live fix gated on
     const byId = (id: string) => fix.find(s => s.id === id)!;
     it("patch-fix.yml: a live run counts any channel, sets scope from its own check, and drills it only by hand", () => {
         const need = byId("need").run as string;
-        expect(need).toContain('{ [ "$CANARY" = true ] || [ "$TARGET" = live ]; } && canary=(--canary)');
+        expect(need).toContain('{ [ "$CANARY" = true ] || [ "$TARGET" = live ] || [ "$TARGET" = drill ]; } && canary=(--canary)');
         expect(need).toContain('if [ "$TARGET" = live ] || { [ "$TARGET" = drill ] && [ "$EARLY" = true ]; }; then');
         expect(need).toContain('scope --failing "$RUNNER_TEMP/failing.json"');
         // No second fix while one is out or waiting: the scope is set before the waiting-draft check, which still ends the run.
@@ -650,8 +694,8 @@ describe("early: a Canary or PTB break of the live code gets a live fix gated on
         expect(wf.on.workflow_dispatch.inputs.early).toEqual(expect.objectContaining({ type: "boolean", default: false }));
         expect(wf.jobs.fix.outputs.scope).toBe("${{ steps.need.outputs.scope }}");
         expect(wf.jobs.gate.env.SCOPE).toBe("${{ needs.fix.outputs.scope }}");
-        expect(wf.jobs.gate.steps.find((s: any) => s.name === "Tell the relay").run).toContain('[ "$SCOPE" = early ] && args+=(--scope early)');
-        expect(fix.find(s => s.name === "Tell the relay (needs a person)")!.run).toContain('[ "$SCOPE" = early ] && scope=(--scope early)');
+        expect(wf.jobs.gate.steps.find((s: any) => s.name === "Tell the relay").run).toContain('[ "$SCOPE" = early ] && scope=(--scope early)');
+        expect(fix.find(s => s.name === "Tell the relay (needs a person, or a pipeline defect)")!.run).toContain('[ "$SCOPE" = early ] && extra=(--scope early)');
         // The gate the relay counts on: every channel's bundle is checked.
         expect(wf.jobs.gate.steps.find((s: any) => s.id === "bundle").run).toContain('--bundle "stable=$RUNNER_TEMP/b/stable" --bundle "ptb=$RUNNER_TEMP/b/ptb" --bundle "canary=$RUNNER_TEMP/b/canary"');
     });

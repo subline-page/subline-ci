@@ -20,12 +20,16 @@
  *       --any-channel counts Canary too (patch-check.yml: a live failure on
  *       any channel starts compat-candidate.yml, a build on a newer Vencord).
  *
- *   need --dir DIR [--brief FILE] [--failing FILE] [--canary]
+ *   need --dir DIR [--brief FILE] [--failing FILE] [--canary] [--feedback FILE --attempt N]
  *       DIR holds <channel>.json from checkPatches --json for one build.
  *       Exit 0 when Stable or PTB fails (a fix is needed), 3 when only Canary
  *       fails, 4 when nothing fails. --canary (a Canary fix run, and every
  *       live run): any failing channel is exit 0. Writes the agent's brief
- *       and the failing rows (JSON, for the relay) when asked.
+ *       and the failing rows (JSON, for the relay) when asked. --feedback:
+ *       the last try's refusal (refusal --out), put into the brief.
+ *
+ *   tokens --failing FILE
+ *       The run's budget tokens ("<channel>-<build>", sorted) from need's rows.
  *
  *   scope --failing FILE [--force-early]
  *       A live fix run: prints "early" when the failing rows are on PTB or
@@ -52,12 +56,32 @@
  *   claude-refused --file FILE
  *       Exit 0 when the Claude Code step failed because its login was refused
  *       (no subscription access, a bad or expired token), else 3. Such a run is
- *       no try: the cap and the daily retry leave it out.
+ *       no try: the budget and the retry leave it out (NOT_A_TRY_STEP).
  *
- *   retry --failing FILE --runs FILE [--refused FILE] [--started "live main"] [--compat] [--now ISO]
- *       The daily retry of a failure still failing (retryTargets): the
- *       targets to start a fix for now, one per line (compat: "live" when a
- *       compat candidate is due). Nothing when today has a try already.
+ *   budget --kind "Patch fix (live)" --tokens "stable-1 canary-2" --runs FILE [--exempt FILE] [--self ID] [--window-hours H]
+ *       THE BUDGET (2026-12-18): may this fix run try, and which try is it?
+ *       PER_BUILD_TRIES per Discord build, kind and target; DAILY_CEILING
+ *       runs a UTC day, the runaway guard. Prints { ok, why, counts, attempt, left }.
+ *
+ *   retry --dir DIR --channels "..." --runs FILE [--exempt FILE] [--started "live main"] [--now ISO]
+ *       After a patch check: the targets to start a fix for again (retryTargets),
+ *       one per line, while their failing Discord builds have tries left.
+ *   retry --compat --failing FILE --runs FILE [--started ...]
+ *       The compat candidate's daily retry (retryCompat).
+ *
+ *   target-tokens --dir DIR --channels "..." --target live|main|main-canary
+ *       The failing builds of a target after a patch check (patch-fix.yml's builds input).
+ *
+ *   drill --kind find|vencord|helper|multi [--repo DIR]
+ *       The weekly drill: break the checkout's patch files the kind's way (drillBreak).
+ *
+ *   boot --dir DIR [--out FILE] [--gates FILE]
+ *       The boot gate from bootCheck.mjs reports (boot-<channel>.json): exit 0
+ *       when Discord started and translated on every channel, 1 when one
+ *       failed (the fix is wrong), 2 when the check could not tell (a pipeline defect).
+ *
+ *   refusal [--gate-diff F] [--gate-bundle F] [--tests F] [--boot F] [--change DIFF] [--why TEXT] [--out FILE]
+ *       What the next try is told (refusalText): prints one line, writes the markdown.
  *
  *   version --base X.Y.Z --main X.Y.Z [--taken "v0.2.10 v0.2.11"]
  *       The hotfix version: one patch above the higher of the two, skipping
@@ -79,7 +103,7 @@
  *
  *   event --kind K --id ID --target T [--gate-diff F] [--gate-bundle F] [--failing F]
  *         [--version V] [--base-version V] [--branch B] [--commit SHA] [--reason TEXT]
- *         [--track patch|compat|boot|watch|site] [--gates F] [--changes F] [--scope canary|early]
+ *         [--track patch|compat|boot|watch|site|pipeline] [--gates F] [--changes F] [--scope canary|early]
  *       --gates/--changes: JSON arrays added after the ones the gate files give
  *       (the compat track has no patchFixGate files).
  *       The JSON the relay takes at POST /v1/watch/fix (relay/src/fixes.ts).
@@ -153,8 +177,8 @@ export function needVerdict(rows, { canary = false } = {}) {
     return rows.length > 0 ? 3 : 4;
 }
 
-/** What the fix agent is told: the failing patches, where the bundles are, and its rules. */
-export function brief(rows, { bundleDir = "bundles", trusted = "$TRUSTED" } = {}) {
+/** What the fix agent is told: the failing patches, where the bundles are, the gates that decide, and the last refusal. */
+export function brief(rows, { bundleDir = "bundles", trusted = "$TRUSTED", feedback = "", attempt = 1 } = {}) {
     const lines = [
         "# A Discord update broke some of Subline's webpack patches",
         "",
@@ -164,22 +188,27 @@ export function brief(rows, { bundleDir = "bundles", trusted = "$TRUSTED" } = {}
     for (const r of rows) lines.push(`- ${NAME[r.channel]} ${r.build ?? "?"}: plugin ${r.plugin}, find ${r.find}: ${r.why}${r.features.length ? ` (features: ${r.features.join(", ")})` : ""}`);
     lines.push(
         "",
-        "## Rules (a script checks every one; a fix that breaks one is thrown away)",
+        "## Where a fix may go",
         "",
-        "1. Change ONLY the text of a patch's `find` or a replacement's `match`. Never `replace`, never other code, never a test, never a new file.",
-        "   Subline's patches are in src/userplugins/vcTranslate/surfaces/patches.ts (and index.tsx).",
-        "   A broken Vencord patch (plugin other than VcTranslate) is fixed by an entry in UPSTREAM_PATCH_FIXES in installer/scripts/vencordRewrites.mjs:",
-        "   { file, what, from, to } where `from` is the exact text in the Vencord file (installer/build/vencord/<file>) and `to` the new text. Only the find or match text may differ.",
-        "   Each of file/what/from/to is a plain string or template literal without ${}, or the NAME of a new top-level constant declared ABOVE the list:",
-        "   `export const NAME = \`...\`;` or `export const NAME = [\"line\", \"line\", \"\"].join(\"\\n\");` (the shape the file already uses), used only by your entry.",
-        "   Outside the list and the constants only its entries use, change nothing in that file (a script compares the rest and throws the fix away).",
-        "2. The fix must match the OLD code and the NEW code: Stable may never get Discord's change, so its code must patch exactly as before.",
-        "   Widen the pattern with an alternation, e.g. `variant:\"(?:text|body)-sm\\/medium\"`. Never drop what matches Stable today.",
-        "3. Keep the same capture groups in the same order: `replace` refers to them ($1, $2).",
-        "4. A non-global match must occur exactly once in its module; a find must hit exactly one module.",
-        "5. Add one short comment line above a changed match: which Discord build changed what (e.g. `// PTB 661871 renamed text-* to body-*; both match.`).",
-        "6. A `find` stays a plain string, never a regex, and longer than 8 characters (the plugin's tests require it). Pick literal text that the",
-        "   code of every channel contains and that hits exactly one module. Only a `match` may use a regex (rule 2).",
+        "- Subline's patches (plugin VcTranslate): src/userplugins/vcTranslate/surfaces/patches.ts; their helpers in src/userplugins/vcTranslate/surfaces/ and the $self handlers in src/userplugins/vcTranslate/index.tsx.",
+        "- A broken Vencord patch (any other plugin): installer/scripts/vencordRewrites.mjs, UPSTREAM_PATCH_FIXES. An entry { file, what, from, to } rewrites",
+        "  the Vencord plugin file installer/build/vencord/<file> (a file under src/plugins/) at build time: `from` is its exact current text, `to` the new text.",
+        "  Put long anchors in top-level constants above the list, as the file already does. Change nothing else in that file.",
+        "- Nothing else: no test, no other file, no new or deleted file. Restore the broken patches; never add or drop a patch or a plugin.",
+        "",
+        "## What decides (a script checks all of it on real Discord code; a fix that fails one is sent back to you)",
+        "",
+        "1. On Stable, PTB and Canary every patch, Subline's and Vencord's, passes the patch check below.",
+        "2. On each channel, Discord's code patched with your fix must be byte for byte the code the old patches made, except in the modules a patch",
+        "   that is BROKEN on that channel touches. A patch that still works on a channel must patch that channel exactly as before: Stable must never",
+        "   get Discord's Canary change. So match the old code AND the new code (an alternation, e.g. `variant:\"(?:text|body)-sm\\/medium\"`), never drop",
+        "   what matches today, and do not change a working patch.",
+        "3. Every patched module still parses. Real Discord starts with the built add-on on all three channels and Subline translates a test message.",
+        "4. The unit tests that passed before your fix still pass.",
+        "",
+        "Tips: keep the same capture groups in the same order (`replace` uses $1, $2); a non-global match must occur exactly once in its module; a find",
+        "hits exactly one module, stays a plain string longer than 8 characters, and is text every channel's code contains. Add one short comment",
+        "line above a changed match or find: which Discord build changed what.",
         "",
         "## How to check your fix",
         "",
@@ -191,9 +220,19 @@ export function brief(rows, { bundleDir = "bundles", trusted = "$TRUSTED" } = {}
         `    node --max-old-space-size=4096 ${trusted}/scripts/checkPatches.mjs --vencord installer/build/vencord --channel stable --bundle-dir ${bundleDir}/stable`,
         "    (then --channel ptb and --channel canary with their bundle dirs)",
         "",
-        "Done when all three channels print \"All ... active patch checks pass\". If a fix is not possible by changing find/match text only",
-        "(Discord removed the feature), change nothing and say why in one line."
+        "Done when all three channels print \"All ... active patch checks pass\". If no fix is possible (Discord removed the feature), change nothing",
+        "and say why in one line."
     );
+    if (feedback) {
+        lines.push(
+            "",
+            `## Attempt ${attempt}: the last attempt was refused. Read why, then fix it differently`,
+            "",
+            "Start from the code as it is now (the refused change is NOT applied). The refusal, the change that was refused, and the test output:",
+            "",
+            String(feedback).slice(0, 24000)
+        );
+    }
     return lines.join("\n") + "\n";
 }
 
@@ -233,11 +272,122 @@ export function claudeRefused(messages) {
 export const REFUSED_RETRY_MS = 3 * 3_600_000;
 /** patch-fix.yml's run-name per target (held equal by relay/test/fix-retry.test.ts). */
 export const FIX_TITLES = { live: "Patch fix (live)", main: "Patch fix (main)", "main-canary": "Patch fix (main, canary)" };
-/** The patch-fix.yml step that marks a run whose Claude login was refused. */
+/** The patch-fix.yml step that marks a run whose Claude login was refused (runs before 2026-12-18). */
 export const REFUSED_STEP = "Claude refused the login (not a try)";
+/**
+ * The patch-fix.yml step that marks a run that was no try of the fix: Claude's
+ * login refused, or a PIPELINE DEFECT (an outage, a script of ours that broke,
+ * a push GitHub refused). The per-build budget leaves such runs out.
+ */
+export const NOT_A_TRY_STEP = "Not a try (Claude login refused, or a pipeline defect)";
+
+/** Tries a Discord build gets, per channel and target, before a person is asked (owner plan 2026-12-18: at least 3). */
+export const PER_BUILD_TRIES = 3;
+/** The runaway guard: fix runs a UTC day, all targets (drills and probes left out), runs that were no try left out. */
+export const DAILY_CEILING = 16;
+/** A run that was no try (a refused login, a pipeline defect) holds back the next start of its target this long. */
+export const NOT_A_TRY_HOLD_MS = REFUSED_RETRY_MS;
+
+/** The budget tokens of a fix run: "<channel>-<build>" for every failing channel, sorted. */
+export function buildTokens(rows) {
+    return [...new Set((rows ?? []).filter(r => CHANNELS.includes(r?.channel)).map(r => `${r.channel}-${Number.isInteger(r.build) ? r.build : "unknown"}`))].sort();
+}
+
+/** The kind of a patch-fix.yml run from its title: "Patch fix (live)", "Patch fix (main, canary)", "Patch fix (drill)", ... */
+export function titleKind(title) {
+    const t = String(title ?? "");
+    const i = t.indexOf(")");
+    return i === -1 ? t.trim() : t.slice(0, i + 1);
+}
+
+/** The budget tokens a run's title carries ("Patch fix (live) [stable-1 canary-2] try 2"). */
+export function titleTokens(title) {
+    const m = /\[([^\]]*)\]/.exec(String(title ?? ""));
+    return m ? m[1].split(/[\s,]+/).filter(Boolean) : [];
+}
+
+const runDay = r => String(r?.createdAt ?? "").slice(0, 10);
 
 /**
- * The DAILY RETRY (2026-12-10). Before it, a fix started only when the patch
+ * THE BUDGET (2026-12-18, replaces the per-UTC-day cap that left a break stuck
+ * behind "3 tries today"). A fix run of one kind (target) may run while some
+ * failing channel's Discord build has had fewer than perBuild tries of that
+ * kind: a NEW Discord build always gets its tries at once. Runs that were no
+ * try (exempt: a refused login, a pipeline defect) are left out. A runaway
+ * guard holds every kind (drills and probes aside) to ceiling runs a UTC day.
+ *   runs    [{ id, title, createdAt }], this run included or not
+ *   selfId  this run (left out of the counts; counted for the ceiling)
+ *   windowMs  only runs younger than this count (a drill: one chain of tries)
+ * Returns { ok, why, counts, attempt (this run's try number), left (tries after this one) }.
+ */
+export function budget({ kind, tokens = [], runs = [], exempt = [], selfId = null, now = Date.now(), perBuild = PER_BUILD_TRIES, ceiling = DAILY_CEILING, windowMs = null }) {
+    const ex = new Set(exempt.map(String));
+    const counted = (runs ?? []).filter(r => r && typeof r.title === "string" && !ex.has(String(r.id))
+        && (windowMs === null || now - Date.parse(r.createdAt) < windowMs));
+    const others = counted.filter(r => selfId === null || String(r.id) !== String(selfId));
+    const counts = Object.fromEntries(tokens.map(t => [t, others.filter(r => titleKind(r.title) === kind && titleTokens(r.title).includes(t)).length]));
+    const day = new Date(now).toISOString().slice(0, 10);
+    const today = counted.filter(r => runDay(r) === day && !/^Patch fix \((drill|probe)[,)]/.test(r.title)).length + (selfId !== null && !counted.some(r => String(r.id) === String(selfId)) ? 1 : 0);
+    const fewest = tokens.length ? Math.min(...tokens.map(t => counts[t])) : 0;
+    const attempt = fewest + 1;
+    const left = Math.max(0, perBuild - attempt);
+    if (!/^Patch fix \((drill|probe)[,)]/.test(kind) && today > ceiling) {
+        return { ok: false, why: `The machine already made ${ceiling} fix runs today (UTC), the runaway guard. A new Discord build is tried tomorrow, or start Patch fix by hand.`, counts, attempt, left: 0 };
+    }
+    if (tokens.length && fewest >= perBuild) {
+        return { ok: false, why: `The machine tried ${perBuild} times for Discord ${tokens.join(", ")} (each build gets ${perBuild} tries).`, counts, attempt, left: 0 };
+    }
+    return { ok: true, why: "", counts, attempt, left };
+}
+
+/**
+ * The failing channels of each target after a patch check, as budget tokens:
+ * { live: [...], main: [...] } or { live, "main-canary" } when main fails on
+ * Canary alone (a Canary run fixes main only). Channels not checked now are
+ * not counted (their builds are not known here).
+ */
+export function targetTokens(dir, channels) {
+    const out = {};
+    for (const branch of ["live", "main"]) {
+        const t = [];
+        for (const ch of channels) {
+            if (stateOf(dir, branch, ch) !== "fail") continue;
+            const j = readJson(join(dir, branch, `${ch}.json`));
+            t.push(`${ch}-${Number.isInteger(j?.build) ? j.build : "unknown"}`);
+        }
+        if (t.length) out[branch] = t.sort();
+    }
+    if (out.main && out.main.every(t => t.startsWith("canary-"))) { out["main-canary"] = out.main; delete out.main; }
+    return out;
+}
+
+/**
+ * THE RETRY (2026-12-18, replaces the once-a-UTC-day retry): after a patch
+ * check, the targets to start a fix for now. A target is due when it fails,
+ * this check did not start it already, no run of it is queued or running, no
+ * run of it that was no try is younger than NOT_A_TRY_HOLD_MS, and its budget
+ * (per Discord build) is not used up. A fix run that is refused starts its
+ * own next try at once (patch-fix.yml), so this only restarts a break after a
+ * pipeline defect or when a new Discord build arrives.
+ *   tokens  targetTokens(...)    runs  [{ id, title, createdAt, status }]
+ */
+export function retryTargets({ tokens = {}, runs = [], exempt = [], started = [], now = Date.now() }) {
+    const ex = new Set(exempt.map(String));
+    const want = [];
+    for (const t of ["live", "main", "main-canary"]) {
+        if (!tokens[t]?.length || started.includes(t)) continue;
+        const kind = FIX_TITLES[t];
+        const mine = runs.filter(r => r && titleKind(r.title) === kind);
+        if (mine.some(r => r.status && r.status !== "completed")) continue;
+        if (mine.some(r => ex.has(String(r.id)) && now - Date.parse(r.createdAt) < NOT_A_TRY_HOLD_MS)) continue;
+        if (!budget({ kind, tokens: tokens[t], runs, exempt, now }).ok) continue;
+        want.push(t);
+    }
+    return want;
+}
+
+/**
+ * The DAILY RETRY of a compat candidate (2026-12-10; the patch track's is retryTargets above). Before it, a fix started only when the patch
  * check's failure was NEW: on 2026-12-08 Claude's refused login and the day's
  * cap stopped every try, every later check found the same failure "known",
  * and no fix ran again while the break reached Stable. Now a failure still
@@ -252,9 +402,9 @@ export const REFUSED_STEP = "Claude refused the login (not a try)";
  * when Stable or PTB fails there, main-canary when only main's Canary fails; compat: live when live
  * fails on any channel. A target is tried today when a run of its title was
  * created today (UTC), except a refused run older than REFUSED_RETRY_MS.
- * patch-fix.yml's own cap (MAX_RUNS a day) still holds.
+ * patch-fix.yml has its own budget (patchFix.mjs budget); this is the compat retry only.
  */
-export function retryTargets({ failing = [], runs = [], refused = [], started = [], now = Date.now(), compat = false }) {
+export function retryCompat({ failing = [], runs = [], refused = [], started = [], now = Date.now(), compat = false }) {
     const has = g => failing.includes(g);
     const day = new Date(now).toISOString().slice(0, 10);
     const today = runs.filter(r => r && typeof r.title === "string" && String(r.createdAt ?? "").slice(0, 10) === day);
@@ -338,18 +488,22 @@ export function eventPayload({ kind, id, target, runUrl, version = null, baseVer
         const name = c.plugin === "VcTranslate" && names[c.index] ? { name: names[c.index] } : {};
         if (c.find) changes.push({ plugin: c.plugin, what: `find of patch ${c.index + 1}`, ...name, old: fm(c.find.old), new: fm(c.find.new), stable: c.stable, features: c.features ?? [] });
         for (const m of c.matches ?? []) changes.push({ plugin: c.plugin, what: `match ${m.j + 1} of patch ${c.index + 1}`, ...name, old: fm(m.old), new: fm(m.new), stable: c.stable, features: c.features ?? [] });
+        if (c.other) changes.push({ plugin: c.plugin, what: `patch ${c.index + 1} (more than its find/match)`, ...name, old: "", new: "changed", stable: c.stable, features: c.features ?? [] });
     }
+    // The behavioural gates (2026-12-18). The relay publishes a live patch fix by
+    // itself only with every one of them present and passing (relay/src/fixes.ts).
     const gates = [];
-    if (diff) gates.push({ name: "Only find/match text changed", ok: !!diff.ok, detail: (diff.problems ?? []).join("; ") });
+    if (diff) gates.push({ name: "Changed files are patch definitions", ok: !!diff.ok, detail: (diff.problems ?? []).join("; ") });
     if (bundle) {
-        gates.push({ name: "Patches identical except find/match", ok: !(bundle.problems ?? []).some(p => /changes more|number of patches|set of plugins/.test(p)), detail: "" });
-        const stableProblems = (bundle.problems ?? []).filter(p => /Stable/.test(p));
-        gates.push({ name: "Stable code unchanged", ok: stableProblems.length === 0, detail: stableProblems.join("; ") });
-        const parseProblems = (bundle.problems ?? []).filter(p => /unparsable/.test(p));
-        gates.push({ name: "Patched code still parses", ok: parseProblems.length === 0, detail: parseProblems.join("; ") });
+        if (bundle.scope) gates.push({ name: "Restores existing features only", ok: !!bundle.scope.ok, detail: (bundle.scope.problems ?? []).join("; ") });
+        if (bundle.built) gates.push({ name: "Built mod differs only in patch files", ok: !!bundle.built.ok, detail: (bundle.built.refused ?? []).slice(0, 5).join(", ") });
+        const unparsable = CHANNELS.flatMap(ch => (bundle.channels?.[ch]?.parse?.unparsable ?? []).map(id => `${NAME[ch]} module ${id}`));
+        if (bundle.channels) gates.push({ name: "Patched code still parses", ok: unparsable.length === 0 && CHANNELS.every(ch => bundle.channels?.[ch]?.parse?.ok !== false), detail: unparsable.slice(0, 5).join(", ") });
         for (const ch of CHANNELS) {
             const r = bundle.channels?.[ch];
-            if (r) gates.push({ name: `${NAME[ch]} ${r.build ?? ""} patch check`.replace("  ", " "), ok: !!r.ok, detail: r.ok ? "" : `${r.failed.length} still fail` });
+            if (!r) continue;
+            gates.push({ name: `${NAME[ch]} ${r.build ?? ""} patch check`.replace("  ", " "), ok: !!r.ok, detail: r.ok ? "" : `${r.failed.length} still fail` });
+            if (r.code) gates.push({ name: `${NAME[ch]} ${r.build ?? ""} code unchanged outside the fixed patches`.replace("  ", " "), ok: !!r.code.ok, detail: r.code.ok ? "" : `modules ${(r.code.refused ?? []).map(x => x.id).slice(0, 5).join(", ")} differ` });
         }
     }
     changes.push(...(extraChanges ?? []));
@@ -415,12 +569,22 @@ export function findFeaturesUpdate(featuresText, changes) {
     return { text, followed, unknown };
 }
 
-/** The changed finds of SURFACES_FILE between two texts, as values, or null when the gate would refuse the change. */
-export function findChanges(ts, judgeLiterals, baseText, headText) {
-    const r = judgeLiterals(ts, baseText, headText, SURFACES_FILE);
-    if (!r.ok) return null;
-    return r.changes.filter(c => c.name === "find").map(c => ({ old: literalText(ts, c.old), new: literalText(ts, c.new) }))
-        .filter(c => c.old !== null && c.new !== null);
+/**
+ * The changed finds of SURFACES_FILE between two texts, as values: each patch
+ * paired with the one of the same `surface` text, both finds plain strings.
+ * No shape rule: whatever else changed, the relay's names follow the finds.
+ */
+export function findChanges(ts, baseText, headText) {
+    const none = () => ({ printed: "" });
+    const a = patchObjects(ts, baseText, SURFACES_FILE, none), b = patchObjects(ts, headText, SURFACES_FILE, none);
+    const out = [];
+    for (const x of a) {
+        if (!x.surface || !x.find || x.find.text.startsWith("/")) continue;
+        const same = b.filter(y => y.surface === x.surface);
+        if (same.length !== 1 || !same[0].find || same[0].find.text.startsWith("/")) continue;
+        if (same[0].find.text !== x.find.text) out.push({ old: x.find.text, new: same[0].find.text });
+    }
+    return out;
 }
 
 /* ================================================================== reuse == */
@@ -551,7 +715,7 @@ async function reuseFromMain(repo, mainRef, failing) {
     let changed = 0;
     const sublineFinds = [...new Set(rows.filter(r => r.plugin === "VcTranslate").map(r => r.find))];
     if (sublineFinds.length) {
-        const files = git(["ls-files", "src/userplugins/vcTranslate"]).split("\n").filter(p => p && gate.fileRule(p) === "literals");
+        const files = git(["ls-files", "src/userplugins/vcTranslate"]).split("\n").filter(p => p && gate.fileRule(p) === "plugin");
         for (const path of files) {
             const mainText = show(path);
             if (mainText === null) continue;
@@ -576,6 +740,110 @@ async function reuseFromMain(repo, mainRef, failing) {
     return changed ? 0 : 3;
 }
 
+/* ================================================================= drills == */
+
+/**
+ * THE DRILLS (patch-fix.yml target drill, weekly and by hand): a copy of the
+ * live code with patches broken on purpose, then the whole track (fix, every
+ * gate, real Discord, a draft, a DRY-RUN publish). Each kind is a break the
+ * machine must be able to fix by itself:
+ *   find     one Subline find (postTitleRef: -> postTitleReference:)
+ *   vencord  a Vencord-owned patch (MessageEventsAPI's find, through an
+ *            UPSTREAM_PATCH_FIXES entry): a break like BadgeAPI's, Canary 697926
+ *   helper   a constant Subline's matches are built from (PARSER_FN): the fix
+ *            must change a constant, not a find/match text
+ *   multi    all three at once
+ */
+export const DRILL_KINDS = ["find", "vencord", "helper", "multi"];
+export const DRILL_FIND = { from: 'find: "postTitleRef:",', to: 'find: "postTitleReference:",' };
+export const DRILL_HELPER = { from: "const PARSER_FN = String.raw`function\\(\\)\\{[^{}]*\\}`;", to: "const PARSER_FN = String.raw`function\\(\\)\\{sublineDrill[^{}]*\\}`;" };
+export const DRILL_VENCORD = {
+    anchor: "export const UPSTREAM_PATCH_FIXES = [\n",
+    entry: "    // DRILL: MessageEventsAPI's find broken on purpose (patch-fix.yml target drill, kind vencord).\n"
+        + "    { file: \"src/plugins/_api/messageEvents.ts\", what: \"DRILL: MessageEventsAPI find broken on purpose\", from: 'find: \".handleSendMessage,onResize:\",', to: 'find: \".handleSendMessage,onResizeSublineDrill:\",' },\n"
+};
+
+const once = (text, from, file) => {
+    const n = text.split(from).length - 1;
+    if (n !== 1) throw new Error(`drill: ${file} holds the text to break ${n} times, not once: ${from}`);
+};
+
+/** The texts of a drill's base: { patches, rewrites, what }. Throws when an anchor is not there exactly once. */
+export function drillBreak(kind, { patches, rewrites }) {
+    if (!DRILL_KINDS.includes(kind)) throw new Error(`drill: unknown kind ${kind}`);
+    const what = [];
+    let p = patches, r = rewrites;
+    if (kind === "find" || kind === "multi") { once(p, DRILL_FIND.from, SURFACES_FILE); p = p.replace(DRILL_FIND.from, DRILL_FIND.to); what.push("Subline find postTitleRef: -> postTitleReference:"); }
+    if (kind === "helper" || kind === "multi") { once(p, DRILL_HELPER.from, SURFACES_FILE); p = p.replace(DRILL_HELPER.from, DRILL_HELPER.to); what.push("constant PARSER_FN broken (5 parser matches)"); }
+    if (kind === "vencord" || kind === "multi") { once(r, DRILL_VENCORD.anchor, "vencordRewrites.mjs"); r = r.replace(DRILL_VENCORD.anchor, DRILL_VENCORD.anchor + DRILL_VENCORD.entry); what.push("Vencord MessageEventsAPI find broken through UPSTREAM_PATCH_FIXES"); }
+    return { patches: p, rewrites: r, what };
+}
+
+/* ================================================================== boot == */
+
+/**
+ * The boot gate from scripts/bootCheck.mjs reports (one per channel): real
+ * Discord starts with the candidate's add-on and Subline runs, and, when the
+ * report carries it (--translate), a test message is translated end to end.
+ * reports: [{ channel, verdict, why, translate?, withAddon?: { buildNumber, errors } }]
+ * Returns { ok, pipeline (could not tell, not the fix), why, channels, gates, errors }.
+ */
+export function bootSummary(reports, wanted = CHANNELS) {
+    const channels = [], gates = [], errors = [];
+    let fail = false, unsure = false;
+    for (const ch of wanted) {
+        const r = (reports ?? []).find(x => x && x.channel === ch);
+        if (!r) { unsure = true; channels.push({ channel: ch, build: null, verdict: "no report", why: "the boot check left no report" }); continue; }
+        const build = Number.isInteger(r.withAddon?.buildNumber) ? r.withAddon.buildNumber : Number.isInteger(Number(r.withAddon?.buildNumber)) ? Number(r.withAddon.buildNumber) : null;
+        const translates = r.translate && typeof r.translate === "object";
+        const name = `${NAME[ch]} ${build ?? ""} Discord starts${translates ? " and translates" : ""}`.replace("  ", " ");
+        channels.push({ channel: ch, build, verdict: r.verdict, why: String(r.why ?? "") });
+        gates.push({ name, ok: r.verdict === "pass", detail: r.verdict === "pass" ? "" : `${r.verdict}: ${String(r.why ?? "").slice(0, 200)}` });
+        if (r.verdict === "fail") { fail = true; errors.push(...(r.withAddon?.errors ?? []).slice(0, 10).map(e => `${ch}: ${e}`)); }
+        else if (r.verdict !== "pass") unsure = true;
+    }
+    const why = fail ? `Discord with the candidate's add-on failed on ${channels.filter(c => c.verdict === "fail").map(c => c.channel).join(", ")}`
+        : unsure ? `the boot check could not tell on ${channels.filter(c => c.verdict !== "pass").map(c => c.channel).join(", ")} (Discord, Cloudflare or the network)` : "";
+    return { ok: !fail && !unsure, pipeline: !fail && unsure, why, channels, gates, errors };
+}
+
+/* =============================================================== refusal == */
+
+const clip = (t, n) => { const x = String(t ?? ""); return x.length > n ? x.slice(0, n) + `\n[... ${x.length - n} more characters]` : x; };
+
+/**
+ * What the next try is told about a refused one (the refusal feedback loop,
+ * 2026-12-18): the gate that refused, on which channel, the patched code that
+ * differs, the tests that broke, the boot verdicts, and the change itself.
+ * Inputs are the gate files of the refused run (any may be missing).
+ * Returns { line: one line for logs and the owner page, text: markdown }.
+ */
+export function refusalText({ diff = null, bundle = null, tests = null, boot = null, why = "", change = "" } = {}) {
+    const parts = [];
+    let line = why || "";
+    if (diff && !diff.ok) {
+        line ||= `Changed files are patch definitions: ${(diff.problems ?? []).join("; ")}`;
+        parts.push("### Refused by: Changed files are patch definitions", "", ...(diff.problems ?? []).map(p => `- ${p}`), "");
+    }
+    if (bundle && !bundle.ok) {
+        const r = bundle.refusal ?? { gate: "Behaviour gate", channel: null, detail: (bundle.problems ?? []).join("; ") };
+        line ||= `${r.gate}${r.channel ? ` (${r.channel})` : ""}: ${String(r.detail).split("\n")[0].slice(0, 300)}`;
+        parts.push(`### Refused by: ${r.gate}${r.channel ? ` on ${r.channel}` : ""}`, "", ...(bundle.problems ?? []).slice(0, 12).map(p => `- ${p}`), "", "```", clip(r.detail, 6000), "```", "");
+    }
+    if (tests && !tests.ok) {
+        const names = (tests.blocking ?? []).slice(0, 15);
+        line ||= `Unit tests: ${names.length} test(s) passed before the fix and fail with it: ${names.slice(0, 3).join("; ")}`;
+        parts.push("### Refused by: Unit tests (passed before the fix, fail with it, 3 more runs each)", "", ...names.map(n => `- ${n}`), "", "```", clip(tests.output ?? "", 6000), "```", "");
+    }
+    if (boot && !boot.ok) {
+        line ||= `Discord starts and translates: ${boot.why ?? "failed"}`;
+        parts.push("### Refused by: Real Discord with the built add-on", "", String(boot.why ?? ""), "", ...(boot.channels ?? []).map(c => `- ${c.channel} ${c.build ?? ""}: ${c.verdict}: ${c.why}`), "", "```", clip((boot.errors ?? []).join("\n"), 3000), "```", "");
+    }
+    if (!parts.length && why) parts.push(`### Refused: ${why}`, "");
+    if (change) parts.push("### The refused change (git diff against the code it fixes)", "", "```diff", clip(change, 8000), "```", "");
+    return { line: (line || "A gate refused the fix.").replace(/\s+/g, " ").slice(0, 400), text: parts.join("\n").slice(0, 24000) };
+}
+
 /* =================================================================== main == */
 
 async function main(argv) {
@@ -590,7 +858,8 @@ async function main(argv) {
     if (cmd === "need") {
         const f = failingRows(resolve(arg("--dir")));
         if (arg("--failing")) writeFileSync(arg("--failing"), JSON.stringify(f));
-        if (arg("--brief")) writeFileSync(arg("--brief"), brief(f.rows, { bundleDir: arg("--bundles") ?? "bundles", trusted: arg("--trusted") ?? "$TRUSTED" }));
+        const feedback = arg("--feedback") && existsSync(arg("--feedback")) ? readFileSync(arg("--feedback"), "utf8") : "";
+        if (arg("--brief")) writeFileSync(arg("--brief"), brief(f.rows, { bundleDir: arg("--bundles") ?? "bundles", trusted: arg("--trusted") ?? "$TRUSTED", feedback, attempt: Number(arg("--attempt") ?? 1) || 1 }));
         const v = needVerdict(f.rows, { canary: rest.includes("--canary") });
         console.log(v === 0 ? `A fix is due: ${f.rows.length} failing patch check(s).` : v === 3 ? "Only Canary fails: no fix yet (waits until PTB has the change)." : "Nothing fails: no fix needed.");
         return v;
@@ -617,12 +886,62 @@ async function main(argv) {
         const lines = f => (f && existsSync(f) ? readFileSync(f, "utf8").split("\n").map(s => s.trim()).filter(Boolean) : []);
         const runs = readJson(arg("--runs"), null);
         if (!Array.isArray(runs)) throw new Error("--runs: no list of runs");
-        const list = retryTargets({
-            failing: lines(arg("--failing")), runs, refused: lines(arg("--refused")),
-            started: String(arg("--started") ?? "").split(/[\s,]+/).filter(Boolean),
-            now: arg("--now") ? Date.parse(arg("--now")) : Date.now(), compat: rest.includes("--compat")
-        });
+        const started = String(arg("--started") ?? "").split(/[\s,]+/).filter(Boolean);
+        const now = arg("--now") ? Date.parse(arg("--now")) : Date.now();
+        const list = rest.includes("--compat")
+            ? retryCompat({ failing: lines(arg("--failing")), runs, started, now, compat: true })
+            : retryTargets({ tokens: targetTokens(resolve(arg("--dir")), String(arg("--channels") ?? CHANNELS.join(" ")).split(/[\s,]+/).filter(Boolean)), runs, exempt: lines(arg("--exempt")), started, now });
         if (list.length) console.log(list.join("\n"));
+        return 0;
+    }
+    if (cmd === "target-tokens") {
+        const t = targetTokens(resolve(arg("--dir")), String(arg("--channels") ?? CHANNELS.join(" ")).split(/[\s,]+/).filter(Boolean));
+        console.log((t[arg("--target")] ?? []).join(" "));
+        return 0;
+    }
+    if (cmd === "tokens") {
+        console.log(buildTokens(readJson(arg("--failing"), { rows: [] })?.rows ?? []).join(" "));
+        return 0;
+    }
+    if (cmd === "budget") {
+        const lines = f => (f && existsSync(f) ? readFileSync(f, "utf8").split("\n").map(s => s.trim()).filter(Boolean) : []);
+        const runs = readJson(arg("--runs"), null);
+        if (!Array.isArray(runs)) throw new Error("--runs: no list of runs");
+        const r = budget({
+            kind: arg("--kind"), tokens: String(arg("--tokens") ?? "").split(/[\s,]+/).filter(Boolean), runs, exempt: lines(arg("--exempt")),
+            selfId: arg("--self"), now: arg("--now") ? Date.parse(arg("--now")) : Date.now(),
+            windowMs: arg("--window-hours") ? Number(arg("--window-hours")) * 3600_000 : null
+        });
+        process.stdout.write(JSON.stringify(r));
+        return 0;
+    }
+    if (cmd === "drill") {
+        const repo = resolve(arg("--repo") ?? ".");
+        const pf = join(repo, SURFACES_FILE), rf = join(repo, "installer", "scripts", "vencordRewrites.mjs");
+        const r = drillBreak(arg("--kind"), { patches: readFileSync(pf, "utf8"), rewrites: readFileSync(rf, "utf8") });
+        writeFileSync(pf, r.patches);
+        writeFileSync(rf, r.rewrites);
+        console.log(r.what.join("; "));
+        return 0;
+    }
+    if (cmd === "boot") {
+        const dir = resolve(arg("--dir"));
+        const reports = CHANNELS.map(ch => readJson(join(dir, `boot-${ch}.json`))).filter(Boolean);
+        const r = bootSummary(reports);
+        if (arg("--out")) writeFileSync(arg("--out"), JSON.stringify(r, null, 2));
+        if (arg("--gates")) writeFileSync(arg("--gates"), JSON.stringify(r.gates));
+        console.log(r.ok ? "Discord started with the candidate on every channel." : r.why);
+        return r.ok ? 0 : r.pipeline ? 2 : 1;
+    }
+    if (cmd === "refusal") {
+        const change = arg("--change") && existsSync(arg("--change")) ? readFileSync(arg("--change"), "utf8") : "";
+        const r = refusalText({
+            diff: arg("--gate-diff") ? readJson(arg("--gate-diff")) : null, bundle: arg("--gate-bundle") ? readJson(arg("--gate-bundle")) : null,
+            tests: arg("--tests") ? readJson(arg("--tests")) : null, boot: arg("--boot") ? readJson(arg("--boot")) : null,
+            why: arg("--why") ?? "", change
+        });
+        if (arg("--out")) writeFileSync(arg("--out"), r.text);
+        console.log(r.line);
         return 0;
     }
     if (cmd === "version") {
@@ -656,8 +975,7 @@ async function main(argv) {
         const gate = await import("./patchFixGate.mjs");
         const ts = createRequire(join(dirname(fileURLToPath(import.meta.url)), "..", "installer", "package.json"))("typescript");
         const base = execFileSync("git", ["-C", repo, "show", `${arg("--base") ?? "HEAD"}:${SURFACES_FILE}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-        const changes = findChanges(ts, gate.judgeLiterals, base, readFileSync(join(repo, SURFACES_FILE), "utf8"));
-        if (changes === null) { console.log("features: the patch file changes more than find/match text; the gate will say so."); return 3; }
+        const changes = findChanges(ts, base, readFileSync(join(repo, SURFACES_FILE), "utf8"));
         const u = findFeaturesUpdate(readFileSync(join(repo, FEATURES_FILE), "utf8"), changes);
         for (const f of u.followed) console.log(`${FEATURES_FILE}: ${f.old} -> ${f.new}`);
         for (const f of u.unknown) console.log(`${FEATURES_FILE}: find not in FIND_FEATURES, left alone: ${f}`);
@@ -668,7 +986,7 @@ async function main(argv) {
     if (cmd === "reuse") {
         return reuseFromMain(resolve(arg("--repo") ?? "."), arg("--main") ?? "origin/main", readJson(arg("--failing"), { rows: [] }));
     }
-    console.error("usage: patchFix.mjs targets|need|scope|reuse|features|version|notes|event ...");
+    console.error("usage: patchFix.mjs targets|need|scope|reuse|features|version|notes|event|retry|target-tokens|tokens|budget|refusal ...");
     return 2;
 }
 

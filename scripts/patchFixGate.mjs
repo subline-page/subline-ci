@@ -1,71 +1,94 @@
 #!/usr/bin/env node
 /**
- * The gates a machine-made patch fix must pass before the owner is asked to
- * publish it (.github/workflows/patch-fix.yml). Nothing here trusts the agent
- * that wrote the fix: this file runs from the workflow's own checkout, never
- * from the fix branch, and reads the fix only as text and as built bundles.
+ * The gates a machine-made patch fix must pass before it publishes itself
+ * (.github/workflows/patch-fix.yml, patch-fix-publish.yml). Nothing here
+ * trusts the agent that wrote the fix: this file runs from the workflow's own
+ * checkout of main, never from the fix branch.
  *
- * THE RULE (owner, 2026-11-03): a fix may change only the text that finds
- * Discord's code (a patch's `find`, a replacement's `match`). What Subline
- * inserts (`replace`) and everything else stays byte for byte. And a fix may
- * not change what runs on Stable: on today's Stable bundle every changed patch
- * must produce exactly the code the old patch produced. The one exception is
- * a patch that is already broken on Stable (Discord changed Stable first):
- * then the fix must make it apply there, and the mail says so.
+ * THE RULE (owner, 2026-12-18; replaces the 2026-11-03 "only find/match text
+ * may change"): BEHAVIOUR decides, never the shape of the edit. A fix may edit
+ * any text of the files that define patches; it publishes itself only when
+ * real Discord, on Stable, PTB and Canary, behaves as with the release except
+ * where the broken patches were. The shape rules ("Only find/match text
+ * changed", "Patches identical except find/match", the UPSTREAM_PATCH_FIXES
+ * shape) refused good fixes (BadgeAPI, Canary 697926, 2026-12-17) and are gone.
  *
- * Two steps, so the cheap one runs before anything of the fix is built:
+ *   diff    git only, before anything of the fix is built or run.
+ *           (files) Every changed file is on the allow-list of files that
+ *             define patches: src/userplugins/vcTranslate/index.tsx (the
+ *             plugin and the $self handlers), src/userplugins/vcTranslate/
+ *             surfaces/** (Subline's patches and their helpers; no tests),
+ *             installer/scripts/vencordRewrites.mjs (Vencord's own patches:
+ *             UPSTREAM_PATCH_FIXES), and relay/src/features.ts only exactly as
+ *             patchFix.mjs features makes it for the changed finds. Files are
+ *             edited, never added or deleted, and each still parses.
+ *           It lists the find/match texts that changed (notes, owner page);
+ *           that list never refuses anything.
  *
- *   diff    git text only. Changed files must be on the allow-list:
- *             src/userplugins/vcTranslate/**.ts(x)  (no tests)
- *             installer/scripts/vencordRewrites.mjs (UPSTREAM_PATCH_FIXES and
- *               the plain-text constants only its entries use)
- *           and each changed file, with every `find` / `match` literal blanked
- *           and comments dropped, must print the same as before. A `find`
- *           counts only in an object that also has `replacement`, a `match`
- *           only in one that also has `replace` (the shape of a Vencord patch),
- *           and only a literal (string, regex, plain template) may change.
- *
- *   bundle  two built Vencord checkouts (old fix, new fix) and Discord's
- *           bundles. (1) The patches load in the same order with the same
- *           everything except find/match. (2) The Vencord files the upstream
- *           rewrites touch pass the same literal-only rule. (3) Stable: each
- *           changed patch's output equals the old one's (or the old one was
- *           already broken there and the new one applies). (4) Every module a
- *           changed patch rewrites still parses, on every channel given,
- *           whenever it parsed before. (5) Every active patch passes the
- *           normal check (checkPatches) on every channel given.
+ *   bundle  the behavioural gate. Two built Vencord checkouts (base: the code
+ *           the fix starts from, the release for live; head: the candidate)
+ *           and Discord's bundles of now, one per channel.
+ *           (scope) The same plugins, each with the same number of patches,
+ *             and the same plugins running: a fix restores, it never adds or
+ *             drops a feature (new features ship in a release, owner-gated).
+ *           (built) The built Vencord sources (installer/build/vencord/src)
+ *             differ from the base only in Subline's plugin and in Vencord
+ *             plugin files (src/plugins/**) that an UPSTREAM_PATCH_FIXES entry
+ *             names: never the desktop loader, the update hooks or any other
+ *             Vencord file vencordRewrites.mjs also rewrites.
+ *           And on EACH channel given (stable, ptb, canary):
+ *           (a) every active patch, Subline's and Vencord's, passes the normal
+ *               patch check (checkPatches);
+ *           (b) Discord's code patched by every candidate patch is identical,
+ *               module for module, to Discord's code patched by the base,
+ *               except the modules a patch BROKEN on that channel in the base
+ *               touches (with its old find or its new one). A patch that works
+ *               on a channel in the base must leave that channel's code exactly
+ *               as it was: Stable never gets Discord's Canary change;
+ *           (c) every module that differs still parses where the base's
+ *               patched module parsed.
+ *           Real Discord starting with the candidate and translating a message,
+ *           and the unit tests before/after, are the workflow's other gates
+ *           (scripts/bootCheck.mjs, scripts/testGate.mjs).
  *
  * Usage:
  *   node scripts/patchFixGate.mjs diff --repo DIR --base SHA --head SHA [--out FILE]
  *   node scripts/patchFixGate.mjs bundle --base-vencord DIR --head-vencord DIR \
  *        --bundle stable=DIR --bundle ptb=DIR --bundle canary=DIR [--out FILE]
- * Both print (or write) JSON { ok, problems: [...], ... }. Exit 0 when ok,
- * 1 when a gate refused, 2 on an error (the fix is refused then too).
+ * Both print (or write) JSON { ok, problems: [...], refusal, ... }. Exit 0 when
+ * ok, 1 when a gate refused (the fix is wrong), 2 when the gate itself could
+ * not run (a pipeline defect, never "the fix is wrong").
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 import {
     applyReplacement, buildFromHtml, canonicalize, checkPatch, checkPlugins, countMatches, fetchBundle, findHits, loadModules, loadShipped, originFor
 } from "./checkPatches.mjs";
-import { FEATURES_FILE, findFeaturesUpdate, literalText, SURFACES_FILE } from "./patchFix.mjs";
+import { FEATURES_FILE, findChanges, findFeaturesUpdate, SURFACES_FILE } from "./patchFix.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+export const SUBLINE_DIR = "src/userplugins/vcTranslate/";
+export const REWRITES_FILE = "installer/scripts/vencordRewrites.mjs";
 
 /* ============================================================== the diff == */
 
-/** Files a fix may change, and how each is judged. */
+/**
+ * Files a fix may change, and how each is read: "plugin" (Subline's patches
+ * and their handlers), "rewrites" (Vencord's own patches), "features" (the
+ * relay's names for the finds, recomputed). Null: a fix may not touch it.
+ */
 export function fileRule(path) {
-    if (path === "installer/scripts/vencordRewrites.mjs") return "rewrites";
-    // 0.2.15: the relay's names for the finds follow a changed find (patchFix.mjs features); judged after the plugin files.
+    if (path === REWRITES_FILE) return "rewrites";
     if (path === FEATURES_FILE) return "features";
-    if (/^src\/userplugins\/vcTranslate\/.+\.tsx?$/.test(path)
-        && !/(^|\/)tests?\//.test(path) && !/\.test\.tsx?$/.test(path) && !path.endsWith("/buildStamp.ts")) return "literals";
+    if (path === `${SUBLINE_DIR}index.tsx`) return "plugin";
+    if (path.startsWith(`${SUBLINE_DIR}surfaces/`) && /^[\w./-]+\.tsx?$/.test(path) && !path.includes("..")
+        && !/(^|\/)tests?\//.test(path) && !/\.test\.tsx?$/.test(path)) return "plugin";
     return null;
 }
 
@@ -79,13 +102,21 @@ function propName(ts, p) {
     return null;
 }
 
+const scriptKind = (ts, fileName) => (/\.tsx$/.test(fileName) ? ts.ScriptKind.TSX : /\.ts$/.test(fileName) ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+
+/** Parse errors of a file's text (0 when it parses). */
+export function parseErrors(ts, text, fileName) {
+    const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKind(ts, fileName));
+    return sf.parseDiagnostics?.length ?? 0;
+}
+
 /**
  * The file with every find/match literal of a patch-shaped object replaced by
- * a marker, printed without comments, plus those literals in order. Text that
- * prints the same before and after a change differs only in those literals.
+ * a marker, printed without comments, plus those literals in order. Used to
+ * LIST changed find/match texts (and by patchFix.mjs reuse); never a refusal.
  */
 export function blankLiterals(ts, text, fileName) {
-    const kind = /\.tsx$/.test(fileName) ? ts.ScriptKind.TSX : /\.ts$/.test(fileName) ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+    const kind = scriptKind(ts, fileName);
     const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, kind);
     const literalKinds = LITERAL_KINDS(ts);
     const cuts = [];
@@ -109,28 +140,29 @@ export function blankLiterals(ts, text, fileName) {
     visit(sf);
     let out = text;
     for (const [s, e] of [...cuts].sort((a, b) => b[0] - a[0])) out = out.slice(0, s) + "__SUBLINE_FIND_OR_MATCH__" + out.slice(e);
-    const parseErrors = sf.parseDiagnostics?.length ?? 0;
     const printed = ts.createPrinter({ removeComments: true }).printFile(ts.createSourceFile(fileName, out, ts.ScriptTarget.Latest, true, kind));
-    return { printed, literals, parseErrors };
+    return { printed, literals, parseErrors: sf.parseDiagnostics?.length ?? 0 };
 }
 
-/** Same as before except find/match literals? Returns { ok, problem, changes }. */
+/**
+ * The find/match literals that changed between two texts, when the rest prints
+ * the same (else `sameShape` is false and nothing is listed). Information for
+ * the notes and the owner page: it never refuses a fix.
+ */
 export function judgeLiterals(ts, base, head, fileName) {
     const a = blankLiterals(ts, base, fileName);
     const b = blankLiterals(ts, head, fileName);
-    if (b.parseErrors > 0) return { ok: false, problem: `${fileName}: the new text does not parse`, changes: [] };
-    if (a.printed !== b.printed) return { ok: false, problem: `${fileName}: changes more than find/match text`, changes: [] };
-    if (a.literals.length !== b.literals.length) return { ok: false, problem: `${fileName}: the number of find/match texts changed`, changes: [] };
+    if (b.parseErrors > 0) return { ok: false, sameShape: false, problem: `${fileName}: the new text does not parse`, changes: [] };
+    if (a.printed !== b.printed || a.literals.length !== b.literals.length) return { ok: true, sameShape: false, problem: null, changes: [] };
     const changes = [];
     a.literals.forEach((l, i) => {
         const n = b.literals[i];
-        if (l.name !== n.name) return;
-        if (l.text !== n.text) changes.push({ file: fileName, line: n.line, name: n.name, old: l.text, new: n.text });
+        if (l.name === n.name && l.text !== n.text) changes.push({ file: fileName, line: n.line, name: n.name, old: l.text, new: n.text });
     });
-    return { ok: true, problem: null, changes };
+    return { ok: true, sameShape: true, problem: null, changes };
 }
 
-/** The UPSTREAM_PATCH_FIXES array literal in vencordRewrites.mjs, or null. */
+/** The UPSTREAM_PATCH_FIXES array literal in vencordRewrites.mjs, or null (patchFix.mjs reuse). */
 export function upstreamArray(ts, sf) {
     let found = null;
     const visit = node => {
@@ -143,218 +175,48 @@ export function upstreamArray(ts, sf) {
     return found;
 }
 
-function plainText(ts, node) {
-    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
-    if (ts.isTaggedTemplateExpression(node) && ts.isPropertyAccessExpression(node.tag)
-        && node.tag.getText() === "String.raw" && ts.isNoSubstitutionTemplateLiteral(node.template)) return node.template.rawText ?? node.template.text;
-    return null;
-}
-
-/**
- * The text a top-level constant's initializer stands for, when it is plain
- * text: a string, a template without substitutions, String.raw`...`, or an
- * array of those joined with "\n" (the shape vencordRewrites.mjs uses for
- * every anchor). Null for anything else.
- */
-export function constantText(ts, node) {
-    const plain = plainText(ts, node);
-    if (plain !== null) return plain;
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-        && ts.isIdentifier(node.expression.name) && node.expression.name.text === "join"
-        && ts.isArrayLiteralExpression(node.expression.expression)
-        && node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === "\n"
-        && !node.questionDotToken && !node.expression.questionDotToken && !node.typeArguments) {
-        const parts = node.expression.expression.elements.map(el => plainText(ts, el));
-        return parts.every(p => p !== null) ? parts.join("\n") : null;
-    }
-    return null;
-}
-
-/**
- * Top-level `const NAME = <plain text>` / `export const NAME = <plain text>`
- * statements (one declaration each): name → { stmt, text, start }. Also the
- * count of every top-level name, to refuse a name declared twice.
- */
-function textConstants(ts, sf) {
-    const constants = new Map();
-    const declared = new Map();
-    const count = name => declared.set(name, (declared.get(name) ?? 0) + 1);
-    for (const stmt of sf.statements) {
-        if (ts.isVariableStatement(stmt)) {
-            for (const d of stmt.declarationList.declarations) if (ts.isIdentifier(d.name)) count(d.name.text);
-            const decls = stmt.declarationList.declarations;
-            const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
-            const mods = (ts.getModifiers?.(stmt) ?? stmt.modifiers ?? []).map(m => m.kind);
-            const onlyExport = mods.every(k => k === ts.SyntaxKind.ExportKeyword);
-            if (isConst && onlyExport && decls.length === 1 && ts.isIdentifier(decls[0].name) && !decls[0].type && decls[0].initializer) {
-                const text = constantText(ts, decls[0].initializer);
-                if (text !== null) constants.set(decls[0].name.text, { stmt, text, start: stmt.getStart(sf) });
-            }
-        } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) count(stmt.name.text);
-        else if (ts.isImportDeclaration(stmt) && stmt.importClause) {
-            const c = stmt.importClause;
-            if (c.name) count(c.name.text);
-            if (c.namedBindings && ts.isNamespaceImport(c.namedBindings)) count(c.namedBindings.name.text);
-            if (c.namedBindings && ts.isNamedImports(c.namedBindings)) for (const s of c.namedBindings.elements) count(s.name.text);
-        }
-    }
-    return { constants, declared };
-}
-
-/** Every identifier in the file: name → positions, the declarations' own names left out. */
-function identifierUses(ts, sf) {
-    const uses = new Map();
-    const visit = node => {
-        if (ts.isIdentifier(node)) {
-            const p = node.parent;
-            const isDeclName = p && ts.isVariableDeclaration(p) && p.name === node && p.parent?.parent && ts.isVariableStatement(p.parent.parent) && p.parent.parent.parent === sf;
-            if (!isDeclName) {
-                if (!uses.has(node.text)) uses.set(node.text, []);
-                uses.get(node.text).push(node.getStart(sf));
-            }
-        }
-        ts.forEachChild(node, visit);
-    };
-    visit(sf);
-    return uses;
-}
-
-/**
- * The constants of a file that belong to UPSTREAM_PATCH_FIXES alone: plain
- * text, used at least once inside the list and nowhere else in the file.
- */
-function entryConstants(ts, sf, arr, constants) {
-    const uses = identifierUses(ts, sf);
-    const own = new Set();
-    for (const name of constants.keys()) {
-        const at = uses.get(name) ?? [];
-        if (at.length > 0 && at.every(pos => pos >= arr.getStart(sf) && pos < arr.end)) own.add(name);
-    }
-    return own;
-}
-
-/**
- * The UPSTREAM_PATCH_FIXES entries as plain values. An entry is
- * { file, what, from, to }; each value a plain text or the name of a
- * top-level plain-text constant (resolved to its text). Returns { entries } or
- * { problem }.
- */
-function resolveEntries(ts, sf, arr, constants) {
-    const entries = [];
-    for (const el of arr.elements) {
-        if (!ts.isObjectLiteralExpression(el)) return { problem: "vencordRewrites.mjs: an UPSTREAM_PATCH_FIXES entry is not a plain object" };
-        const e = {};
-        for (const p of el.properties) {
-            const name = ts.isPropertyAssignment(p) ? propName(ts, p) : null;
-            let v = null;
-            if (name) {
-                v = plainText(ts, p.initializer);
-                if (v === null && ts.isIdentifier(p.initializer)) {
-                    const c = constants.get(p.initializer.text);
-                    if (c && c.start < arr.getStart(sf)) v = c.text;
-                }
-            }
-            if (!name || v === null || !["file", "what", "from", "to"].includes(name) || name in e) {
-                return { problem: "vencordRewrites.mjs: an UPSTREAM_PATCH_FIXES entry is not { file, what, from, to } of plain texts (or plain-text constants declared above the list)" };
-            }
-            e[name] = v;
-        }
-        if (Object.keys(e).length !== 4) return { problem: "vencordRewrites.mjs: an UPSTREAM_PATCH_FIXES entry misses a field" };
-        entries.push({ e, el });
-    }
-    return { entries };
-}
-
-const pluginFile = file => /^src\/plugins\/[\w.-]+(\/[\w.-]+)*\.tsx?$/.test(file) && !file.includes("..");
-
-/**
- * vencordRewrites.mjs: only the UPSTREAM_PATCH_FIXES list and the plain-text
- * constants that only its entries use may change (the file keeps each anchor
- * in a named constant above the list). Everything else prints the same. Each
- * entry must be { file, what, from, to } of plain texts (a constant counts as
- * its text), and every entry the fix adds, changes or drops must have `file`
- * a Vencord plugin file. What the entries do to Vencord's files is judged
- * later, on the built files (the bundle step).
- */
-export function judgeRewrites(ts, base, head) {
-    const parse = t => ts.createSourceFile("vencordRewrites.mjs", t, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-    const sa = parse(base), sb = parse(head);
-    const aa = upstreamArray(ts, sa), ab = upstreamArray(ts, sb);
-    if (!aa || !ab) return { ok: false, problem: "vencordRewrites.mjs: UPSTREAM_PATCH_FIXES not found", changes: [] };
-    if ((sb.parseDiagnostics?.length ?? 0) > 0) return { ok: false, problem: "vencordRewrites.mjs: the new text does not parse", changes: [] };
-    const ca = textConstants(ts, sa), cb = textConstants(ts, sb);
-    const twice = [...cb.declared].find(([, n]) => n > 1);
-    if (twice) return { ok: false, problem: `vencordRewrites.mjs: ${twice[0]} is declared twice`, changes: [] };
-    const ownA = entryConstants(ts, sa, aa, ca.constants), ownB = entryConstants(ts, sb, ab, cb.constants);
-    // The rest of the file: the list emptied and the list's own constants taken out, then printed without comments.
-    const rest = (t, sf, arr, own, constants) => {
-        const cuts = [[arr.getStart(sf), arr.end, "[]"], ...[...own].map(n => [constants.get(n).start, constants.get(n).stmt.end, ""])];
-        let out = t;
-        for (const [s, e, w] of cuts.sort((x, y) => y[0] - x[0])) out = out.slice(0, s) + w + out.slice(e);
-        return ts.createPrinter({ removeComments: true }).printFile(parse(out));
-    };
-    if (rest(base, sa, aa, ownA, ca.constants) !== rest(head, sb, ab, ownB, cb.constants)) {
-        return { ok: false, problem: "vencordRewrites.mjs: changes more than UPSTREAM_PATCH_FIXES and the plain-text constants only its entries use", changes: [] };
-    }
-    const ra = resolveEntries(ts, sa, aa, ca.constants);
-    const rb = resolveEntries(ts, sb, ab, cb.constants);
-    if (rb.problem) return { ok: false, problem: rb.problem, changes: [] };
-    const key = e => JSON.stringify([e.file, e.what, e.from, e.to]);
-    const before = new Set((ra.entries ?? []).map(x => key(x.e)));
-    const after = new Set(rb.entries.map(x => key(x.e)));
-    const dropped = (ra.entries ?? []).filter(x => !after.has(key(x.e)));
-    for (const { e } of [...rb.entries.filter(x => !before.has(key(x.e))), ...dropped]) {
-        if (!pluginFile(e.file)) return { ok: false, problem: `vencordRewrites.mjs: ${e.file} is not a Vencord plugin file`, changes: [] };
-    }
-    const changes = rb.entries.filter(x => !before.has(key(x.e))).map(({ e, el }, i) => (
-        { file: "installer/scripts/vencordRewrites.mjs", line: sb.getLineAndCharacterOfPosition(el.getStart(sb)).line + 1, name: "upstream", what: e.what, target: e.file, old: e.from, new: e.to, n: i }
-    ));
-    return { ok: true, problem: null, changes, files: [...new Set(rb.entries.map(x => x.e.file))] };
-}
-
 function git(repo, args) {
     return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 }
 
-/** The diff gate over a git range. Pure apart from reading git. */
+/** The file gate over a git range: allow-list, edits only, still parses. Pure apart from reading git. */
 export function diffGate(ts, repo, base, head) {
     const problems = [];
     const changes = [];
-    let upstreamFiles = [];
+    const files = [];
     let featuresEdit = null;
+    let surfaces = null;
     const names = git(repo, ["diff", "--name-status", "--no-renames", `${base}`, `${head}`]).split("\n").filter(Boolean);
-    if (names.length === 0) problems.push("the fix changes nothing");
     for (const line of names) {
         const [status, path] = line.split("\t");
-        if (path === "src/userplugins/vcTranslate/buildStamp.ts") continue; // rewritten by stampBuild before any build
+        if (path === `${SUBLINE_DIR}buildStamp.ts`) continue; // rewritten by stampBuild before any build
         const rule = fileRule(path);
-        if (!rule) { problems.push(`${path}: a fix may not change this file`); continue; }
+        if (!rule) { problems.push(`${path}: a fix may change only the files that define patches (this is not one)`); continue; }
         if (status !== "M") { problems.push(`${path}: a fix may only edit files, not add or delete them (${status})`); continue; }
+        files.push(path);
         const a = git(repo, ["show", `${base}:${path}`]);
         const b = git(repo, ["show", `${head}:${path}`]);
         if (rule === "features") { featuresEdit = { a, b }; continue; }
-        const res = rule === "rewrites" ? judgeRewrites(ts, a, b) : judgeLiterals(ts, a, b, path);
-        if (!res.ok) problems.push(res.problem);
-        changes.push(...res.changes);
-        if (res.files) upstreamFiles = res.files;
+        if (parseErrors(ts, b, path) > 0) { problems.push(`${path}: the new text does not parse`); continue; }
+        if (path === SURFACES_FILE) surfaces = { a, b };
+        const listed = judgeLiterals(ts, a, b, path);
+        changes.push(...listed.changes);
     }
+    if (files.length === 0 && problems.length === 0) problems.push("the fix changes nothing");
     if (featuresEdit) {
-        const problem = judgeFeatures(ts, featuresEdit.a, featuresEdit.b, changes);
+        const problem = judgeFeatures(ts, featuresEdit.a, featuresEdit.b, surfaces ? findChanges(ts, surfaces.a, surfaces.b) : []);
         if (problem) problems.push(problem);
     }
-    if (problems.length === 0 && changes.length === 0) problems.push("no find or match text changed");
-    return { ok: problems.length === 0, problems, changes, upstreamFiles };
+    return { ok: problems.length === 0, problems, changes, files };
 }
 
 /**
- * relay/src/features.ts in a fix: exactly what patchFix.mjs features makes
- * of the base text for the fix's own changed finds, nothing else. Null when
- * it is, else the problem.
+ * relay/src/features.ts in a fix: exactly what patchFix.mjs features makes of
+ * the base text for the fix's changed Subline finds ({ old, new } values),
+ * nothing else. Null when it is, else the problem.
  */
-export function judgeFeatures(ts, base, head, changes) {
-    const finds = changes.filter(c => c.file === SURFACES_FILE && c.name === "find")
-        .map(c => ({ old: literalText(ts, c.old), new: literalText(ts, c.new) }));
-    const want = findFeaturesUpdate(base, finds);
+export function judgeFeatures(ts, base, head, finds) {
+    const want = findFeaturesUpdate(base, finds ?? []);
     if (want.followed.length === 0) return `${FEATURES_FILE}: a fix may change it only to follow a changed find`;
     return head === want.text ? null : `${FEATURES_FILE}: changes more than the names of the changed finds`;
 }
@@ -390,42 +252,70 @@ export function skeleton(patch) {
 const fmText = v => (isRegExp(v) ? `/${v.source}/${v.flags}` : typeof v === "string" ? JSON.stringify(v) : String(v));
 
 /**
- * Pair the old and the new plugins' patches. Refuses when anything except a
- * find or a match differs. Returns the changed patches.
+ * The scope gate: a fix restores, it never adds or drops a feature. The same
+ * plugins, the same number of patches in each, the same `all` flags, the same
+ * plugins running.
  */
-export function comparePatches(basePlugins, headPlugins) {
+export function judgeScope(base, head) {
     const problems = [];
+    const names = list => list.map(p => p.name).sort();
+    const a = names(base.plugins), b = names(head.plugins);
+    if (a.join(",") !== b.join(",")) {
+        const added = b.filter(n => !a.includes(n)), dropped = a.filter(n => !b.includes(n));
+        problems.push(`the set of plugins changed${added.length ? ` (added ${added.join(", ")})` : ""}${dropped.length ? ` (dropped ${dropped.join(", ")})` : ""}`);
+    }
+    const byName = new Map(head.plugins.map(p => [p.name, p]));
+    for (const bp of base.plugins) {
+        const hp = byName.get(bp.name);
+        if (!hp) continue;
+        const n = (bp.patches ?? []).length, m = (hp.patches ?? []).length;
+        if (n !== m) { problems.push(`${bp.name}: the number of patches changed (${n} to ${m}): a fix restores patches, it does not add or drop them`); continue; }
+        // An `all` patch patches every module its find hits: switching it on or off changes how many places a patch rewrites.
+        (bp.patches ?? []).forEach((pa, i) => {
+            if (!!pa?.all !== !!hp.patches[i]?.all) problems.push(`${bp.name}: patch ${i + 1} switched \`all\` ${hp.patches[i]?.all ? "on" : "off"}: a fix keeps how many places a patch rewrites`);
+        });
+    }
+    const act = s => [...(s ?? [])].sort().join(",");
+    if (act(base.active) !== act(head.active)) problems.push("which plugins run changed");
+    return { ok: problems.length === 0, problems };
+}
+
+/**
+ * The patches that differ between base and head (any field), paired by plugin
+ * and position, with the find/match texts that changed (for the notes and the
+ * owner page). Plugins whose patch count differs are left to judgeScope.
+ */
+export function pairPatches(basePlugins, headPlugins) {
     const changed = [];
-    const names = p => p.map(x => x.name).join(",");
-    if (names(basePlugins) !== names(headPlugins)) return { ok: false, problems: ["the set of plugins changed"], changed };
-    basePlugins.forEach((bp, pi) => {
-        const hp = headPlugins[pi];
-        const bl = bp.patches ?? [], hl = hp.patches ?? [];
-        if (bl.length !== hl.length) { problems.push(`${bp.name}: the number of patches changed`); return; }
+    const byName = new Map(headPlugins.map(p => [p.name, p]));
+    for (const bp of basePlugins) {
+        const hp = byName.get(bp.name);
+        const bl = bp.patches ?? [], hl = hp?.patches ?? [];
+        if (!hp || bl.length !== hl.length) continue;
         bl.forEach((b, i) => {
             const h = hl[i];
-            if (skeleton(b) !== skeleton(h)) { problems.push(`${bp.name}: patch ${i + 1} (${fmText(b.find)}) changes more than find/match`); return; }
             const br = Array.isArray(b.replacement) ? b.replacement : [b.replacement];
             const hr = Array.isArray(h.replacement) ? h.replacement : [h.replacement];
             const findChanged = fmText(b.find) !== fmText(h.find);
-            const matches = br.map((r, j) => ({ j, old: fmText(r.match), new: fmText(hr[j].match) })).filter(m => m.old !== m.new);
-            if (findChanged || matches.length > 0) {
+            const matches = hr.map((r, j) => ({ j, old: br[j] ? fmText(br[j].match) : "", new: fmText(r?.match) })).filter(m => m.old !== m.new);
+            const other = skeleton(b) !== skeleton(h);
+            if (findChanged || matches.length > 0 || other) {
                 changed.push({
                     plugin: bp.name, index: i, subline: !!bp.subline, base: b, head: h,
-                    find: findChanged ? { old: fmText(b.find), new: fmText(h.find) } : null, matches,
+                    find: findChanged ? { old: fmText(b.find), new: fmText(h.find) } : null, matches, other,
                     features: Array.isArray(h.features) ? h.features.filter(f => typeof f === "string") : []
                 });
             }
         });
-    });
-    return { ok: problems.length === 0, problems, changed };
+    }
+    return changed;
 }
 
 /**
  * What one patch makes of the modules it finds: module id → patched source,
  * for every module the find hits. Replacements run in order, as checkPatch
  * applies them (a replace function is never called; the matched text is kept
- * and marked, which is the same for the old and the new fix).
+ * and marked, the same for base and head).
  */
 export function patchOutput(patch, modules, { hashKey = k => k, pluginPath = "Vencord.Plugins.plugins[\"x\"]" } = {}) {
     const find = canonicalize(patch.find, hashKey);
@@ -433,19 +323,68 @@ export function patchOutput(patch, modules, { hashKey = k => k, pluginPath = "Ve
     const reps = Array.isArray(patch.replacement) ? patch.replacement : [patch.replacement];
     for (const [id, src] of modules) {
         if (!findHits(find, src)) continue;
-        let code = src;
-        for (const r of reps) {
-            const match = canonicalize(r.match, hashKey);
-            if (countMatches(match, code) === 0) continue;
-            const replace = typeof r.replace === "string" ? r.replace.replaceAll("$self", pluginPath) : m => `${m}/*checkPatches*/`;
-            code = applyReplacement(code, match, replace);
-        }
-        out.set(id, code);
+        out.set(id, applyAll(src, reps, hashKey, pluginPath));
     }
     return out;
 }
 
-const sameOutput = (a, b) => a.size === b.size && [...a].every(([id, code]) => b.get(id) === code);
+function applyAll(src, reps, hashKey, pluginPath) {
+    let code = src;
+    for (const r of reps) {
+        if (!r) continue;
+        const match = canonicalize(r.match, hashKey);
+        if (countMatches(match, code) === 0) continue;
+        const replace = typeof r.replace === "string" ? r.replace.replaceAll("$self", pluginPath) : m => `${m}/*checkPatches*/`;
+        code = applyReplacement(code, match, replace);
+    }
+    return code;
+}
+
+/**
+ * Discord's code with every active patch applied, in plugin order, each patch
+ * on the code the earlier ones left (as Vencord's patcher works); a patch that
+ * is not `all` patches the first module its find hits only. Returns
+ * { code: id → patched source (modules some patch changed), touched:
+ * "plugin#index" → ids its find hit }.
+ */
+export function patchAll(plugins, active, modules, hashKey = k => k) {
+    const code = new Map();
+    const touched = new Map();
+    for (const p of plugins) {
+        if (!active.has(p.name)) continue;
+        const pluginPath = `Vencord.Plugins.plugins[${JSON.stringify(p.name)}]`;
+        (p.patches ?? []).forEach((patch, index) => {
+            const ids = new Set();
+            touched.set(`${p.name}#${index}`, ids);
+            let find;
+            try { find = canonicalize(patch.find, hashKey); } catch { return; }
+            const reps = Array.isArray(patch.replacement) ? patch.replacement : [patch.replacement];
+            for (const [id, src] of modules) {
+                const cur = code.get(id) ?? src;
+                if (!findHits(find, cur)) continue;
+                ids.add(id);
+                const next = applyAll(cur, reps, hashKey, pluginPath);
+                if (next !== cur) code.set(id, next);
+                if (!patch.all) break;
+            }
+        });
+    }
+    return { code, touched };
+}
+
+/** "plugin#index" of every active patch that does not pass the patch check on these modules. */
+export function brokenPatches(plugins, active, modules, hashKey = k => k) {
+    const broken = new Set();
+    for (const p of plugins) {
+        if (!active.has(p.name)) continue;
+        const opts = { hashKey, pluginPath: `Vencord.Plugins.plugins[${JSON.stringify(p.name)}]` };
+        (p.patches ?? []).forEach((patch, index) => {
+            const rows = checkPatch({ ...patch, plugin: p.name }, modules, opts);
+            if (!rows.every(r => r.ok)) broken.add(`${p.name}#${index}`);
+        });
+    }
+    return broken;
+}
 
 /** Does a module's source compile (never run)? Method-shaped runtime modules are wrapped in an object. */
 export function parses(code) {
@@ -455,102 +394,158 @@ export function parses(code) {
     return false;
 }
 
-/** Does the patch apply fully here (checkPatch's rows all applying)? */
-function applies(patch, plugin, modules, hashKey) {
-    const rows = checkPatch({ ...patch, plugin }, modules, { hashKey, pluginPath: `Vencord.Plugins.plugins[${JSON.stringify(plugin)}]` });
-    return rows.length > 0 && rows.every(r => r.applies);
+/** Where two texts first differ, with context: what a refusal shows the fix agent. */
+export function firstDifference(a, b, context = 160) {
+    let i = 0;
+    const n = Math.min(a.length, b.length);
+    while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+    let ea = a.length, eb = b.length;
+    while (ea > i && eb > i && a.charCodeAt(ea - 1) === b.charCodeAt(eb - 1)) { ea--; eb--; }
+    const from = Math.max(0, i - context);
+    return { at: i, base: a.slice(from, Math.min(a.length, ea + context)).slice(0, 1200), head: b.slice(from, Math.min(b.length, eb + context)).slice(0, 1200) };
 }
 
 /**
- * Stable: each changed patch must leave Stable's code exactly as the old
- * patch did. A patch the old fix could not apply on Stable (already broken
- * there) must apply with the new one; it is reported as changing Stable.
+ * One channel's behaviour: (b) Discord's code with the head patches equals the
+ * code with the base patches except the modules a base-broken patch touches;
+ * (c) every differing module still parses where the base's did.
  */
-export function judgeStable(changed, modules, hashKey) {
-    const problems = [];
-    const results = [];
-    for (const c of changed) {
-        const opts = { hashKey, pluginPath: `Vencord.Plugins.plugins[${JSON.stringify(c.plugin)}]` };
-        const oldApplies = applies(c.base, c.plugin, modules, hashKey);
-        if (!oldApplies) {
-            const newApplies = applies(c.head, c.plugin, modules, hashKey);
-            results.push({ plugin: c.plugin, index: c.index, stable: newApplies ? "fixes-stable" : "broken" });
-            // A patch that matches nothing on Stable either way changes nothing there.
-            const nothing = patchOutput(c.head, modules, opts);
-            if (!newApplies && [...nothing].some(([id, code]) => code !== modules.get(id))) problems.push(`${c.plugin} patch ${c.index + 1}: changes Stable code while not applying there`);
-            continue;
+export function judgeChannel({ base, head, modules, channel }) {
+    const broken = brokenPatches(base.plugins, base.active, modules, base.hashKey);
+    const b = patchAll(base.plugins, base.active, modules, base.hashKey);
+    const h = patchAll(head.plugins, head.active, modules, head.hashKey);
+    const allowed = new Set();
+    for (const key of broken) for (const t of [b.touched.get(key), h.touched.get(key)]) for (const id of t ?? []) allowed.add(id);
+    const ids = new Set([...b.code.keys(), ...h.code.keys()]);
+    const differing = [], refused = [], unparsable = [];
+    const touchedBy = (id, list) => [...list.touched].filter(([, s]) => s.has(id)).map(([k]) => k);
+    for (const id of ids) {
+        const src = modules.get(id);
+        const bc = b.code.get(id) ?? src, hc = h.code.get(id) ?? src;
+        if (bc === hc) continue;
+        differing.push(id);
+        if (!allowed.has(id)) {
+            refused.push({ id, patches: [...new Set([...touchedBy(id, b), ...touchedBy(id, h)])], ...firstDifference(bc, hc) });
         }
-        const same = sameOutput(patchOutput(c.base, modules, opts), patchOutput(c.head, modules, opts));
-        results.push({ plugin: c.plugin, index: c.index, stable: same ? "identical" : "differs" });
-        if (!same) problems.push(`${c.plugin} patch ${c.index + 1}: Stable code would change (the old fix works there)`);
+        if (parses(bc) && !parses(hc)) unparsable.push(id);
     }
-    return { ok: problems.length === 0, problems, results };
+    const problems = [];
+    for (const r of refused.slice(0, 5)) problems.push(`${channel}: module ${r.id} differs from the release, and no patch broken on ${channel} touches it (patches there: ${r.patches.join(", ") || "none"})`);
+    if (refused.length > 5) problems.push(`${channel}: ${refused.length - 5} more modules differ from the release outside the broken patches`);
+    for (const id of unparsable.slice(0, 5)) problems.push(`${channel}: module ${id} no longer parses after patching`);
+    return {
+        code: { ok: refused.length === 0, broken: [...broken], allowed: allowed.size, differing, refused: refused.slice(0, 10) },
+        parse: { ok: unparsable.length === 0, unparsable },
+        problems
+    };
 }
 
-/** Every module a changed patch rewrites still compiles where it compiled before. */
-export function judgeParse(changed, modules, hashKey, channel) {
-    const problems = [];
-    for (const c of changed) {
-        const out = patchOutput(c.head, modules, { hashKey, pluginPath: `Vencord.Plugins.plugins[${JSON.stringify(c.plugin)}]` });
-        for (const [id, code] of out) {
-            const before = modules.get(id);
-            if (code !== before && parses(before) && !parses(code)) problems.push(`${channel}: ${c.plugin} patch ${c.index + 1} leaves module ${id} unparsable`);
-        }
+/** Every file under dir (relative paths), node_modules left out. */
+function listFiles(dir, sub = "") {
+    const out = [];
+    const here = join(dir, sub);
+    if (!existsSync(here)) return out;
+    for (const name of readdirSync(here)) {
+        if (name === "node_modules" || name === ".git") continue;
+        const rel = sub ? `${sub}/${name}` : name;
+        const st = statSync(join(dir, rel));
+        if (st.isDirectory()) out.push(...listFiles(dir, rel)); else out.push(rel);
     }
-    return { ok: problems.length === 0, problems };
+    return out;
+}
+
+/**
+ * (built) The built Vencord sources: which files differ between base and
+ * head, and which of those are not patch files (Subline's plugin, or a Vencord
+ * plugin file an UPSTREAM_PATCH_FIXES entry names).
+ */
+export function builtSourceDiff(baseVencord, headVencord, upstreamFiles = []) {
+    const a = new Set(listFiles(baseVencord, "src")), b = new Set(listFiles(headVencord, "src"));
+    const differing = [];
+    for (const f of new Set([...a, ...b])) {
+        if (!a.has(f) || !b.has(f) || !readFileSync(join(baseVencord, f)).equals(readFileSync(join(headVencord, f)))) differing.push(f);
+    }
+    const patchFile = f => f.startsWith(SUBLINE_DIR) || (upstreamFiles.includes(f) && /^src\/plugins\/[\w.-]+(\/[\w.-]+)*\.tsx?$/.test(f));
+    const refused = differing.filter(f => !patchFile(f)).sort();
+    return { ok: refused.length === 0, differing: differing.sort(), refused, problems: refused.slice(0, 10).map(f => `built mod: ${f} differs from the release, and it is not a patch file`) };
+}
+
+/** The files UPSTREAM_PATCH_FIXES names in the vencordRewrites.mjs beside a built checkout (installer/build/vencord). */
+export async function upstreamTargets(vencordDir) {
+    const file = join(vencordDir, "..", "..", "scripts", "vencordRewrites.mjs");
+    if (!existsSync(file)) return [];
+    const m = await import(pathToFileURL(file).href);
+    return (m.UPSTREAM_PATCH_FIXES ?? []).map(e => String(e.file));
 }
 
 /** The bundle gate. `bundles`: channel → directory (downloaded into when empty). */
-export async function bundleGate({ baseVencord, headVencord, bundles, upstreamFiles = [], ts, log = () => { } }) {
+export async function bundleGate({ baseVencord, headVencord, bundles, ts, upstreamFiles = null, log = () => { } }) {
     const problems = [];
-    // (2) The Vencord files the rewrites touched: literal changes only.
-    for (const file of upstreamFiles) {
-        const a = join(baseVencord, file), b = join(headVencord, file);
-        if (!existsSync(a) || !existsSync(b)) { problems.push(`${file}: missing in a build`); continue; }
-        const res = judgeLiterals(ts, readFileSync(a, "utf8"), readFileSync(b, "utf8"), file);
-        if (!res.ok) problems.push(res.problem);
-    }
-    // (1) Patch shapes.
-    log("loading the old fix's patches");
+    log("loading the base patches");
     const base = await loadShipped(baseVencord);
-    log("loading the new fix's patches");
+    log("loading the candidate's patches");
     const head = await loadShipped(headVencord);
-    const cmp = comparePatches(base.plugins, head.plugins);
-    problems.push(...cmp.problems);
+    const scope = judgeScope(base, head);
+    problems.push(...scope.problems);
+    const targets = upstreamFiles ?? [...new Set([...(await upstreamTargets(baseVencord)), ...(await upstreamTargets(headVencord))])];
+    const built = builtSourceDiff(baseVencord, headVencord, targets);
+    problems.push(...built.problems);
+    const changed = pairPatches(base.plugins, head.plugins);
+    if (changed.length === 0 && scope.ok) problems.push("no patch changed");
     const channels = {};
-    let stable = null;
-    if (cmp.ok) {
-        if (cmp.changed.length === 0) problems.push("no patch changed");
-        for (const [channel, dir] of Object.entries(bundles)) {
-            if (originFor(channel) === null) { problems.push(`unknown channel ${channel}`); continue; }
-            log(`${channel}: loading Discord's bundle`);
-            const { files, runtime } = await fetchBundle(dir, () => { }, originFor(channel));
-            const build = buildFromHtml(readFileSync(join(dir, "app.html"), "utf8"));
-            const modules = loadModules(dir, files, runtime, ts);
-            // (3) Stable stays as it is.
-            if (channel === "stable") {
-                stable = judgeStable(cmp.changed, modules, head.hashKey);
-                problems.push(...stable.problems);
+    const outputs = new Map(); // plugin#index → channel → "identical" | "differs" | "fixes" | "broken"
+    for (const [channel, dir] of Object.entries(bundles)) {
+        if (originFor(channel) === null) { problems.push(`unknown channel ${channel}`); continue; }
+        log(`${channel}: loading Discord's bundle`);
+        const { files, runtime } = await fetchBundle(dir, () => { }, originFor(channel));
+        const build = buildFromHtml(readFileSync(join(dir, "app.html"), "utf8"));
+        const modules = loadModules(dir, files, runtime, ts);
+        // (a) The normal check, every active patch.
+        const { failed } = checkPlugins(head.plugins, head.active, modules, { hashKey: head.hashKey });
+        const label = `${channel} ${build ?? ""}`.trim();
+        if (failed.length > 0) problems.push(`${label}: ${failed.length} patch check(s) still fail`);
+        // (b), (c) Behaviour against the base.
+        let judged = { code: { ok: false, broken: [], allowed: 0, differing: [], refused: [] }, parse: { ok: false, unparsable: [] }, problems: [`${channel}: the code comparison did not run`] };
+        if (scope.ok) {
+            log(`${channel}: patching every module with the base and with the candidate`);
+            judged = judgeChannel({ base, head, modules, channel: label });
+            for (const c of changed) {
+                const key = `${c.plugin}#${c.index}`;
+                const opts = { hashKey: head.hashKey, pluginPath: `Vencord.Plugins.plugins[${JSON.stringify(c.plugin)}]` };
+                const was = judged.code.broken.includes(key);
+                const same = [...patchOutput(c.base, modules, opts)].join("\0") === [...patchOutput(c.head, modules, opts)].join("\0");
+                if (!outputs.has(key)) outputs.set(key, {});
+                outputs.get(key)[channel] = was ? (failed.some(r => r.plugin === c.plugin && r.find === String(c.head.find)) ? "broken" : "fixes") : same ? "identical" : "differs";
             }
-            // (4) Parses.
-            const parse = judgeParse(cmp.changed, modules, head.hashKey, channel);
-            problems.push(...parse.problems);
-            // (5) The normal check, every active patch.
-            const { failed } = checkPlugins(head.plugins, head.active, modules, { hashKey: head.hashKey });
-            channels[channel] = {
-                build, modules: modules.size, ok: failed.length === 0,
-                failed: failed.map(r => ({ plugin: r.plugin, find: r.find, why: r.why, features: r.features ?? [] }))
-            };
-            if (failed.length > 0) problems.push(`${channel} ${build ?? ""}: ${failed.length} patch check(s) still fail`.replace("  ", " "));
-            modules.clear();
         }
-        if (!("stable" in bundles)) problems.push("Stable was not checked");
+        problems.push(...judged.problems);
+        channels[channel] = {
+            build, modules: modules.size, ok: failed.length === 0,
+            failed: failed.map(r => ({ plugin: r.plugin, find: r.find, why: r.why, features: r.features ?? [] })),
+            code: judged.code, parse: judged.parse
+        };
+        modules.clear();
     }
-    const changes = cmp.changed.map(c => ({
-        plugin: c.plugin, index: c.index, subline: c.subline, features: c.features, find: c.find, matches: c.matches,
-        stable: stable?.results.find(r => r.plugin === c.plugin && r.index === c.index)?.stable ?? null
+    for (const ch of ["stable", "ptb", "canary"]) if (!(ch in bundles)) problems.push(`${ch} was not checked`);
+    const changes = changed.map(c => ({
+        plugin: c.plugin, index: c.index, subline: c.subline, features: c.features, find: c.find, matches: c.matches, other: c.other,
+        // The relay reads "fixes-stable" (relay/src/fixes.ts: an early fix that changes Stable is no early fix).
+        stable: ((v) => (v === "fixes" ? "fixes-stable" : v ?? null))(outputs.get(`${c.plugin}#${c.index}`)?.stable), channels: outputs.get(`${c.plugin}#${c.index}`) ?? {}
     }));
-    return { ok: problems.length === 0, problems, changes, channels };
+    const ok = problems.length === 0;
+    return { ok, problems, refusal: ok ? null : refusalOf({ scope, built, channels, problems }), scope, built, changes, channels };
+}
+
+/** The first refusal in gate order, named the way the owner page and the fix agent read it. */
+export function refusalOf({ scope, built, channels, problems }) {
+    if (scope && !scope.ok) return { gate: "Restores existing features only", channel: null, detail: scope.problems.join("; ") };
+    if (built && !built.ok) return { gate: "Built mod differs only in patch files", channel: null, detail: built.problems.join("; ") };
+    for (const [ch, r] of Object.entries(channels ?? {})) {
+        if (!r.ok) return { gate: `${ch} patch check`, channel: ch, detail: r.failed.slice(0, 8).map(f => `${f.plugin} find ${f.find}: ${f.why}`).join("; ") };
+        if (!r.code.ok) return { gate: `${ch} code unchanged outside the fixed patches`, channel: ch, detail: r.code.refused.slice(0, 3).map(x => `module ${x.id} (patches ${x.patches.join(", ") || "none"})\n--- release:\n${x.base}\n--- candidate:\n${x.head}`).join("\n\n") };
+        if (!r.parse.ok) return { gate: "Patched code still parses", channel: ch, detail: `modules ${r.parse.unparsable.slice(0, 5).join(", ")} no longer parse` };
+    }
+    return { gate: "Behaviour gate", channel: null, detail: (problems ?? []).join("; ") };
 }
 
 /* ================================================================== main == */
@@ -565,12 +560,12 @@ async function main(argv) {
     if (cmd === "diff") {
         const repo = resolve(arg("--repo") ?? ROOT);
         result = diffGate(ts, repo, arg("--base"), arg("--head"));
+        if (!result.ok) result.refusal = { gate: "Changed files are patch definitions", channel: null, detail: result.problems.join("; ") };
     } else if (cmd === "bundle") {
         const bundles = {};
         for (const b of all("--bundle")) { const [ch, dir] = b.split("="); bundles[ch] = resolve(dir); }
-        const upstreamFiles = arg("--diff") ? JSON.parse(readFileSync(arg("--diff"), "utf8")).upstreamFiles ?? [] : [];
         result = await bundleGate({
-            baseVencord: resolve(arg("--base-vencord")), headVencord: resolve(arg("--head-vencord")), bundles, upstreamFiles, ts,
+            baseVencord: resolve(arg("--base-vencord")), headVencord: resolve(arg("--head-vencord")), bundles, ts,
             log: m => console.error(`patchFixGate: ${m}`)
         });
     } else {
@@ -585,7 +580,8 @@ async function main(argv) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     main(process.argv.slice(2)).then(code => process.exit(code), e => {
-        console.error(`patchFixGate: ${e?.stack ?? e}`);
+        console.error(`patchFixGate: the gate itself failed (a pipeline defect, not the fix): ${e?.stack ?? e}`);
         process.exit(2);
     });
 }
+

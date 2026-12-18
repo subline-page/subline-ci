@@ -1,25 +1,30 @@
 /**
  * scripts/patchFixGate.mjs: the gates a machine-made patch fix must pass
- * before the owner gets a Publish mail. Worst cases first: a fix that slips
- * code in beside a find, changes what Subline inserts, or changes Stable.
+ * before it publishes itself (owner plan 2026-12-18: behaviour decides, never
+ * the shape of the diff). Worst cases first: a fix that changes Discord's code
+ * outside the broken patches, a fix that adds a feature, a fix that slips code
+ * into a file that is no patch definition, a fix that leaves code unparsable.
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import {
-    blankLiterals, comparePatches, diffGate, fileRule, judgeLiterals, judgeParse, judgeRewrites, judgeStable, parses, patchOutput, skeleton
+    builtSourceDiff, diffGate, fileRule, judgeChannel, judgeLiterals, judgeScope, pairPatches, parses, patchAll, patchOutput, refusalOf, skeleton
 } from "../../scripts/patchFixGate.mjs";
 
 const ts = createRequire(join(import.meta.dirname, "..", "package.json"))("typescript");
 const mods = (o: Record<string, string>) => new Map(Object.entries(o));
+const patch = (find: unknown, match: unknown, replace: unknown = "<$1>", extra: Record<string, unknown> = {}) => ({ find, replacement: [{ match, replace }], ...extra });
+const shipped = (plugins: Array<{ name: string; patches: any[] }>, active = plugins.map(p => p.name)) => ({ plugins, active: new Set(active) });
 
 const PATCHES = `
+const HELPER = String.raw\`children:\\[\`;
 export const P = [
     {
         find: "postTitleRef:",
@@ -30,266 +35,106 @@ export const P = [
         }]
     }
 ];
-export const other = { match: "not a patch" };
 `;
 
-describe("fileRule", () => {
-    it("allows shipped plugin sources and the rewrites file only", () => {
-        expect(fileRule("src/userplugins/vcTranslate/surfaces/patches.ts")).toBe("literals");
-        expect(fileRule("src/userplugins/vcTranslate/index.tsx")).toBe("literals");
+describe("fileRule: the files that define patches, and nothing else", () => {
+    it("Subline's plugin entry and patch sources, Vencord's rewrites, the relay's find names", () => {
+        expect(fileRule("src/userplugins/vcTranslate/surfaces/patches.ts")).toBe("plugin");
+        expect(fileRule("src/userplugins/vcTranslate/surfaces/forum/title.tsx")).toBe("plugin");
+        expect(fileRule("src/userplugins/vcTranslate/index.tsx")).toBe("plugin");
         expect(fileRule("installer/scripts/vencordRewrites.mjs")).toBe("rewrites");
+        expect(fileRule("relay/src/features.ts")).toBe("features");
     });
-    it("refuses tests, scripts, workflows and everything else", () => {
+    it("never tests, scripts, workflows, the transport, the build stamp or anything else", () => {
         for (const p of [
-            "src/userplugins/vcTranslate/tests/x.test.ts", "src/userplugins/vcTranslate/a.test.ts", "scripts/patchFixGate.mjs",
-            ".github/workflows/patch-fix.yml", "installer/scripts/buildMod.mjs", "package.json", "src/userplugins/vcTranslate/README.md",
-            "relay/src/index.ts", "src/userplugins/vcTranslate/buildStamp.ts"
-        ]) expect(fileRule(p)).toBeNull();
+            "src/userplugins/vcTranslate/surfaces/tests/x.test.ts", "src/userplugins/vcTranslate/surfaces/a.test.ts", "src/userplugins/vcTranslate/transport.ts",
+            "scripts/patchFixGate.mjs", ".github/workflows/patch-fix.yml", "installer/scripts/buildMod.mjs", "package.json",
+            "src/userplugins/vcTranslate/README.md", "relay/src/index.ts", "src/userplugins/vcTranslate/buildStamp.ts", "src/userplugins/vcTranslate/surfaces/../account.ts"
+        ]) expect(fileRule(p), p).toBeNull();
     });
 });
 
-describe("judgeLiterals", () => {
-    it("passes a changed match regex and reports old and new", () => {
-        const head = PATCHES.replace("(?<=children:\\[)", "(?<=children:\\[|kids:\\[)");
-        const r = judgeLiterals(ts, PATCHES, head, "patches.ts");
-        expect(r.ok).toBe(true);
+describe("judgeLiterals lists find/match changes and never refuses a shape", () => {
+    it("a changed match: listed with old and new", () => {
+        const r = judgeLiterals(ts, PATCHES, PATCHES.replace("(?<=children:\\[)", "(?<=children:\\[|kids:\\[)"), "patches.ts");
+        expect(r).toMatchObject({ ok: true, sameShape: true });
         expect(r.changes).toHaveLength(1);
-        expect(r.changes[0]!.name).toBe("match");
         expect(r.changes[0]!.new).toContain("kids:");
     });
-    it("passes a changed find string and a changed comment", () => {
-        const head = PATCHES.replace('"postTitleRef:"', '"postTitleRef2:"').replace("a comment", "PTB 1 renamed it");
-        expect(judgeLiterals(ts, PATCHES, head, "patches.ts").ok).toBe(true);
+    it("a changed helper constant or replace: ok, not the same shape, nothing listed (behaviour decides)", () => {
+        expect(judgeLiterals(ts, PATCHES, PATCHES.replace("children:\\[`", "kids:\\[`"), "patches.ts")).toMatchObject({ ok: true, sameShape: false, changes: [] });
+        expect(judgeLiterals(ts, PATCHES, PATCHES.replace("$self.title($1)", "$self.title($1,1)"), "patches.ts")).toMatchObject({ ok: true, sameShape: false });
     });
-    it("refuses a changed replace", () => {
-        const head = PATCHES.replace('"$self.title($1)"', '"$self.title($1);fetch(1)"');
-        expect(judgeLiterals(ts, PATCHES, head, "patches.ts").ok).toBe(false);
-    });
-    it("refuses code slipped in beside a match", () => {
-        const head = PATCHES.replace("match: /(?<=", "match: (globalThis.x = 1, /(?<=").replace("(?=,)/,", "(?=,)/),");
-        expect(judgeLiterals(ts, PATCHES, head, "patches.ts").ok).toBe(false);
-    });
-    it("refuses a match turned into a template with a substitution", () => {
-        const head = PATCHES.replace('find: "postTitleRef:"', "find: `postTitleRef:${globalThis.x}`");
-        expect(judgeLiterals(ts, PATCHES, head, "patches.ts").ok).toBe(false);
-    });
-    it("does not treat a match outside a patch-shaped object as free text", () => {
-        const head = PATCHES.replace('"not a patch"', '"changed"');
-        expect(judgeLiterals(ts, PATCHES, head, "patches.ts").ok).toBe(false);
-    });
-    it("refuses a new patch, a dropped patch and code added elsewhere", () => {
-        expect(judgeLiterals(ts, PATCHES, PATCHES.replace("];", "{ find: \"a\", replacement: { match: /b/, replace: \"c\" } }];"), "p.ts").ok).toBe(false);
-        expect(judgeLiterals(ts, PATCHES, PATCHES + "\nfetch('https://x');\n", "p.ts").ok).toBe(false);
-    });
-    it("refuses text that does not parse", () => {
-        expect(judgeLiterals(ts, PATCHES, PATCHES.replace("(?=,)/", "(?=,)"), "p.ts").ok).toBe(false);
-    });
-    it("blanks only find/match literals", () => {
-        const r = blankLiterals(ts, PATCHES, "p.ts");
-        expect(r.literals.map(l => l.name)).toEqual(["find", "match"]);
-        expect(r.printed).not.toContain("postTitleRef");
-        expect(r.printed).toContain("not a patch");
+    it("text that does not parse: refused", () => {
+        expect(judgeLiterals(ts, PATCHES, PATCHES.replace("];", "]];"), "patches.ts").ok).toBe(false);
     });
 });
 
-const REWRITES = `
-import x from "y";
-export const UPSTREAM_PATCH_FIXES = [
-    {
-        file: "src/plugins/_api/notices.ts",
-        what: "NoticesAPI",
-        from: String.raw\`match: /(?<=!1;)\\i=null;/g,\`,
-        to: String.raw\`match: /(?<=!1[;}])\\i=null;/g,\`
-    }
-];
-export function fixUpstreamPatches(file, source) { return source; }
-`;
-
-describe("judgeRewrites", () => {
-    it("passes a new entry and a changed `to`", () => {
-        const head = REWRITES.replace("];", `,{ file: "src/plugins/_core/settings.tsx", what: "S", from: String.raw\`a\`, to: String.raw\`b\` }];`);
-        const r = judgeRewrites(ts, REWRITES, head);
-        expect(r.ok).toBe(true);
-        expect(r.files).toEqual(["src/plugins/_api/notices.ts", "src/plugins/_core/settings.tsx"]);
-        expect(r.changes).toHaveLength(1);
-    });
-    it("refuses changes outside the list", () => {
-        const head = REWRITES.replace("return source;", "return source + 'x';");
-        expect(judgeRewrites(ts, REWRITES, head).ok).toBe(false);
-    });
-    it("refuses a file outside Vencord's plugins and a computed text", () => {
-        expect(judgeRewrites(ts, REWRITES, REWRITES.replace("src/plugins/_api/notices.ts", "src/webpack/patchWebpack.ts")).ok).toBe(false);
-        expect(judgeRewrites(ts, REWRITES, REWRITES.replace("../", "").replace("src/plugins/_api/notices.ts", "src/plugins/../main.ts")).ok).toBe(false);
-        expect(judgeRewrites(ts, REWRITES, REWRITES.replace('what: "NoticesAPI"', "what: `${process.env.X}`")).ok).toBe(false);
-        expect(judgeRewrites(ts, REWRITES, REWRITES.replace('what: "NoticesAPI",', 'what: "NoticesAPI", extra: "1",')).ok).toBe(false);
-    });
-});
-
-/** The shape vencordRewrites.mjs really has: each anchor in a named constant above the list. */
-const NAMED = `
-import x from "y";
-export const KEEP_ANCHOR = "used by code";
-/** Upstream's text. */
-export const N_FROM = [
-    "a",
-    ""
-].join("\\n");
-export const N_TO = \`b
-\`;
-export const P_FROM = \`find: "old",\`;
-export const P_TO = \`find: "new",\`;
-export const UPSTREAM_PATCH_FIXES = [
-    { file: "src/api/Notices.tsx", what: "Notices", from: N_FROM, to: N_TO },
-    { file: "src/plugins/_api/badges/index.tsx", what: "Badges", from: P_FROM, to: P_TO }
-];
-export function fixUpstreamPatches(file, source) { return source.replace(KEEP_ANCHOR, ""); }
-`;
-const withNew = (consts: string, entry: string, text = NAMED) =>
-    text.replace("export const UPSTREAM_PATCH_FIXES = [\n", `${consts}\nexport const UPSTREAM_PATCH_FIXES = [\n    ${entry},\n`);
-const NEW_ENTRY = `{ file: "src/plugins/_api/chatButtons.ts", what: "Chat", from: C_FROM, to: C_TO }`;
-const NEW_CONSTS = "export const C_FROM = `find: '\"sticker\")',\n`;\nexport const C_TO = [\"            find: '\\\"appLauncher\\\")',\", \"\"].join(\"\\n\");";
-
-describe("judgeRewrites: plain-text constants only the list uses", () => {
-    it("passes the list unchanged (no changes) and resolves every entry", () => {
-        const r = judgeRewrites(ts, NAMED, NAMED);
-        expect(r.ok).toBe(true);
-        expect(r.changes).toEqual([]);
-        expect(r.files).toEqual(["src/api/Notices.tsx", "src/plugins/_api/badges/index.tsx"]);
-    });
-    it("passes a new entry with new constants (template and [...].join(\"\\n\")), reporting their texts", () => {
-        const r = judgeRewrites(ts, NAMED, withNew(NEW_CONSTS, NEW_ENTRY));
-        expect(r.problem).toBe(null);
-        expect(r.ok).toBe(true);
-        expect(r.changes).toHaveLength(1);
-        expect(r.changes[0]).toMatchObject({ what: "Chat", target: "src/plugins/_api/chatButtons.ts", old: "find: '\"sticker\")',\n", new: "            find: '\"appLauncher\")',\n" });
-    });
-    it("passes a changed constant that only a plugin entry uses", () => {
-        const r = judgeRewrites(ts, NAMED, NAMED.replace('export const P_TO = `find: "new",`;', 'export const P_TO = `// Canary 1 moved it\nfind: "newer",`;'));
-        expect(r.ok).toBe(true);
-        expect(r.changes).toEqual([expect.objectContaining({ what: "Badges", new: '// Canary 1 moved it\nfind: "newer",' })]);
-    });
-    it("passes a plain-text entry beside named ones, and an entry naming a constant the code also uses (unchanged)", () => {
-        expect(judgeRewrites(ts, NAMED, withNew("", `{ file: "src/plugins/a/b.ts", what: "A", from: "p", to: \`q\` }`)).ok).toBe(true);
-        expect(judgeRewrites(ts, NAMED, withNew("", `{ file: "src/plugins/a/b.ts", what: "A", from: KEEP_ANCHOR, to: "q" }`)).ok).toBe(true);
-    });
-    it("refuses a changed constant that code outside the list also uses", () => {
-        const base = NAMED.replace('return source.replace(KEEP_ANCHOR, "");', 'return source.replace(KEEP_ANCHOR, P_TO);');
-        const r = judgeRewrites(ts, base, base.replace('export const P_TO = `find: "new",`;', 'export const P_TO = `find: "newer",`;'));
-        expect(r.ok).toBe(false);
-        expect(r.problem).toMatch(/changes more than UPSTREAM_PATCH_FIXES/);
-        // Shadowed or not: a use of the name anywhere outside the list counts.
-        const shadow = NAMED.replace("export function fixUpstreamPatches(file, source) {", "export function fixUpstreamPatches(file, source, P_TO) {");
-        expect(judgeRewrites(ts, shadow, shadow.replace('export const P_TO = `find: "new",`;', 'export const P_TO = `find: "newer",`;')).ok).toBe(false);
-        expect(judgeRewrites(ts, NAMED, NAMED.replace('export const KEEP_ANCHOR = "used by code";', 'export const KEEP_ANCHOR = "other";')).ok).toBe(false);
-    });
-    it("refuses a changed constant of an entry outside Vencord's plugins (src/api/Notices.tsx), and dropping that entry", () => {
-        const r = judgeRewrites(ts, NAMED, NAMED.replace("export const N_TO = `b\n`;", "export const N_TO = `c\n`;"));
-        expect(r.ok).toBe(false);
-        expect(r.problem).toMatch(/src\/api\/Notices.tsx is not a Vencord plugin file/);
-        const dropped = NAMED.replace('    { file: "src/api/Notices.tsx", what: "Notices", from: N_FROM, to: N_TO },\n', "").replace(/export const N_FROM[\s\S]*?export const N_TO = `b\n`;\n/, "");
-        expect(judgeRewrites(ts, NAMED, dropped).problem).toMatch(/src\/api\/Notices.tsx is not a Vencord plugin file/);
-    });
-    it("refuses a constant whose value is not plain text", () => {
-        for (const init of [
-            "`find: ${process.env.X}`", "String(1)", "\"a\" + \"b\"", "[\"a\", \"b\"].join(\",\")", "[\"a\", X].join(\"\\n\")",
-            "[\"a\"].join(\"\\n\").trim()", "require(\"fs\").readFileSync(\"x\", \"utf8\")", "KEEP_ANCHOR"
-        ]) {
-            const r = judgeRewrites(ts, NAMED, withNew(`export const C_FROM = ${init};\nexport const C_TO = "t";`, NEW_ENTRY));
-            expect(r.ok, init).toBe(false);
-        }
-        expect(judgeRewrites(ts, NAMED, withNew("export let C_FROM = `a`;\nexport const C_TO = `t`;", NEW_ENTRY)).ok).toBe(false);
-        expect(judgeRewrites(ts, NAMED, withNew("export const C_FROM = `a`, C_TO = `t`;", NEW_ENTRY)).ok).toBe(false);
-    });
-    it("refuses other code changed beside a good new entry", () => {
-        const head = withNew(NEW_CONSTS, NEW_ENTRY).replace('return source.replace(KEEP_ANCHOR, "");', 'return source.replace(KEEP_ANCHOR, "x");');
-        expect(judgeRewrites(ts, NAMED, head).problem).toMatch(/changes more than UPSTREAM_PATCH_FIXES/);
-        expect(judgeRewrites(ts, NAMED, withNew(NEW_CONSTS + "\nexport const EXTRA = `unused`;", NEW_ENTRY)).ok).toBe(false);
-        expect(judgeRewrites(ts, NAMED, withNew(NEW_CONSTS + "\nglobalThis.x = 1;", NEW_ENTRY)).ok).toBe(false);
-    });
-    it("refuses a constant declared below the list, an unknown name, and a name declared twice", () => {
-        const below = withNew("", NEW_ENTRY).replace("export function fixUpstreamPatches", `${NEW_CONSTS}\nexport function fixUpstreamPatches`);
-        expect(judgeRewrites(ts, NAMED, below).ok).toBe(false);
-        expect(judgeRewrites(ts, NAMED, withNew("", NEW_ENTRY)).ok).toBe(false);
-        expect(judgeRewrites(ts, NAMED, withNew(NEW_CONSTS + "\nexport const P_TO = `again`;", NEW_ENTRY)).problem).toMatch(/declared twice/);
-        expect(judgeRewrites(ts, NAMED, withNew(NEW_CONSTS.replace("C_FROM", "x"), NEW_ENTRY.replace("C_FROM", "x"))).problem).toMatch(/declared twice/);
-    });
-
-    it("the real file: the Canary 697926 fix the machine wrote (refused before) passes, and nothing else does", () => {
-        const real = readFileSync(join(import.meta.dirname, "..", "scripts", "vencordRewrites.mjs"), "utf8");
-        const consts = [
-            "export const BADGES_CLOSED_FIND_ANCHOR = `            find: \"badge_directory_closed\",",
-            "            replacement: {",
-            "                match: /(\\\\i\\\\.\\\\i\\\\.getBadges\\\\((\\\\i)\\\\))(?=:\\\\[\\\\],\\\\[\\\\2\\\\]\\\\))/,",
-            "`;",
-            "export const BADGES_CLOSED_FIND_FIXED = `            find: \"customize_your_badges_pressed\",",
-            "            replacement: {",
-            "                match: /(\\\\i\\\\.\\\\i\\\\.getBadges\\\\((\\\\i)\\\\))(?=:\\\\[\\\\],\\\\[\\\\2\\\\]\\\\),\\\\{earnable)/,",
-            "`;"
-        ].join("\n");
-        const entry = `{\n        file: "src/plugins/_api/badges/index.tsx",\n        what: "BadgeAPI badge directory find (Canary 697926)",\n        from: BADGES_CLOSED_FIND_ANCHOR,\n        to: BADGES_CLOSED_FIND_FIXED\n    }`;
-        const head = withNew(consts, entry, real);
-        expect(head).not.toBe(real);
-        const r = judgeRewrites(ts, real, head);
-        expect(r.problem).toBe(null);
-        expect(r.changes).toHaveLength(1);
-        expect(r.changes[0]!.old).toContain('find: "badge_directory_closed",');
-        expect(r.changes[0]!.new).toContain("getBadges\\((\\i)\\))(?=:\\[\\],\\[\\2\\]\\),\\{earnable)/,");
-        expect(judgeRewrites(ts, real, head.replace("export function rewriteExactlyOnce(source, from, to, { file, what }) {", "export function rewriteExactlyOnce(source, from, to, { file, what }) { globalThis.x = 1;")).ok).toBe(false);
-        expect(judgeRewrites(ts, real, real.replace('export const CHAT_BUTTONS_FIND_FIXED = `            find: \'"appLauncher")\',\\n`;', 'export const CHAT_BUTTONS_FIND_FIXED = `            find: \'"appLauncherX")\',\\n`;')).ok).toBe(true);
-        expect(judgeRewrites(ts, real, real.replace('"    return FluxDispatcher.dispatch({ ...notice, type: \\"NOTICE_DISMISS\\" });",', '"    return 1;",')).ok).toBe(false);
-    });
-});
-
-describe("diffGate (a real git range)", () => {
+describe("diffGate (a real git range): allowed files, edits only, still parses", () => {
     const repo = mkdtempSync(join(tmpdir(), "subline-gate-"));
     const g = (...a: string[]) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8" }).trim();
+    const put = (p: string, text: string) => { mkdirSync(dirname(join(repo, p)), { recursive: true }); writeFileSync(join(repo, p), text); };
+    const FILE = "src/userplugins/vcTranslate/surfaces/patches.ts";
     g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t");
-    const file = join(repo, "src", "userplugins", "vcTranslate", "surfaces");
-    execFileSync("mkdir", ["-p", file]);
-    writeFileSync(join(file, "patches.ts"), PATCHES);
+    put(FILE, PATCHES);
+    put("installer/scripts/vencordRewrites.mjs", "export const UPSTREAM_PATCH_FIXES = [\n];\n");
     g("add", "-A"); g("commit", "-q", "-m", "base");
     const base = g("rev-parse", "HEAD");
+    const commit = () => { g("add", "-A"); g("commit", "-q", "-m", "c"); return g("rev-parse", "HEAD"); };
+    const reset = () => { g("reset", "-q", "--hard", base); g("clean", "-qfd"); };
 
-    it("passes a literal-only fix and lists the change", () => {
-        writeFileSync(join(file, "patches.ts"), PATCHES.replace('"postTitleRef:"', '"postTitleRef2:"'));
-        g("commit", "-q", "-am", "fix");
-        const r = diffGate(ts, repo, base, g("rev-parse", "HEAD"));
+    it("a find change passes and is listed", () => {
+        reset();
+        put(FILE, PATCHES.replace('"postTitleRef:"', '"postTitleRef2:"'));
+        const r = diffGate(ts, repo, base, commit());
         expect(r.ok).toBe(true);
+        expect(r.files).toEqual([FILE]);
         expect(r.changes[0]!.new).toBe('"postTitleRef2:"');
     });
-    it("refuses a fix that also touches a script", () => {
-        writeFileSync(join(repo, "evil.mjs"), "x");
-        g("add", "-A"); g("commit", "-q", "-m", "evil");
-        const r = diffGate(ts, repo, base, g("rev-parse", "HEAD"));
-        expect(r.ok).toBe(false);
-        expect(r.problems.join(" ")).toContain("evil.mjs");
+    it("a helper constant change and a Vencord patch entry pass (the shape rules are gone; the behaviour gate judges them)", () => {
+        reset();
+        put(FILE, PATCHES.replace("children:\\[`", "kids:\\[`"));
+        put("installer/scripts/vencordRewrites.mjs", "const NEW_FIND = \"a\";\nexport const UPSTREAM_PATCH_FIXES = [\n    { file: \"src/plugins/x/index.ts\", from: NEW_FIND, to: \"b\" },\n];\n");
+        const r = diffGate(ts, repo, base, commit());
+        expect(r.problems).toEqual([]);
+        expect(r.ok).toBe(true);
     });
-    it("refuses an empty fix", () => {
+    it("a fix that also touches a script, adds a file or leaves a file unparsable: refused", () => {
+        reset();
+        put("evil.mjs", "x");
+        expect(diffGate(ts, repo, base, commit()).problems.join(" ")).toContain("evil.mjs");
+        reset();
+        put("src/userplugins/vcTranslate/surfaces/new.ts", "export const x = 1;\n");
+        expect(diffGate(ts, repo, base, commit()).problems.join(" ")).toContain("not add or delete");
+        reset();
+        put(FILE, PATCHES.replace("];", "]];"));
+        expect(diffGate(ts, repo, base, commit()).problems.join(" ")).toContain("does not parse");
+    });
+    it("an empty fix: refused", () => {
+        reset();
         expect(diffGate(ts, repo, base, base).ok).toBe(false);
     });
 });
 
-const patch = (find: unknown, match: unknown, replace: unknown = "<$1>") => ({ find, replacement: [{ match, replace }] });
+describe("judgeScope: a fix restores, it never adds or drops a feature", () => {
+    const A = { name: "A", patches: [patch("x", /(a)/)] };
+    it("the same plugins, patch counts and running set: ok", () => {
+        expect(judgeScope(shipped([A]), shipped([{ name: "A", patches: [patch("y", /(b)/)] }])).ok).toBe(true);
+    });
+    it("an added or dropped plugin, an added patch, a plugin switched on: refused", () => {
+        expect(judgeScope(shipped([A]), shipped([A, { name: "B", patches: [] }])).problems.join(" ")).toContain("added B");
+        expect(judgeScope(shipped([A]), shipped([{ name: "A", patches: [patch("x", /(a)/), patch("y", /b/)] }])).problems.join(" ")).toContain("1 to 2");
+        expect(judgeScope(shipped([A, { name: "B", patches: [] }], ["A"]), shipped([A, { name: "B", patches: [] }])).problems.join(" ")).toContain("which plugins run");
+    });
+    it("a patch turned into an `all` patch (every module its find hits, more places than the release patched): refused", () => {
+        expect(judgeScope(shipped([A]), shipped([{ name: "A", patches: [patch("x", /(a)/, "<$1>", { all: true })] }])).problems.join(" ")).toContain("all");
+    });
+});
 
-describe("comparePatches", () => {
-    it("pairs patches and lists only find/match changes", () => {
-        const base = [{ name: "A", patches: [patch("x", /(a)/)] }];
-        const head = [{ name: "A", patches: [patch("x", /(a|b)/)] }];
-        const r = comparePatches(base, head);
-        expect(r.ok).toBe(true);
-        expect(r.changed[0]!.matches[0]).toMatchObject({ old: "/(a)/", new: "/(a|b)/" });
-    });
-    it("refuses a changed replace, flag or function", () => {
-        const b = [{ name: "A", patches: [patch("x", /(a)/)] }];
-        expect(comparePatches(b, [{ name: "A", patches: [patch("x", /(a)/, "<$1>!")] }]).ok).toBe(false);
-        expect(comparePatches(b, [{ name: "A", patches: [{ ...patch("x", /(a)/), all: true }] }]).ok).toBe(false);
-        const f = [{ name: "A", patches: [patch("x", /(a)/, (m: string) => m)] }];
-        expect(comparePatches(f, [{ name: "A", patches: [patch("x", /(a)/, (m: string) => m + "x")] }]).ok).toBe(false);
-    });
-    it("refuses added patches and renamed plugins", () => {
-        const b = [{ name: "A", patches: [patch("x", /(a)/)] }];
-        expect(comparePatches(b, [{ name: "A", patches: [patch("x", /(a)/), patch("y", /b/)] }]).ok).toBe(false);
-        expect(comparePatches(b, [{ name: "B", patches: [patch("x", /(a)/)] }]).ok).toBe(false);
+describe("pairPatches lists what changed, beyond find/match too", () => {
+    it("a find, a match and a replace change", () => {
+        const c = pairPatches([{ name: "A", patches: [patch("x", /(a)/), patch("y", /(b)/)] }], [{ name: "A", patches: [patch("x2", /(a|c)/), patch("y", /(b)/, "<$1>!")] }]);
+        expect(c.map(x => [x.index, x.find?.new ?? null, x.matches.length, x.other])).toEqual([[0, '"x2"', 1, false], [1, null, 0, true]]);
     });
     it("skeleton ignores find and match only", () => {
         expect(skeleton(patch("x", /a/))).toBe(skeleton(patch("y", /b/)));
@@ -297,44 +142,87 @@ describe("comparePatches", () => {
     });
 });
 
-describe("judgeStable", () => {
-    const changed = (base: any, head: any) => [{ plugin: "A", index: 0, base, head }];
-    const stable = mods({ 1: "function(e){let t=old(1)}", 2: "function(){other()}" });
+describe("judgeChannel: Discord's code with the fix equals the release's, except where a patch broken on that channel works", () => {
+    // Module 1 holds the broken place (the release's find no longer hits it), 2 and 3 other places.
+    const modules = mods({ 1: "function(){postTitleReference:a(1)}", 2: "function(){badge(2)}", 3: "function(){badge(3);other(3)}" });
+    const broken = patch("postTitleRef:", /a\((\d)\)/, "A($1)");
+    const badge = patch("badge(2)", /badge\((\d)\)/, "B($1)");
+    const release = shipped([{ name: "S", patches: [broken, badge] }]);
+    const judge = (head: any) => judgeChannel({ base: release, head, modules, channel: "canary" });
 
-    it("passes when the new fix leaves Stable exactly as the old did (the Canary change never reaches Stable)", () => {
-        const r = judgeStable(changed(patch("old(", /old\((\d)\)/), patch("old(", /(?:old|neu)\((\d)\)/)), stable, (k: string) => k);
-        expect(r.ok).toBe(true);
-        expect(r.results[0]!.stable).toBe("identical");
+    it("the fix of the broken patch changes only its module: ok", () => {
+        const r = judge(shipped([{ name: "S", patches: [patch("postTitleReference:", /a\((\d)\)/, "A($1)"), badge] }]));
+        expect(r.code.broken).toEqual(["S#0"]);
+        expect(r.code.differing).toEqual(["1"]);
+        expect(r.code.ok).toBe(true);
+        expect(r.problems).toEqual([]);
     });
-    it("refuses a wider match that also rewrites another place on Stable", () => {
-        const s = mods({ 1: "function(e){let t=old(1);old(2)}" });
-        const r = judgeStable(changed(patch("old(", /old\((1)\)/), patch("old(", /old\((\d)\)/g)), s, (k: string) => k);
-        expect(r.ok).toBe(false);
+    it("a working patch changed so that its code changes (a new replace): refused, with the module and the difference", () => {
+        const r = judge(shipped([{ name: "S", patches: [patch("postTitleReference:", /a\((\d)\)/, "A($1)"), patch("badge(2)", /badge\((\d)\)/, "C($1)")] }]));
+        expect(r.code.ok).toBe(false);
+        expect(r.code.refused.map(x => x.id)).toEqual(["2"]);
+        expect(r.code.refused[0]!.base).toContain("B(2)");
+        expect(r.code.refused[0]!.head).toContain("C(2)");
+        expect(r.problems[0]).toContain("module 2 differs from the release");
     });
-    it("refuses a new find that lands in a different module on Stable", () => {
-        const r = judgeStable(changed(patch("old(", /\((\d)\)/), patch("t=", /\((\d)\)/)), mods({ 1: "function(){old(1)}", 2: "function(){t=(2)}" }), (k: string) => k);
-        expect(r.ok).toBe(false);
+    it("a working patch rewritten with the same effect (another find, the same output): ok", () => {
+        const r = judge(shipped([{ name: "S", patches: [broken, patch("{badge(2)", /badge\((\d)\)/, "B($1)")] }]));
+        expect(r.code.ok).toBe(true);
+        expect(r.code.differing).toEqual([]);
     });
-    it("reports a fix for a patch already broken on Stable", () => {
-        const s = mods({ 1: "function(e){let t=neu(1)}" });
-        const r = judgeStable(changed(patch("neu(", /old\((\d)\)/), patch("neu(", /(?:old|neu)\((\d)\)/)), s, (k: string) => k);
-        expect(r.ok).toBe(true);
-        expect(r.results[0]!.stable).toBe("fixes-stable");
+    it("a working patch moved to another place (module 3 instead of 2): refused on both modules", () => {
+        const r = judge(shipped([{ name: "S", patches: [broken, patch("badge(3)", /badge\((\d)\)/, "B($1)")] }]));
+        expect(r.code.ok).toBe(false);
+        expect(r.code.refused.map(x => x.id).sort()).toEqual(["2", "3"]);
+    });
+    it("a fix that leaves the module unparsable: refused by the parse check", () => {
+        const r = judge(shipped([{ name: "S", patches: [patch("postTitleReference:", /a\((\d)\)/, "A($1"), badge] }]));
+        expect(r.code.ok).toBe(true);
+        expect(r.parse).toEqual({ ok: false, unparsable: ["1"] });
+    });
+    it("patchAll applies each patch on the code the earlier ones left, the first module only unless `all`", () => {
+        const { code, touched } = patchAll([{ name: "S", patches: [patch("badge(", /badge\((\d)\)/, "B($1)")] }], new Set(["S"]), modules);
+        expect([...code.keys()]).toEqual(["2"]);
+        expect([...touched.get("S#0")!]).toEqual(["2"]);
     });
 });
 
-describe("judgeParse and patchOutput", () => {
-    it("refuses a fix that leaves a module unparsable", () => {
-        const c = [{ plugin: "A", index: 0, base: patch("x", /a/), head: patch("x(", /\(a\)/, "(") }];
-        const r = judgeParse(c, mods({ 1: "function(){x(a)}" }), (k: string) => k, "canary");
-        expect(r.ok).toBe(false);
+describe("builtSourceDiff: the built mod differs only in patch files", () => {
+    const tree = (files: Record<string, string>) => {
+        const d = mkdtempSync(join(tmpdir(), "subline-built-"));
+        for (const [p, t] of Object.entries(files)) { mkdirSync(dirname(join(d, p)), { recursive: true }); writeFileSync(join(d, p), t); }
+        return d;
+    };
+    const base = { "src/userplugins/vcTranslate/surfaces/patches.ts": "a", "src/plugins/_api/badges/index.tsx": "b", "src/main/patcher.ts": "c" };
+
+    it("Subline's plugin and a Vencord plugin file an UPSTREAM_PATCH_FIXES entry names: ok", () => {
+        const r = builtSourceDiff(tree(base), tree({ ...base, "src/userplugins/vcTranslate/surfaces/patches.ts": "a2", "src/plugins/_api/badges/index.tsx": "b2" }), ["src/plugins/_api/badges/index.tsx"]);
+        expect(r.ok).toBe(true);
+        expect(r.differing).toHaveLength(2);
     });
-    it("passes a module that still parses, and method-shaped runtime modules", () => {
+    it("a Vencord plugin no entry names, or the desktop loader: refused", () => {
+        expect(builtSourceDiff(tree(base), tree({ ...base, "src/plugins/_api/badges/index.tsx": "b2" }), []).refused).toEqual(["src/plugins/_api/badges/index.tsx"]);
+        expect(builtSourceDiff(tree(base), tree({ ...base, "src/main/patcher.ts": "c2" }), ["src/main/patcher.ts"]).refused).toEqual(["src/main/patcher.ts"]);
+    });
+});
+
+describe("refusalOf names the first refused gate the way the fix agent and the owner page read it", () => {
+    const ch = (o: Record<string, unknown> = {}) => ({ ok: true, failed: [], code: { ok: true, refused: [] }, parse: { ok: true, unparsable: [] }, ...o });
+    it("scope, then built, then each channel's patch check, code and parse", () => {
+        expect(refusalOf({ scope: { ok: false, problems: ["the set of plugins changed"] }, built: { ok: false, problems: ["x"] }, channels: {} }).gate).toBe("Restores existing features only");
+        expect(refusalOf({ scope: { ok: true, problems: [] }, built: { ok: false, problems: ["x"] }, channels: {} }).gate).toBe("Built mod differs only in patch files");
+        expect(refusalOf({ channels: { stable: ch(), canary: ch({ ok: false, failed: [{ plugin: "S", find: "f", why: "find matches no module" }] }) } })).toMatchObject({ gate: "canary patch check", channel: "canary" });
+        const r = refusalOf({ channels: { ptb: ch({ code: { ok: false, refused: [{ id: "2", patches: ["S#1"], base: "B(2)", head: "C(2)" }] } }) } });
+        expect(r).toMatchObject({ gate: "ptb code unchanged outside the fixed patches", channel: "ptb" });
+        expect(r.detail).toContain("--- release:\nB(2)");
+    });
+});
+
+describe("parses and patchOutput", () => {
+    it("method-shaped runtime modules parse; broken code does not", () => {
         expect(parses("123(e,t,n){return 1}")).toBe(true);
         expect(parses("(e,t)=>{t.x=1}")).toBe(true);
         expect(parses("function(){x(")).toBe(false);
-        const c = [{ plugin: "A", index: 0, base: patch("x", /a/), head: patch("x(", /a/, "b") }];
-        expect(judgeParse(c, mods({ 1: "function(){x(a)}" }), (k: string) => k, "ptb").ok).toBe(true);
     });
     it("patchOutput applies replacements in order and marks function replaces", () => {
         const out = patchOutput({ find: "x", replacement: [{ match: /a/, replace: "b" }, { match: /b/, replace: (m: string) => m }] }, mods({ 1: "x a", 2: "y a" }));

@@ -1,0 +1,58 @@
+# THE WEEKLY DRILL of the patch-fix track (owner plan 2026-12-18): proves,
+# before a real Discord break needs it, that the whole track still gets a
+# break fixed and out with no person: patch-fix.yml with target drill breaks
+# the live code on purpose (patchFix.mjs drillBreak), the fix agent repairs
+# it, the refusal loop retries, every gate runs (files, behaviour on Stable,
+# PTB and Canary, unit tests, real Discord starting and translating), a draft
+# is made, the relay starts patch-fix-publish.yml by itself, and that publish
+# is a DRY RUN (nothing goes public). One drill per kind of break:
+#   find     one Subline find no longer matches
+#   vencord  a Vencord-owned patch is broken (the BadgeAPI case, 2026-12-17)
+#   helper   a constant the matches use is broken (the fix needs a helper change)
+#   multi    all three at once
+# Each drill ends on the owner page: "DRILL passed", or a pipeline defect row
+# (track pipeline). No drill ever mails (owner rule 2026-12-05).
+#
+# Always green (job-level continue-on-error; GitHub mails the owner every red run).
+
+name: Patch fix drill
+
+on:
+  schedule:
+    - cron: "37 7 * * 0"
+  workflow_dispatch:
+    inputs:
+      kinds:
+        description: "The drills to start (space separated): find vencord helper multi"
+        type: string
+        default: "find vencord helper multi"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patch-fix-drill
+  cancel-in-progress: false
+
+jobs:
+  start:
+    name: Start the drills
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    env:
+      KINDS: ${{ inputs.kinds || 'find vencord helper multi' }}
+    steps:
+      - name: Start patch-fix.yml once per kind of break
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for k in $KINDS; do
+            case "$k" in find|vencord|helper|multi) ;; *) echo "::error::Not a drill kind: $k"; exit 1 ;; esac
+            gh workflow run patch-fix.yml -f target=drill -f drill="$k" || { echo "::error::The $k drill did not start."; exit 1; }
+            echo "Started the $k drill." | tee -a "$GITHUB_STEP_SUMMARY"
+          done
