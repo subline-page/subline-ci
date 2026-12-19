@@ -7656,7 +7656,9 @@ function makeSummaryController(): SummaryController {
         diag: recordSummary,
         fetchPage: async (channelId, before) => {
             const res: any = await RestAPI.get({ url: `/channels/${channelId}/messages`, query: { limit: SUMMARY_PAGE, ...(before ? { before } : {}) } });
-            return Array.isArray(res?.body) ? res.body as RawMessage[] : [];
+            // Not a list is an error (a retry), never "the channel starts here".
+            if (!Array.isArray(res?.body)) throw new Error(`the messages answer is not a list (HTTP ${typeof res?.status === "number" ? res.status : "?"})`);
+            return res.body as RawMessage[];
         },
         nameOf: (m, guildId) => guildId && typeof m.author?.id === "string" ? GuildMemberStore.getNick(guildId, m.author.id) : null,
         markup: markupResolversFor,

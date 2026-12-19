@@ -171,6 +171,20 @@ describe("the chat summary in the plugin", () => {
         expect(events).not.toContain("sum_copy");
     });
 
+    it("ROUND 3: Discord's messages answer is not a list: an error with a retry, never 'the channel starts here', nothing sent", async () => {
+        withDocument();
+        await startWith(status("subscribed"));
+        __stubRest(async call => ({ body: call.url === `/channels/${CH}/messages` ? { messages: [] } : [] }));
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+        summaryButtons(blueBar())[0].props.onClick({ stopPropagation() { } });
+        await flush();
+        await settle(10);
+        expect(native.relaySummary).not.toHaveBeenCalled();
+        const panel = summaryPanels(spark());
+        expect(panel).toHaveLength(1);
+        expect(text(panel[0])).toContain(SUMMARY_COPY.failed);
+    });
+
     it("the panel's host at the top of the chat: a guarded child of the messages wrapper, for any channel; Discord's own value on junk or the off switch", async () => {
         await startWith(status("subscribed"));
         const el = (plugin as any).chatSummaryPanel({ id: CH, guild_id: GUILD });

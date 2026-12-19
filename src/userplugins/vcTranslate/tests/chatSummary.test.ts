@@ -819,15 +819,22 @@ describe("THE OTHER WORST CASES", () => {
         expect(n.c.view(CH, "chatbutton")?.text).toBe("74");
     });
 
-    it("messages deleted: the count follows; under 30 after the mark, no offer", async () => {
-        const { c, d } = setup();
+    it("messages deleted after the mark: counted as in a channel never summarised (KEPT); a press sends only the ones that exist", async () => {
+        const { c, d, dp } = setup();
         await c.press(CH);
         open(c);
         c.close(CH);
         d.arrive(35);
         expect(c.view(CH, "chatbutton")?.text).toBe("35");
         d.remove(10);
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        // Round 3: a summarised channel counts as a never-summarised one; there the same read point never counts fewer than kept (mergeUnread).
+        const never = setup({ ackN: 79 });
+        never.d.arrive(35);
+        expect(never.c.view(CH, "chatbutton")?.text).toBe("35");
+        never.d.remove(10);
+        expect(c.view(CH, "chatbutton")?.text).toBe(never.c.view(CH, "chatbutton")?.text);
+        await c.press(CH); await Promise.resolve();
+        expect(JSON.parse(dp.send.mock.calls.at(-1)![0]).messages.length).toBe(25);
         // Everything unread deleted before the press: nothing to read, no offer this visit.
         const e = setup({}, { fetchPage: vi.fn(async () => []) });
         await e.c.press(CH);

@@ -199,23 +199,28 @@ describe("ROUND 2 ITEM 1: after a mark, only Discord's own unread counts", () =>
         expect(sentCount(dp)).toBe(30);
     });
 
-    it("M3 window in the background: 40 come unread (offer 40); the reader comes back and Discord reads them: no offer", async () => {
+    it("M3 window in the background: 40 come unread (offer 40); the reader comes back and Discord reads them: the 40 stay offered (round 3: as in a channel never summarised)", async () => {
         const { d, c } = await seen();
         d.arrive(40); c.refresh(CH);
         expect(c.view(CH, "chatbutton")?.text).toBe("40");
         d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "40" });
     });
 
-    it("M4 scrolled up: 45 unread; Discord reads 20 of them as the reader scrolls: 25 left, below 30, no offer; 10 more unread: 35", async () => {
-        const { d, dp, c } = await seen();
-        d.arrive(45); c.refresh(CH);
+    it("M4 scrolled up: 45 unread; Discord reads 20 of them as the reader scrolls: the visit's 45 stay (KEPT, as never summarised); 10 more unread: 55", async () => {
+        const { d, c } = await seen();
+        const n = setup({ total: 80, ackN: 79, window: 200 });
+        for (const x of [d, n.d]) x.arrive(45);
+        c.refresh(CH); n.c.refresh(CH);
         expect(c.view(CH, "chatbutton")?.text).toBe("45");
-        d.state.ackN = 99; d.state.count = undefined; c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
-        expect(lastDiag(dp)?.unread).toBe(25);
-        d.arrive(10); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.text).toBe("35");
+        for (const x of [d, n.d]) { x.state.ackN = 99; x.state.count = undefined; }
+        c.refresh(CH); n.c.refresh(CH);
+        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "45" });
+        expect(n.c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "45" });
+        for (const x of [d, n.d]) x.arrive(10);
+        c.refresh(CH); n.c.refresh(CH);
+        expect(c.view(CH, "chatbutton")?.text).toBe("55");
+        expect(n.c.view(CH, "chatbutton")?.text).toBe("55");
     });
 
     it("M5 a popout (on screen, not the selected channel): watched there, nothing; unwatched, offered", async () => {
@@ -257,25 +262,33 @@ describe("ROUND 2 ITEM 1: after a mark, only Discord's own unread counts", () =>
         expect(sentCount(dp)).toBe(30);
     });
 
-    it("M9 300 random walks after a mark: the count never exceeds what Discord itself has unread", async () => {
-        for (let seed = 1; seed <= 300; seed++) {
-            let x = seed;
-            const rnd = (n: number) => { x = (x * 1103515245 + 12345) % 2147483648; return x % n; };
-            const { d, dp, c } = await seen();
-            for (let step = 0; step < 120; step++) {
-                const k = rnd(5);
-                if (k === 0) d.arrive(1 + rnd(6));
-                else if (k === 1) { d.arrive(1); d.ackAll(); }
-                else if (k === 2) { const lo = d.state.ackN ?? 0, hi = d.all.length - 1; if (hi > lo) d.state.ackN = lo + 1 + rnd(hi - lo); d.state.count = undefined; }
-                else if (k === 3) d.ackAll();
-                c.refresh(CH);
-                c.view(CH, "chatbutton");
-                const discordUnread = d.unreadCount();
-                const shown = lastDiag(dp)?.unread ?? 0;
-                const offered = c.view(CH, "chatbutton");
-                if (offered?.kind === "offer") expect(Number(offered.text)).toBeLessThanOrEqual(discordUnread);
-                expect(shown).toBeLessThanOrEqual(Math.max(discordUnread, 0) + 0);
+    it("M9 DIFFERENTIAL, 300 random walks each, paid and free: after a mark the offer is exactly a never-summarised channel's under the same Discord events", async () => {
+        const text = (c: ReturnType<typeof createSummaryController>) => { const v = c.view(CH, "chatbutton"); return v && (v.kind === "offer" || v.kind === "free") ? v.text : null; };
+        for (const paid of [true, false]) {
+            let offers = 0;
+            for (let seed = 1; seed <= 300; seed++) {
+                let x = seed * 7919;
+                const rnd = (n: number) => { x = (x * 1103515245 + 12345) % 2147483648; return Math.floor(x / 2147483648 * n); };
+                const over = { paid: vi.fn(() => paid) };
+                // A: 40 unread, summarised (paid, seen) or let go (free tap); the mark is the newest message (79). B: read to 79, never summarised.
+                const a = setup({ total: 80, ackN: 39, window: 5000 }, over);
+                if (paid) { await a.c.press(CH); await tick(); open(a.c); a.c.close(CH); } else void a.c.press(CH);
+                const b = setup({ total: 80, ackN: 79, window: 5000 }, over);
+                const both = (f: (t: typeof a) => void) => { f(a); f(b); };
+                for (let step = 0; step < 60; step++) {
+                    const k = rnd(6);
+                    if (k === 0) { const n = 1 + rnd(25); both(t => t.d.arrive(n)); }                       // unwatched: left unread
+                    else if (k === 1) both(t => { t.d.arrive(1); t.d.ackAll(); });                            // watched: read at once
+                    else if (k === 2) { const p = 79 + rnd(a.d.all.length - 79); both(t => { t.d.state.ackN = p; t.d.state.count = undefined; }); } // scrolled part of it
+                    else if (k === 3) both(t => t.d.ackAll());                                                  // back to the window: Discord reads all
+                    else if (k === 4) both(t => { t.c.onChannelSelect(OTHER); t.c.onChannelSelect(CH); });   // left and came back
+                    both(t => t.c.refresh(CH));
+                    expect(text(a.c), `paid=${paid} seed=${seed} step=${step}`).toBe(text(b.c));
+                    if (text(a.c) !== null) offers++;
+                }
             }
+            // The walks really reach offers (not a comparison of two empty screens).
+            expect(offers).toBeGreaterThan(3000);
         }
     });
 });
