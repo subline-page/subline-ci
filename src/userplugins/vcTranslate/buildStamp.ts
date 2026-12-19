@@ -17,4 +17,4 @@
 
 export const PLUGIN_VERSION = "0.2.17";
 
-export const BUILD_ID = "77a31f04c8859548";
+export const BUILD_ID = "a58de0a0790ea270";

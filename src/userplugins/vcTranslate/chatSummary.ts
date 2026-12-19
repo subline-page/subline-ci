@@ -249,11 +249,19 @@ export function mergeUnread(kept: Unread | null, live: Unread | null, loadedIds?
     // A kept state that is not whole (a count that is not a count, a split that does not add up) is dropped: Discord's counts again.
     if (kept !== null && !wholeUnread(kept)) kept = null;
     if (kept && live && kept.channelId !== live.channelId) kept = null;
-    const worth = kept !== null && kept.count >= SUMMARY_MIN_UNREAD;
+    // Worth keeping: 30 or more, or a part Discord read this visit (it rebuilds the total when Discord counts again).
+    const worth = kept !== null && (kept.count >= SUMMARY_MIN_UNREAD || (kept.split?.before ?? 0) > 0);
     if (live === null) {
         if (!worth) return null;
-        // Nothing unread while Discord's last read message did not move: they were deleted, not read (reading moves it).
-        if (typeof ackNow === "string" && ID_RE.test(ackNow) && ackNow === (kept!.split?.splitAck ?? kept!.ackId)) return null;
+        // Nothing unread while Discord's last read message did not move: the unread ones were deleted, not read
+        // (reading moves it). Only those go: the part Discord read before stays (a reconnect that reports 0 once
+        // keeps it too, and Discord's count after it adds up again: before + after).
+        if (typeof ackNow === "string" && ID_RE.test(ackNow) && ackNow === (kept!.split?.splitAck ?? kept!.ackId)) {
+            const k = kept!;
+            const read = k.split ? readPartNow(k.split.before, k.ackId, k.split.splitAck, loadedIds) : 0;
+            if (!k.split || read === 0) return null;
+            return { ...k, count: read, source: "kept", split: { ...k.split, before: read, after: 0 } };
+        }
         return { ...kept!, source: "kept" };
     }
     if (!worth) return live;
@@ -270,7 +278,8 @@ export function mergeUnread(kept: Unread | null, live: Unread | null, loadedIds?
     const base = k.split?.before ?? 0;
     const step = compareAcks(at, prevAck);
     let before: number;
-    if (step === 0) before = base;
+    // The same split point: the part read before, less any of it deleted since (exact only).
+    if (step === 0) before = readPartNow(base, k.ackId, at, loadedIds);
     else if (step > 0) before = base + readSince(prevAck, prevAfter, prevTop, at, live, loadedIds);
     // Discord moved back, still after kept's start: recount from the start, never more than before.
     else before = between(k.ackId, at, loadedIds) ?? Math.min(base, k.count);
@@ -325,6 +334,22 @@ function between(from: string | null, to: string, loadedIds?: () => readonly str
         return ids.filter(id => compareIds(id, from) > 0 && compareIds(id, to) <= 0).length;
     } catch {
         return null;
+    }
+}
+
+/**
+ * The part Discord read (`before`, from `from` up to `to`), less the ones
+ * deleted since: the loaded messages in that range when the window holds both
+ * ends (exact), never more than `before`; else `before` as it is.
+ */
+function readPartNow(before: number, from: string | null, to: string, loadedIds?: () => readonly string[]): number {
+    if (!loadedIds || from === null || before === 0) return before;
+    try {
+        const ids = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id));
+        if (!ids.some(id => compareIds(id, from) <= 0) || !ids.some(id => compareIds(id, to) >= 0)) return before;
+        return Math.min(before, ids.filter(id => compareIds(id, from) > 0 && compareIds(id, to) <= 0).length);
+    } catch {
+        return before;
     }
 }
 
