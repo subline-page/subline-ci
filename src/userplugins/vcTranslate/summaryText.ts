@@ -62,8 +62,10 @@ export function graphemes(s: string): string[] {
 export function charEnds(s: string): number[] | null {
     if (SIMPLE.test(s)) return null;
     const out: number[] = [];
-    let at = 0;
-    for (const g of graphemes(s)) out.push(at += g.length);
+    const seg = segmenterOf();
+    // The segments' own offsets: no array of strings is built (segmenting is the cost; see fitTexts).
+    if (seg) for (const x of seg.segment(s)) out.push(x.index + x.segment.length);
+    else { let at = 0; for (const c of s) out.push(at += c.length); }
     return out;
 }
 
@@ -106,10 +108,11 @@ export function flatText(s: string): string {
  * end stay (whole words where there are spaces, whole visible characters
  * always), MIDDLE_MARK between. Never longer than `max` (for `max` of 7 or
  * more), so shortening it again changes nothing. `ends`: charEnds(s), when
- * the caller has it.
+ * the caller has it. A text that already fits is returned unsegmented.
  */
-export function shortenMiddle(s: string, max: number, ends: readonly number[] | null = charEnds(s)): string {
+export function shortenMiddle(s: string, max: number, ends?: readonly number[] | null): string {
     if (s.length <= max) return s;
+    if (ends === undefined) ends = charEnds(s);
     const room = Math.max(2, max - MIDDLE_MARK.length);
     const h = boundaryAtOrBefore(ends, Math.ceil(room / 2));
     const t = boundaryAtOrAfter(ends, s.length - (room - h), s.length);
@@ -124,13 +127,24 @@ export function shortenMiddle(s: string, max: number, ends: readonly number[] | 
 
 /**
  * The texts, the longest shortened from the middle to one common length
- * (`fits` decides), or null when even `floor` units each do not fit. Each text
- * is segmented once.
+ * (`fits` decides), or null when even `floor` units each do not fit.
+ *
+ * COST. The relay runs this on a Worker, on bodies up to SUMMARY_MAX_BODY
+ * (262,144 bytes). Segmenting (Intl.Segmenter) is nearly all of the work, so
+ * a text is segmented at most once, and only when a cut reaches it. The
+ * binary search over the common length adds log2(longest) passes of plain
+ * slices. Linear in the total length: relay/test/summary-cpu.test.ts bounds
+ * the worst body.
  */
 export function fitTexts(texts: readonly string[], fits: (texts: string[]) => boolean, floor = SUMMARY_FIT_FLOOR): string[] | null {
     if (fits([...texts])) return [...texts];
-    const ends = texts.map(t => t.length > floor ? charEnds(t) : null);
-    const at = (l: number) => texts.map((t, i) => shortenMiddle(t, l, ends[i]));
+    const ends: (readonly number[] | null | undefined)[] = texts.map(() => undefined);
+    const cut = (t: string, i: number, l: number) => {
+        if (t.length <= l) return t;
+        if (ends[i] === undefined) ends[i] = charEnds(t);
+        return shortenMiddle(t, l, ends[i]);
+    };
+    const at = (l: number) => texts.map((t, i) => cut(t, i, l));
     if (!fits(at(floor))) return null;
     let lo = floor, hi = floor;
     for (const t of texts) if (t.length > hi) hi = t.length;

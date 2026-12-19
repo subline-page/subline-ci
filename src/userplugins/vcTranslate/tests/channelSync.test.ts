@@ -75,11 +75,22 @@ function deps(relay: ReturnType<typeof fakeRelay>, acct: string, extra: { candid
     };
 }
 
+/**
+ * Hashes in flight. crypto.subtle.digest is the one piece of real asynchronous
+ * work here (Node's thread pool); everything else is promises. A fixed number
+ * of turns was not enough on a loaded machine: the hash had not come back,
+ * the push had not happened, and a correct test failed (the full parallel run
+ * on Linux, 2026-12-19). settle() now also waits until no hash is in flight.
+ */
+let digests = 0;
+const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+
 /** Let the queued DataStore work, the hashes and the fake relay settle. */
 async function settle(ms = 0) {
     for (let i = 0; i < 30; i++) await Promise.resolve();
     if (ms > 0) await vi.advanceTimersByTimeAsync(ms);
-    for (let i = 0; i < 200; i++) await new Promise(r => setImmediate(r));
+    // Each turn drains every microtask, so a hash started by finished work is counted before the next look.
+    for (let i = 0; (i < 200 || digests > 0) && i < 200_000; i++) await new Promise(r => setImmediate(r));
 }
 
 /**
@@ -96,9 +107,15 @@ async function settleUntil(done: () => boolean, ms = 0) {
 beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(T0);
+    digests = 0;
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(async (...a: Parameters<SubtleCrypto["digest"]>) => {
+        digests++;
+        try { return await realDigest(...a); } finally { digests--; }
+    });
 });
 afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
 });
 
 describe("channels.ts: per account, with times", () => {

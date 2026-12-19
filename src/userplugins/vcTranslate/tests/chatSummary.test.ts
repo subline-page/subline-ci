@@ -9,6 +9,7 @@ import {
     SUMMARY_MIN_UNREAD, SUMMARY_PAGE, SUMMARY_SEND_BYTES, summaryBody, type SummaryDeps, type SummaryDiag, type Unread,
     MIDDLE_MARK, SUMMARY_SEND_CHARS, SUMMARY_SEND_TEXT, summaryCovers
 } from "../chatSummary";
+import { leastCpuMs } from "./cpu";
 import { type ChatSummary, fetchRelaySummary, FUNNEL_EVENTS, RELAY_SUMMARY_URL, summaryFrom } from "../engines/relay";
 import { sanitizeBeacon, sanitizeSummaryDiag, SUMMARY_DIAG_REASONS, SUMMARY_DIAG_SOURCES } from "../statusShape";
 import { FEATURE_IDS } from "../surfaces/features";
@@ -1142,10 +1143,11 @@ describe("WHAT THE MODEL READS (owner, 2026-12-18: never mark a message done tha
 
     it("S5 the pathological case (400 messages of 11-unit family emoji): all 400 are sent, each shortened to whole emoji (the floor counts UTF-16 units)", () => {
         const fam = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}";
-        const t0 = performance.now();
-        const b = summaryBody(Array.from({ length: 400 }, (_, i) => raw(i, { content: fam.repeat(4000) })), "en")!;
-        // The renderer must not stall: well under the 5 s test limit even on a loaded runner (about 0.3 s here).
-        expect(performance.now() - t0).toBeLessThan(4000);
+        const msgs = Array.from({ length: 400 }, (_, i) => raw(i, { content: fam.repeat(4000) }));
+        // The renderer must not stall: CPU, least of 2 (tests/cpu.ts), about 0.3 s here.
+        const { ms, out } = leastCpuMs(() => summaryBody(msgs, "en")!, 2);
+        expect(ms).toBeLessThan(4000);
+        const b = out;
         expect(b.total).toBe(400);
         expect(b.count).toBe(400);
         expect(textChars(b)).toBeLessThanOrEqual(SUMMARY_SEND_CHARS);
@@ -1607,5 +1609,30 @@ describe("THE 999+ BADGE (owner, 2026-12-18: a voice chat showed 999+; status.js
         let p: Unread | null = kept;
         for (let i = 0; i < 1000; i++) p = mergeUnread(p, { ...kept, ackId: id(59), count: 20 }, loaded);
         expect(p).toMatchObject({ ackId: id(39), count: 40 });
+    });
+});
+
+describe("compareIds: snowflakes compared as text, in the same order as numbers", () => {
+    // The fast path (2026-12-19: every refresh compares each loaded id with the
+    // read point; a BigInt per call was a third of a 72,000-refresh test) must
+    // order exactly as BigInt does, and anything not a plain decimal keeps the old way.
+    const old = (a: string, b: string) => {
+        try { const x = BigInt(a), y = BigInt(b); return x < y ? -1 : x > y ? 1 : 0; } catch { return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0); }
+    };
+    it("C1 50,000 random pairs (real snowflakes, short, equal, neighbours, leading zeros, junk): the same sign as before", () => {
+        let x = 17;
+        const rnd = (n: number) => { x = (x * 1103515245 + 12345) % 2147483648; return Math.floor(x / 2147483648 * n); };
+        const digits = (n: number) => Array.from({ length: n }, () => String(rnd(10))).join("");
+        const shapes = [
+            () => String(1 + rnd(9)) + digits(17 + rnd(3)),            // a snowflake, 18 to 20 digits
+            () => String(1 + rnd(9)) + digits(rnd(4)),                  // short
+            () => "0", () => "0" + digits(1 + rnd(5)),                  // zero, leading zeros
+            () => "", () => " 12", () => "0x1f", () => "12a", () => "-5", () => "1e3", () => "١٢"
+        ];
+        for (let i = 0; i < 50_000; i++) {
+            const a = shapes[rnd(shapes.length)]!();
+            const b = rnd(5) === 0 ? a : rnd(4) === 0 && /^\d+$/.test(a) && a !== "" ? String(BigInt(a) + BigInt(rnd(3) - 1)) : shapes[rnd(shapes.length)]!();
+            expect(Math.sign(compareIds(a, b)), JSON.stringify([a, b])).toBe(Math.sign(old(a, b)));
+        }
     });
 });

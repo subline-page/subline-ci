@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -18,28 +20,45 @@ import { isBuildId } from "../statusShape";
  * class this whole beacon exists to end. So staleness fails the suite.
  */
 
-const SCRIPT = fileURLToPath(new URL("../../../../scripts/stampBuild.mjs", import.meta.url));
+const REAL_SCRIPT = fileURLToPath(new URL("../../../../scripts/stampBuild.mjs", import.meta.url));
 const PACKAGE_JSON = fileURLToPath(new URL("../../../../package.json", import.meta.url));
+const PLUGIN = fileURLToPath(new URL("..", import.meta.url));
+
+/**
+ * THE PROBES GO INTO A COPY (2026-12-19). They used to be written into the
+ * real plugin folder, where every test that reads the plugin's sources
+ * (toast.test.ts, placeholder.test.ts, ...) could list a probe and then fail
+ * to open it once this file removed it: ENOENT in a parallel run. The copy has
+ * the generator, package.json and the plugin, laid out as in the repo.
+ */
+// The real path: the generator runs main() only when argv[1] is its own resolved path (macOS tmpdir is a symlink).
+const COPY = realpathSync(mkdtempSync(join(tmpdir(), "subline-stamp-")));
+mkdirSync(join(COPY, "scripts"));
+cpSync(REAL_SCRIPT, join(COPY, "scripts", "stampBuild.mjs"));
+cpSync(PACKAGE_JSON, join(COPY, "package.json"));
+cpSync(PLUGIN, join(COPY, "src", "userplugins", "vcTranslate"), { recursive: true, filter: src => !src.includes("node_modules") });
+const SCRIPT = join(COPY, "scripts", "stampBuild.mjs");
+const COPY_PLUGIN = join(COPY, "src", "userplugins", "vcTranslate");
 /** A source file that does not exist yet, used to prove the id tracks the sources. */
-const PROBE = fileURLToPath(new URL("../__stampProbe.ts", import.meta.url));
+const PROBE = join(COPY_PLUGIN, "__stampProbe.ts");
 /** The same, one directory down: the walker has to recurse or it under-covers the bundle. */
-const NESTED_PROBE = fileURLToPath(new URL("../engines/__stampProbe.ts", import.meta.url));
+const NESTED_PROBE = join(COPY_PLUGIN, "engines", "__stampProbe.ts");
 /** The same probe, but somewhere that is never shipped. Not collected: not `*.test.ts`. */
-const TEST_PROBE = fileURLToPath(new URL("./__stampProbe.ts", import.meta.url));
+const TEST_PROBE = join(COPY_PLUGIN, "tests", "__stampProbe.ts");
 
 const PROBES = [PROBE, NESTED_PROBE, TEST_PROBE];
 
-/** Runs the generator in check mode. Returns whether the stamp on disk is current. */
-function stampIsCurrent(): boolean {
+/** Runs the generator in check mode (in the copy, or on the real tree). Returns whether the stamp on disk is current. */
+function stampIsCurrent(script = SCRIPT): boolean {
     try {
-        execFileSync(process.execPath, [SCRIPT, "--check"], { stdio: "pipe" });
+        execFileSync(process.execPath, [script, "--check"], { stdio: "pipe" });
         return true;
     } catch {
         return false;
     }
 }
 
-/** What the generator WOULD stamp for the tree as it stands. Writes nothing. */
+/** What the generator WOULD stamp for the copy as it stands. Writes nothing. */
 function computedStamp(): string {
     return execFileSync(process.execPath, [SCRIPT, "--print"], { encoding: "utf8" }).trim();
 }
@@ -54,6 +73,7 @@ describe("the build stamp is generated, not hand-maintained", () => {
     it("is up to date with the sources it claims to describe", () => {
         // The loud half of "make staleness loud instead of silent". If this
         // fails, run `pnpm stamp` — the plugin changed and its identity did not.
+        expect(stampIsCurrent(REAL_SCRIPT)).toBe(true);
         expect(stampIsCurrent()).toBe(true);
     });
 

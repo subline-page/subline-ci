@@ -1,7 +1,9 @@
 # Uploads one released add-on zip to the Chrome Web Store and submits it for
-# review (scripts/cwsPublish.mjs, the same step patch-fix-publish.yml runs).
-# For a full release made with scripts/publish-release.sh, which has no store
-# step: dispatch with the version, nothing else to do by hand.
+# review (scripts/cwsPublish.mjs, the same step patch-fix-publish.yml and
+# release-publish.yml run after the feed). Dispatch it with the version after
+# a release from the owner's Mac (scripts/publish-release.sh has no store
+# step), or to retry a store step that failed. Nothing else is done by hand.
+# The CWS_* secrets are set in this repo (since 2026-12-11).
 # The zip comes from the public release subline-page/subline v<version>.
 # Never prints a secret; the run stays green, the RESULT line says what happened.
 name: store-upload

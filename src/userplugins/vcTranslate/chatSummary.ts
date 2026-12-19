@@ -129,8 +129,20 @@ export interface RawMessage {
     stickerItems?: unknown[];
 }
 
-/** A Discord id (snowflake) compared as the number it is. */
+/** Plain decimal without a leading zero: for two of these, numeric order is length, then text order. */
+const CANONICAL_ID = /^(?:0|[1-9]\d*)$/;
+
+/**
+ * A Discord id (snowflake) compared as the number it is. Hot: every refresh
+ * compares each loaded id (up to the 5,000 of a window) with the read point,
+ * so real snowflakes are compared as text (no BigInt per call; the same
+ * order, tests/chatSummary.test.ts "compareIds"); anything else goes the BigInt way.
+ */
 export function compareIds(a: string, b: string): number {
+    if (CANONICAL_ID.test(a) && CANONICAL_ID.test(b)) {
+        if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+        return a < b ? -1 : a > b ? 1 : 0;
+    }
     try {
         const x = BigInt(a), y = BigInt(b);
         return x < y ? -1 : x > y ? 1 : 0;

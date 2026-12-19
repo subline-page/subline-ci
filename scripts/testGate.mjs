@@ -20,6 +20,14 @@
  *
  * Usage:
  *   node scripts/testGate.mjs --old DIR --new DIR --vitest BIN [--main DIR --base-ref SHA] [--out FILE]
+ *   node scripts/testGate.mjs --release --dir DIR --vitest BIN [--out FILE]
+ *
+ * --release (ci/public/workflows/release-publish.yml, 2026-12-19): a release
+ * from main is GREEN or it does not go out. RELEASE_SUITES run once on DIR;
+ * a failing test's file runs again alone up to RETRIES times (a pass there is
+ * a timing flake, named in the result); a test still failing blocks. No "it
+ * failed before too": nothing is excused. A suite's own vitest
+ * (<suite>/node_modules/.bin/vitest) is used when it has one.
  * DIR: a checkout whose node_modules holds what the tests import. Prints one
  * line per finding; the JSON (--out) is { ok, pipeline, why, blocking, flaky,
  * excused, failingBefore, output }. Exit 0 when no test blocks, 1 when one
@@ -28,7 +36,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +47,28 @@ export const RETRIES = 3;
 export const SUITES = [
     { name: "plugin", cwd: "src/userplugins/vcTranslate", files: [] },
     { name: "patch", cwd: "installer", files: ["tests/checkPatches.test.ts", "tests/upstreamPatchFixes.test.ts"] }
+];
+
+/**
+ * The release suites. Left out of the installer's, by file, the tests whose
+ * inputs a CI checkout of the client code never has (the sparse checkout of
+ * the public runner: no design/, site/, docs/ beyond release notes, relay/
+ * beyond features.ts, .github/workflows): the website, the docs and the CI
+ * files are checked where they live, and none of them is in a release.
+ */
+export const RELEASE_INSTALLER_EXCLUDE = [
+    // The website (design/site/ and its deploy workflow): not in the checkout, not in a release.
+    "site", "siteAutodeploy", "siteDemo", "sitePages", "siteTry",
+    // The CI workflow files (ci/public/workflows/) and the relay's fixes.ts: the
+    // tooling that makes a release, checked on every dev run, not shipped.
+    "compat", "patchCheckWorkflow", "patchFix", "publicCiWorkflows", "releasePublish", "vencordWatch",
+    // docs/ (only release notes are in the checkout).
+    "release028Docs", "copy"
+].map(n => `**/tests/${n}.test.ts`);
+
+export const RELEASE_SUITES = [
+    { name: "plugin", cwd: "src/userplugins/vcTranslate", files: [], exclude: [] },
+    { name: "installer", cwd: "installer", files: [], exclude: RELEASE_INSTALLER_EXCLUDE }
 ];
 
 /** "installer/tests/x.test.ts" from an absolute path in any checkout. */
@@ -97,6 +127,58 @@ export function decideTests({ before, after, reruns = [] }) {
 
 /** Files of test names ("file > name"). */
 export const filesOf = names => [...new Set(names.map(n => n.split(" > ")[0].replace(/ \(did not load\)$/, "")))];
+
+/**
+ * The release decision, pure: every test that failed in the full run and did
+ * not pass in any rerun blocks; one that passed in a rerun is flaky.
+ */
+export function decideRelease({ report, reruns = [] }) {
+    const s = statuses(report);
+    if (s === null || s.size === 0) return { ok: false, why: "the tests did not run (no report)", failing: [], flaky: [] };
+    let failing = [...s].filter(([, v]) => v === "failed").map(([n]) => n);
+    const flaky = [];
+    for (const r of reruns) {
+        const t = statuses(r);
+        if (t === null) continue;
+        for (const n of failing) if (t.get(n) === "passed") flaky.push(n);
+        failing = failing.filter(n => t.get(n) !== "passed");
+    }
+    return { ok: failing.length === 0, why: "", failing: failing.sort(), flaky: flaky.sort() };
+}
+
+export async function runReleaseGate({ dir, vitest, suites = RELEASE_SUITES, retries = RETRIES, log = console.log }) {
+    const tmp = mkdtempSync(join(tmpdir(), "testgate-release-"));
+    const result = { ok: true, why: "", failing: [], flaky: [], counts: {}, output: "" };
+    for (const suite of suites) {
+        const cwd = join(dir, suite.cwd);
+        const own = join(cwd, "node_modules", ".bin", "vitest");
+        const bin = existsSync(own) ? own : vitest;
+        const excl = suite.exclude.flatMap(f => ["--exclude", f]);
+        const first = runVitest(bin, cwd, suite.files, join(tmp, `${suite.name}.json`), excl);
+        let d = decideRelease({ report: first.report });
+        const all = statuses(first.report);
+        result.counts[suite.name] = all ? { tests: all.size, failed: d.failing.length } : null;
+        if (d.why) { result.ok = false; result.why ||= `${suite.name} tests: ${d.why}`; result.output += first.log.slice(-4000); continue; }
+        const reruns = [];
+        for (let i = 1; i <= retries && d.failing.length; i++) {
+            log(`${suite.name}: ${d.failing.length} test(s) failed; run ${i} of ${retries} again, one file at a time`);
+            const files = filesOf(d.failing).map(f => f.startsWith(`${suite.cwd}/`) ? f.slice(suite.cwd.length + 1) : f);
+            reruns.push(runVitest(bin, cwd, files, join(tmp, `${suite.name}-again-${i}.json`), ["--no-file-parallelism"]).report);
+            d = decideRelease({ report: first.report, reruns });
+        }
+        result.flaky.push(...d.flaky.map(t => `${suite.name}: ${t}`));
+        if (d.failing.length) {
+            result.ok = false;
+            result.failing.push(...d.failing.map(t => `${suite.name}: ${t}`));
+            result.output += failureMessages(reruns.at(-1) ?? first.report, d.failing) + "\n";
+        }
+    }
+    for (const t of result.flaky) log(`flaky (failed in the full run, passed alone): ${t}`);
+    for (const t of result.failing) log(`FAILS: ${t}`);
+    log(result.ok ? `Every test passed (${Object.entries(result.counts).map(([k, v]) => `${k} ${v?.tests ?? "?"}`).join(", ")}).` : `Not green: ${result.why || `${result.failing.length} test(s) fail`}.`);
+    result.output = result.output.slice(-12000);
+    return result;
+}
 
 function runVitest(vitest, cwd, files, out, extra = []) {
     const r = spawnSync(vitest, ["run", ...files, "--reporter=default", "--reporter=json", `--outputFile.json=${out}`, ...extra], {
@@ -162,6 +244,12 @@ export async function runGate({ oldDir, newDir, vitest, mainDir = null, baseRef 
 
 async function main(argv) {
     const arg = name => { const i = argv.indexOf(name); return i === -1 ? null : argv[i + 1]; };
+    if (argv.includes("--release")) {
+        if (!arg("--dir") || !arg("--vitest")) { console.error("usage: testGate.mjs --release --dir DIR --vitest BIN [--out FILE]"); return 2; }
+        const r = await runReleaseGate({ dir: resolve(arg("--dir")), vitest: resolve(arg("--vitest")) });
+        if (arg("--out")) writeFileSync(arg("--out"), JSON.stringify(r, null, 2) + "\n");
+        return r.ok ? 0 : 1;
+    }
     if (!arg("--old") || !arg("--new") || !arg("--vitest")) { console.error("usage: testGate.mjs --old DIR --new DIR --vitest BIN [--main DIR --base-ref SHA] [--out FILE]"); return 2; }
     const r = await runGate({
         oldDir: resolve(arg("--old")), newDir: resolve(arg("--new")), vitest: resolve(arg("--vitest")),

@@ -351,7 +351,9 @@ describe("the ended panel, once per period (decision 12)", () => {
             const endsAt = Date.now() + endsIn;
             const btn = await mountedSpark(endsIn);
             try {
-                await vi.advanceTimersByTimeAsync(endsIn - 1_000);
+                // The button's timers (the minute redraw, the end steps) are plain timers: the days before the
+                // end step synchronously (43,200 minute timers for a promo took 2-16 s async), the last second async.
+                vi.advanceTimersByTime(endsIn - 1_000);
                 const before = btn.redraws.length;
                 await vi.advanceTimersByTimeAsync(1_000 + 200);
                 const atEnd = btn.redraws.slice(before).filter(t => t >= endsAt && t <= endsAt + 200);
@@ -360,7 +362,7 @@ describe("the ended panel, once per period (decision 12)", () => {
             } finally {
                 btn.unmount();
             }
-        // A promo steps through 30 days of minute timers: about 3 s alone, longer when every file runs at once.
+        // About 0.4 s alone (2026-12-19); 30 s is headroom for a loaded machine, a hang still fails.
         }, 30_000);
     }
 

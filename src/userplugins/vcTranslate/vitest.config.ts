@@ -18,7 +18,16 @@ export default defineConfig({
         include: ["tests/**/*.test.ts"],
         environment: "node",
         // Every test also checks that no toast went out in the wrong shape.
-        setupFiles: ["tests/toastGuard.setup.ts"]
+        setupFiles: ["tests/toastGuard.setup.ts"],
+        // A RELEASE NEVER GOES RED ON MACHINE LOAD (2026-12-19). The 0.2.17
+        // release run failed one test at the 5 s default with a correct result:
+        // T5 took 2.3 s alone and 7.8 s in the full parallel run (up to 7x on
+        // this Mac, where workers land on efficiency cores). 30 s, as in
+        // installer/ and relay/; a real hang still fails. Slow tests were made
+        // faster too: none takes more than about 3.5 s alone (an explicit
+        // timeout says so where one does).
+        testTimeout: 30_000,
+        hookTimeout: 30_000
     },
     // Vitest 4 transforms with oxc. On an older vitest (esbuild) this key is
     // ignored and JSX fails to resolve "react/jsx-runtime"; the equivalent

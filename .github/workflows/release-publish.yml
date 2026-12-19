@@ -1,0 +1,601 @@
+# A RELEASE FROM MAIN WHOSE APP DOES NOT CHANGE (owner decision 2026-12-19).
+# Dispatched with a dev-repo commit on main (input ref). Nothing runs on the
+# owner's Mac: the new mod and the new browser add-on go out through the feed,
+# the GitHub release and the Chrome Web Store; the disk images and the Windows
+# installer of the live release are carried as they are, exactly as a machine
+# patch fix goes out (scripts/publish-hotfix.sh). A release that changes the
+# app stops here: it needs the signed build on the owner's Mac
+# (docs/RELEASING.md).
+#
+# TWO JOBS. "check" holds nothing: the checks 1 to 8 below, the longest part
+# (the desktop first-start run takes about 15 minutes, in parallel with the
+# build and the tests). "publish" takes the publish lock
+# (scripts/publishLock.mjs: one publish at a time with patch-fix-publish.yml,
+# none dropped, no concurrency group) after its rebuild for the patch check,
+# and holds it only for the recheck, the patch check, the publish and the
+# store. So A RELEASE NEVER HOLDS BACK AN AUTOFIX: a machine patch fix that
+# arrives while a release is checked publishes at once. Under the lock the
+# publish job checks again what is live (9: the release the check built on is
+# still live and the latest; an autofix that went out meanwhile stops this run:
+# bump the version and dispatch again) and runs the patch check again on
+# Discord's bundles of now (10: a Discord build that shipped during the checks).
+#
+# EVERY CHECK BEFORE THE FIRST PUBLIC CHANGE (half a release is impossible):
+#   1. the ref: a commit on main, its stamp current, its version strictly
+#      higher than the live feed's, the live release the latest one, the
+#      release notes docs/release-notes/v<version>.md there
+#      (scripts/releasePublish.mjs preflight). The same build live already:
+#      "already published"; the run then only finishes what a cut-off run
+#      left: the dev tag, the Chrome Web Store (if it is behind), the patch check.
+#   2. the app: nothing that goes into the disk images or the Windows
+#      installer changed since the commit the carried app was built from (the
+#      dev tag v<feed app.version>), and the plugin asks for no newer app
+#      (scripts/releasePublish.mjs app-inputs). The carried app installs its
+#      older mod; the helper's first run takes the feed's (tests/helper.test.ts).
+#   3. the build at the ref: the mod, its feed file (modRelease.mjs), the
+#      add-on zip (buildWeb.mjs), the notes.
+#   4. the typecheck, and the plugin and installer test suites GREEN
+#      (scripts/testGate.mjs --release: a failing file runs again alone, up to
+#      3 times; still failing blocks). The relay suite never runs here: relay/
+#      never reaches this public runner (the moat); it gates relay deploys.
+#   5. every shipped patch on Discord's live Stable, PTB and Canary (Stable
+#      must pass; PTB or Canary failing is a warning, installer/scripts/patchGate.mjs).
+#   6. real Discord STARTS with the exact add-on zip that ships, Subline runs
+#      and translates through the real relay, on Stable, PTB and Canary
+#      (scripts/bootCheck.mjs --translate --require-relay). A FAIL, or "could
+#      not tell" twice (the relay or Discord down), stops it.
+#   7. the release gate: feed version = add-on version = build id.
+#   8. DESKTOP: the same gate as a release from the owner's Mac
+#      (scripts/releaseGateFirstStart.mjs): a real Discord update on macOS AND
+#      Windows, Stable, with Subline in the new Discord's first start and the
+#      guard's repair, for exactly the ref's installer/ and src/ trees. Without
+#      a passing run this run starts discord-update-first-start.yml for the
+#      ref at step 2 and waits for its verdict here (at most 60 minutes).
+#      The newest verdict for these trees decides. Missing, red, "could not
+#      tell" or for other trees: stop.
+#   9. (job publish, under the lock) the live release is still the one the
+#      check built on (scripts/releasePublish.mjs recheck).
+#  10. (job publish) every shipped patch again, on Discord's bundles of now.
+# THEN: scripts/publish-hotfix.sh (the plugin source to vctranslate, the
+# release on subline-page/subline with the carried app files and SHA256SUMS,
+# the dev tag), then the Chrome Web Store (scripts/cwsPublish.mjs --ensure,
+# after the feed, so a store problem never holds the feed back), then the
+# patch check.
+#
+# Cut off part-way (the network, a timeout): dispatch again with the same ref.
+# Every check runs again; publish-hotfix keeps what is out and does the rest;
+# once the release is out, the run finishes the store and the patch check.
+#
+# Always green (job continue-on-error; GitHub mails every red run). The last
+# step prints ONE line "RESULT: ..." that says what happened. Secrets reach
+# only the steps that need them, never a command line. Inputs are never
+# pasted into a script (env only).
+
+name: Release publish
+run-name: "Release publish (${{ inputs.ref }}${{ inputs.dry_run && ', dry run' || '' }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "The dev-repo commit on main to release (7 to 40 hex characters)."
+        type: string
+        required: true
+      version:
+        description: "Optional: the version that commit must be (a typo guard), e.g. 0.2.17."
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Every check and the build; publish prints what it would do and does nothing."
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # The code lives in the private dev repo; this public repo only runs it.
+  DEV_REPO: surfer05/subline-dev
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  # The installer's dev dependencies are for its tests; no Electron binary is needed.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+  FEED_URL: https://github.com/subline-page/subline/releases/latest/download/subline-release.json
+  STORE_ID: eenbmffpbhjoadmigpnhidcoafmcncaa
+
+jobs:
+  check:
+    name: Check everything (holds no lock)
+    runs-on: ubuntu-24.04
+    # Always green: GitHub mails the owner every red run (owner decision
+    # 2026-12-05). A failed step still shows red in the run and its summary.
+    continue-on-error: true
+    # The build, the tests, the boot check, and the desktop first-start run
+    # (14 to 16 minutes, in parallel; its wait is at most 60 minutes).
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # Starts discord-update-first-start.yml in this repo and reads its runs.
+      actions: write
+    env:
+      REF: ${{ inputs.ref }}
+      WANT_VERSION: ${{ inputs.version }}
+      DRY: ${{ inputs.dry_run }}
+    outputs:
+      kind: ${{ steps.pre.outputs.kind }}
+      sha: ${{ steps.pre.outputs.sha }}
+      version: ${{ steps.pre.outputs.version }}
+      build: ${{ steps.pre.outputs.build }}
+      base: ${{ steps.pre.outputs.base }}
+      app_version: ${{ steps.pre.outputs.app_version }}
+      # "true" only when every check passed and the files are handed over.
+      ready: ${{ steps.files.outcome == 'success' && 'true' || '' }}
+      flaky: ${{ steps.tests.outputs.flaky }}
+      warnings: ${{ steps.patches.outputs.warnings }}
+      why: ${{ steps.pre.outputs.why || steps.app.outputs.why || steps.first_start_start.outputs.why || steps.tools.outputs.why || steps.build.outputs.why || steps.tests.outputs.why || steps.patches.outputs.why || steps.boot.outputs.why || steps.release_gate.outputs.why || steps.first_start.outputs.why || (steps.first_start.outcome == 'success' && steps.files.outcome != 'success' && 'The checked files could not be handed to the publish job. Nothing was published; dispatch again.') || '' }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Work folders
+        # REL: the ref's code (a worktree); FILES: the release's files. The runner context is not readable in a job's env.
+        run: |
+          echo "REL=$RUNNER_TEMP/rel" >> "$GITHUB_ENV"
+          echo "FILES=$RUNNER_TEMP/draft" >> "$GITHUB_ENV"
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      # Each check may fail without failing the run (continue-on-error) and
+      # writes its reason to "why". Every later step names the outcomes it
+      # needs, so nothing public runs after a failed check.
+      - name: "1. The ref, the live release, the version (nothing is built yet)"
+        id: pre
+        continue-on-error: true
+        env:
+          # Reads the public releases of subline-page/subline only.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p gate
+          why() { echo "why=$(printf '%s' "$1" | tr '\n\r' '  ' | cut -c1-400)" >> "$GITHUB_OUTPUT"; exit 1; }
+          printf '%s' "$REF" | grep -Eq '^[0-9a-f]{7,40}$' || why "Not a commit id: give the dev-repo commit on main (7 to 40 hex characters)."
+          [ -z "$WANT_VERSION" ] || printf '%s' "$WANT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || why "Not a version: give X.Y.Z (or nothing)."
+          sha=$(git rev-parse --verify -q "$REF^{commit}") || why "The commit $REF is not in the dev repo."
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git worktree add --quiet --detach "$REL" "$sha"
+          # The worktree keeps the sparse patterns: relay/ (the moat) never reaches this runner.
+          [ "$(cd "$REL" && find relay -type f)" = relay/src/features.ts ] || why "The ref's work tree is not sparse (relay/ must never be on this runner). Nothing was built."
+          curl --silent --show-error --fail --location --max-time 30 --retry 3 -o gate/feed.json "$FEED_URL" || why "The live feed could not be read (network). Nothing was published; dispatch again."
+          latest=$(gh release view -R subline-page/subline --json tagName --jq .tagName) || why "The latest release of subline-page/subline could not be read (network). Nothing was published; dispatch again."
+          args=(); [ -n "$WANT_VERSION" ] && args=(--version "$WANT_VERSION")
+          set +e
+          node scripts/releasePublish.mjs preflight --repo . --rel "$REL" --ref "$sha" --feed gate/feed.json --latest "$latest" "${args[@]}" --out gate/preflight.json
+          code=$?
+          set -e
+          # Only well-formed values reach GITHUB_OUTPUT (one line each, no injection).
+          get() { node -e 'try { const v = require("./gate/preflight.json")[process.argv[1]]; console.log(String(v ?? "").replace(/[\r\n]/g, " ")) } catch { console.log("") }' "$1"; }
+          v=$(get version); for x in "$v" "$(get base)" "$(get appVersion)"; do [ -z "$x" ] || printf '%s' "$x" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || why "The preflight returned a malformed version ($x)."; done
+          b=$(get build); [ -z "$b" ] || printf '%s' "$b" | grep -Eq '^[0-9a-f]{16}$' || why "The preflight returned a malformed build id."
+          { echo "kind=$(get kind | tr -cd 'a-z')"; echo "version=$v"; echo "build=$b"; echo "base=$(get base)"; echo "app_version=$(get appVersion)"; } >> "$GITHUB_OUTPUT"
+          [ "$code" = 0 ] || why "$(get why || echo 'The preflight check failed.')"
+
+      - name: "2. Nothing the app is built from changed (the app files are carried)"
+        id: app
+        if: steps.pre.outcome == 'success' && steps.pre.outputs.kind == 'go'
+        continue-on-error: true
+        env:
+          SHA: ${{ steps.pre.outputs.sha }}
+        run: |
+          set +e
+          node scripts/releasePublish.mjs app-inputs --repo . --ref "$SHA" --feed gate/feed.json --out gate/app.json
+          code=$?
+          set -e
+          [ "$code" = 0 ] || { echo "why=$(node -p 'require("./gate/app.json").why.replace(/[\r\n]/g, " ")' 2>/dev/null || echo 'The app check failed.')" >> "$GITHUB_OUTPUT"; exit 1; }
+
+      - name: "8a. Desktop first start: a passing run for these trees, or start one now"
+        id: first_start_start
+        if: steps.app.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FIRST_START_REPO: ${{ github.repository }}
+          SHA: ${{ steps.pre.outputs.sha }}
+        run: |
+          if node scripts/releaseGateFirstStart.mjs --ref "$SHA"; then echo "have=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # Two minutes early: the runner's clock may run ahead of GitHub's.
+          since=$(node -e 'console.log(new Date(Date.now() - 120000).toISOString().replace(/\.\d+Z$/, "Z"))')
+          gh workflow run discord-update-first-start.yml -f code_ref="$SHA" -f channel=stable -f oses='["mac","win"]' -f strict=false \
+            || { echo "why=discord-update-first-start.yml could not be started. Nothing was published; dispatch again." >> "$GITHUB_OUTPUT"; exit 1; }
+          { echo "have=false"; echo "since=$since"; } >> "$GITHUB_OUTPUT"
+          echo "Started discord-update-first-start.yml for $SHA (Stable, macOS and Windows); its verdict is read before the publish."
+
+      - name: Tools for the build, the tests and real Discord
+        id: tools
+        if: steps.first_start_start.outcome == 'success'
+        continue-on-error: true
+        run: |
+          why() { echo "why=$1" >> "$GITHUB_OUTPUT"; exit 1; }
+          (cd "$REL" && npm install --no-save --no-package-lock --ignore-scripts --legacy-peer-deps typescript@5.9.3 vitest@4.1.10 >/dev/null) || why "npm could not install the test tools (network). Nothing was published; dispatch again."
+          (cd "$REL/installer" && npx --yes pnpm@9.15.9 install --frozen-lockfile >/dev/null) || why "pnpm could not install the installer's dependencies (network). Nothing was published; dispatch again."
+          B="$RUNNER_TEMP/boot"; mkdir -p "$B"
+          cp scripts/bootCheck.mjs "$B/"
+          (cd "$B" && npm init -y >/dev/null && npm install --no-save --no-package-lock puppeteer@24.10.0 >/dev/null) || why "npm could not install puppeteer for the boot check (network). Nothing was published; dispatch again."
+
+      - name: "3. Build the release at the ref (mod, feed file, add-on zip, notes)"
+        id: build
+        if: steps.tools.outcome == 'success'
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.pre.outputs.version }}
+        run: |
+          why() { echo "why=$1" >> "$GITHUB_OUTPUT"; exit 1; }
+          cd "$REL"
+          mkdir -p "$FILES"
+          node installer/scripts/buildMod.mjs > build-mod.log 2>&1 || { tail -n 30 build-mod.log; why "The mod did not build at the ref."; }
+          node installer/scripts/modRelease.mjs --out "$FILES" || why "modRelease.mjs refused the build."
+          (cd installer && node scripts/buildWeb.mjs > ../build-web.log 2>&1) || { tail -n 30 build-web.log; why "The add-on did not build at the ref."; }
+          cp "installer/build/web/subline-chromium-$VERSION.zip" "$FILES/" || why "No add-on zip subline-chromium-$VERSION.zip: a release goes out everywhere or not at all."
+          cp "docs/release-notes/v$VERSION.md" "$FILES/notes.md" || why "No release notes docs/release-notes/v$VERSION.md."
+          ls -l "$FILES"
+
+      - name: "4. Typecheck and the test suites (green, or it does not go out)"
+        id: tests
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          why() { echo "why=$1" >> "$GITHUB_OUTPUT"; exit 1; }
+          (cd "$REL/installer" && npx tsc --noEmit && npx tsc -p tsconfig.renderer.json) || why "The installer does not typecheck at the ref."
+          set +e
+          node scripts/testGate.mjs --release --dir "$REL" --vitest "$REL/node_modules/.bin/vitest" --out gate/tests.json
+          code=$?
+          set -e
+          echo "flaky=$(node -p 'require("./gate/tests.json").flaky.length' 2>/dev/null || echo 0)" >> "$GITHUB_OUTPUT"
+          [ "$code" = 0 ] || why "Tests fail at the ref: $(node -p 'const r=require("./gate/tests.json");(r.why||r.failing.slice(0,3).join("; ")).replace(/[\r\n]/g, " ").slice(0,400)' 2>/dev/null || echo 'see the log')"
+
+      - name: "5. Every shipped patch on Discord's live Stable, PTB and Canary"
+        id: patches
+        if: steps.tests.outcome == 'success'
+        continue-on-error: true
+        run: |
+          results="["
+          for ch in stable ptb canary; do
+            set +e
+            node --max-old-space-size=4096 "$REL/scripts/checkPatches.mjs" --vencord "$REL/installer/build/vencord" --channel "$ch" --json > "gate/patches-$ch.json"
+            code=$?
+            set -e
+            results="$results{\"channel\":\"$ch\",\"code\":$code},"
+          done
+          results="${results%,}]"
+          node -e '
+            import("./installer/scripts/patchGate.mjs").then(({ patchGate }) => {
+              const g = patchGate(JSON.parse(process.argv[1]));
+              const fs = require("fs"), out = process.env.GITHUB_OUTPUT;
+              for (const w of g.warnings) console.log("::warning::" + w);
+              fs.appendFileSync(out, "warnings=" + g.warnings.join(" ").replace(/\n/g, " ") + "\n");
+              if (g.block) { fs.appendFileSync(out, "why=" + g.blockReason + "\n"); process.exit(1); }
+            });' "$results"
+
+      - name: "6. Real Discord starts with the add-on that ships, and translates (Stable, PTB, Canary)"
+        id: boot
+        if: steps.patches.outcome == 'success'
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.pre.outputs.version }}
+          # The real relay round trip (bootCheck.mjs THE REAL RELAY): the CI install linked to the CI Discord account.
+          SUBLINE_CI_INSTALL: ${{ secrets.SUBLINE_CI_INSTALL }}
+          SUBLINE_CI_CODE: ${{ secrets.SUBLINE_CI_CODE }}
+        run: |
+          why() { echo "why=$1" >> "$GITHUB_OUTPUT"; exit 1; }
+          [ -n "$SUBLINE_CI_INSTALL" ] && [ -n "$SUBLINE_CI_CODE" ] || why "The secrets SUBLINE_CI_INSTALL and SUBLINE_CI_CODE are not set: the boot check cannot prove translation through the real relay."
+          A="$RUNNER_TEMP/addon"; mkdir -p "$A" gate/boot
+          (cd "$A" && unzip -q "$FILES/subline-chromium-$VERSION.zip") || why "The add-on zip did not unpack."
+          bad=""; unsure=""
+          for ch in stable ptb canary; do
+            for try in 1 2; do
+              set +e
+              (cd "$RUNNER_TEMP/boot" && node bootCheck.mjs --addon "$A" --channel "$ch" --label candidate --translate --require-relay --json "$GITHUB_WORKSPACE/gate/boot/boot-$ch.json")
+              code=$?
+              set -e
+              [ "$code" = 2 ] || break   # inconclusive: one more try
+            done
+            if [ "$code" = 1 ]; then bad="$bad $ch"; elif [ "$code" != 0 ]; then unsure="$unsure $ch"; fi
+          done
+          [ -z "$bad" ] || why "Discord does not start or translate with this add-on on:$bad."
+          [ -z "$unsure" ] || why "The boot check could not tell on:$unsure (twice: the relay or Discord may be down). Nothing was published; dispatch again later."
+
+      - name: "7. Release gate (feed version = add-on version = build id)"
+        id: release_gate
+        if: steps.boot.outcome == 'success'
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.pre.outputs.version }}
+          BUILD: ${{ steps.pre.outputs.build }}
+        run: |
+          out=$(node scripts/compat.mjs release-gate --feed "$FILES/subline-release.json" --zip "$FILES/subline-chromium-$VERSION.zip" --version "$VERSION" --build "$BUILD" 2>&1) \
+            || { echo "$out"; echo "why=$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)" >> "$GITHUB_OUTPUT"; exit 1; }
+          echo "$out"
+
+      - name: "8. Desktop first start: Subline in the first start after a real Discord update (macOS, Windows)"
+        id: first_start
+        if: steps.release_gate.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FIRST_START_REPO: ${{ github.repository }}
+          SHA: ${{ steps.pre.outputs.sha }}
+          HAVE: ${{ steps.first_start_start.outputs.have }}
+          SINCE: ${{ steps.first_start_start.outputs.since }}
+        run: |
+          why() { echo "why=$1" >> "$GITHUB_OUTPUT"; exit 1; }
+          if [ "$HAVE" != true ]; then
+            # Wait for the run step 8a started: its title names the exact full sha. A real run takes 14 to 16
+            # minutes; at most 60 minutes. The newest such run must have completed.
+            deadline=$(node -e 'console.log(Math.floor(Date.parse(process.argv[1]) / 1000) + 60 * 60)' "$SINCE")
+            while :; do
+              j=$(gh run list --workflow discord-update-first-start.yml --limit 40 --json databaseId,displayTitle,status,createdAt 2>/dev/null || echo '[]')
+              state=$(printf '%s' "$j" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const r=JSON.parse(d).filter(x=>x.displayTitle===`first start stable ${process.env.SHA}`&&x.createdAt>=process.env.SINCE).sort((a,b)=>a.createdAt<b.createdAt?1:-1)[0];console.log(r?`${r.databaseId} ${r.status}`:"none")})')
+              case "$state" in *" completed") echo "first start run ${state% *} completed"; break;; esac
+              [ "$(date +%s)" -lt "$deadline" ] || why "The desktop first-start run for $SHA did not finish within 60 minutes (state: $state): could not tell. Nothing was published; dispatch again."
+              sleep 60
+            done
+          fi
+          out=$(node scripts/releaseGateFirstStart.mjs --ref "$SHA" 2>&1) || { echo "$out"; why "$(printf '%s' "$out" | grep 'first-start gate' | tail -n 1 | tr '\n' ' ' | cut -c1-400)"; }
+          echo "$out"
+
+      - name: Hand the checked files to the publish job
+        id: files
+        if: steps.first_start.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files
+          path: ${{ env.FILES }}
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    name: Publish (holds the publish lock only for this part)
+    needs: check
+    # Always: the RESULT line is printed here, whatever the check job did.
+    if: always()
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    # The rebuild for the patch check (no lock), then under the lock (at most
+    # 90 minutes of waiting behind an autofix): the recheck, the patch check,
+    # the publish, the store.
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      # Starts patch-check.yml in this repo, and reads its runs (the lock).
+      actions: write
+    env:
+      REF: ${{ inputs.ref }}
+      DRY: ${{ inputs.dry_run }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Work folders
+        # REL: the ref's code (a worktree); FILES: the release's files. The runner context is not readable in a job's env.
+        run: |
+          echo "REL=$RUNNER_TEMP/rel" >> "$GITHUB_ENV"
+          echo "FILES=$RUNNER_TEMP/draft" >> "$GITHUB_ENV"
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: The checked files
+        id: get
+        if: needs.check.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: ${{ env.FILES }}
+
+      # Before the lock: the rebuild for the patch check holds no one back.
+      - name: The ref's code, and its mod's Vencord rebuilt for the patch check
+        id: rebuild
+        if: steps.get.outcome == 'success'
+        continue-on-error: true
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          why() { echo "why=$1" >> "$GITHUB_OUTPUT"; exit 1; }
+          git worktree add --quiet --detach "$REL" "$SHA" || why "The commit $SHA could not be checked out. Nothing was published; dispatch again."
+          [ "$(cd "$REL" && find relay -type f)" = relay/src/features.ts ] || why "The ref's work tree is not sparse (relay/ must never be on this runner). Nothing was published."
+          (cd "$REL/installer" && npx --yes pnpm@9.15.9 install --frozen-lockfile >/dev/null) || why "pnpm could not install the installer's dependencies (network). Nothing was published; dispatch again."
+          (cd "$REL" && node installer/scripts/buildMod.mjs > build-mod.log 2>&1) || { tail -n 30 "$REL/build-mod.log"; why "The mod did not build again at the ref. Nothing was published; dispatch again."; }
+          mkdir -p gate
+
+      - name: One publish at a time (waits for earlier publish runs)
+        id: lock
+        # A dry run publishes nothing: it never takes the lock (it never delays an autofix).
+        if: inputs.dry_run != true && (steps.rebuild.outcome == 'success' || needs.check.outputs.kind == 'already')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          node scripts/publishLock.mjs --max-minutes 90 2>&1 | tee lock.log || { echo "why=$(grep '^lock: STOP:' lock.log | tail -n 1 | sed 's/^lock: STOP: //' | cut -c1-400)" >> "$GITHUB_OUTPUT"; exit 1; }
+
+      - name: Already published (finish what a cut-off run left)
+        id: already
+        if: (steps.lock.outcome == 'success' || (inputs.dry_run && steps.lock.outcome == 'skipped')) && needs.check.outputs.kind == 'already'
+        continue-on-error: true
+        env:
+          PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          tag="v$VERSION"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            [ "$(git rev-parse "$tag^{commit}")" = "$SHA" ] || echo "::warning::The dev tag $tag is on another commit than $SHA."
+            echo "note=" >> "$GITHUB_OUTPUT"
+          elif [ "$DRY" = true ]; then
+            echo "note= The dev tag $tag is missing (a dry run adds nothing)." >> "$GITHUB_OUTPUT"
+          else
+            # A run cut off after the release: the dev tag was missing.
+            git -c user.name=Subline -c user.email=180828089+subline-page@users.noreply.github.com tag -a "$tag" -m "Subline $VERSION, release from main" "$SHA"
+            auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+            echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet "https://github.com/$DEV_REPO.git" "refs/tags/$tag"
+            echo "note= The missing dev tag $tag was added." >> "$GITHUB_OUTPUT"
+          fi
+          # The store step below needs the zip: the one on the live release (the same bytes the feed names).
+          mkdir -p "$FILES"
+          curl -sSfL --retry 3 -o "$FILES/subline-chromium-$VERSION.zip" "https://github.com/subline-page/subline/releases/download/$tag/subline-chromium-$VERSION.zip"
+          unzip -p "$FILES/subline-chromium-$VERSION.zip" manifest.json | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const v=JSON.parse(d).version;if(v!==process.env.VERSION){console.error("the zip is version "+v);process.exit(1)}})'
+
+      - name: "9. Still the live release the check built on (an autofix may have gone out)"
+        id: recheck
+        if: steps.rebuild.outcome == 'success' && (steps.lock.outcome == 'success' || (inputs.dry_run && steps.lock.outcome == 'skipped'))
+        continue-on-error: true
+        env:
+          # Reads the public releases of subline-page/subline only.
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          BUILD: ${{ needs.check.outputs.build }}
+          BASE: ${{ needs.check.outputs.base }}
+        run: |
+          mkdir -p gate
+          why() { echo "why=$(printf '%s' "$1" | tr '\n\r' '  ' | cut -c1-400)" >> "$GITHUB_OUTPUT"; exit 1; }
+          curl --silent --show-error --fail --location --max-time 30 --retry 3 -o gate/feed.json "$FEED_URL" || why "The live feed could not be read just before the publish (network). Nothing was published; dispatch again."
+          latest=$(gh release view -R subline-page/subline --json tagName --jq .tagName) || why "The latest release could not be read just before the publish (network). Nothing was published; dispatch again."
+          set +e
+          node scripts/releasePublish.mjs recheck --feed gate/feed.json --latest "$latest" --version "$VERSION" --build "$BUILD" --base "$BASE" --out gate/recheck.json
+          code=$?
+          set -e
+          [ "$code" = 0 ] || why "$(node -p 'require("./gate/recheck.json").why' 2>/dev/null || echo 'The live release could not be checked again. Nothing was published; dispatch again.')"
+
+      - name: "10. Every shipped patch again, on Discord's bundles of now (a build may have shipped during the checks)"
+        id: patches_again
+        if: steps.recheck.outcome == 'success'
+        continue-on-error: true
+        run: |
+          results="["
+          for ch in stable ptb canary; do
+            set +e
+            node --max-old-space-size=4096 "$REL/scripts/checkPatches.mjs" --vencord "$REL/installer/build/vencord" --channel "$ch" --json > "gate/patches-$ch.json"
+            code=$?
+            set -e
+            results="$results{\"channel\":\"$ch\",\"code\":$code},"
+          done
+          results="${results%,}]"
+          node -e '
+            import("./installer/scripts/patchGate.mjs").then(({ patchGate }) => {
+              const g = patchGate(JSON.parse(process.argv[1]));
+              const fs = require("fs"), out = process.env.GITHUB_OUTPUT;
+              for (const w of g.warnings) console.log("::warning::" + w);
+              fs.appendFileSync(out, "warnings=" + g.warnings.join(" ").replace(/\n/g, " ") + "\n");
+              if (g.block) { fs.appendFileSync(out, "why=" + g.blockReason + "\n"); process.exit(1); }
+            });' "$results"
+
+      # ---- The first public change is below. Every check above passed. ----
+      - name: Publish (plugin source, release with the carried app files, dev tag)
+        id: publish
+        if: steps.patches_again.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_PUBLISH: ${{ secrets.PUBLISH_TOKEN }}
+          # The dev-repo tag sits on the ref; this token has Workflows: write on the dev repo.
+          GH_DEV: ${{ secrets.DEV_PUSH_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+          BASE: ${{ needs.check.outputs.base }}
+          RELEASE_KIND: release from main
+        run: |
+          set -o pipefail
+          [ -n "$GH_PUBLISH" ] || { echo "why=The repo secret PUBLISH_TOKEN is not set. Nothing was published." >> "$GITHUB_OUTPUT"; exit 1; }
+          # stderr too: publish-hotfix.sh writes its STOP line there. publish.log is read by RESULT even after a timeout.
+          if [ "$DRY" = true ]; then
+            DRY_RUN=1 bash scripts/publish-hotfix.sh 2>&1 | tee publish.log || { echo "why=$(grep '^STOP:' publish.log | tail -n 1 | cut -c1-300)" >> "$GITHUB_OUTPUT"; exit 1; }
+            echo "dry=$(grep -c '^DRY RUN, would run:' publish.log)" >> "$GITHUB_OUTPUT"
+          else
+            bash scripts/publish-hotfix.sh 2>&1 | tee publish.log || { echo "why=$(grep '^STOP:' publish.log | tail -n 1 | cut -c1-300)" >> "$GITHUB_OUTPUT"; exit 1; }
+          fi
+          tail -n 1 publish.log | grep -q -E '^(already )?published$'
+
+      - name: Chrome Web Store (the same add-on zip, after the feed; uploads only if the store is behind)
+        id: cws
+        if: (steps.publish.outcome == 'success' || steps.already.outcome == 'success') && inputs.dry_run != true
+        env:
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          # Never fails the run: the feed is out. The RESULT says what the store did.
+          node scripts/cwsPublish.mjs --ensure --zip "$FILES/subline-chromium-$VERSION.zip" --version "$VERSION" --item "$STORE_ID" --out cws.json \
+            || echo '{"line":"Chrome Web Store: the upload step crashed. Dispatch store-upload.yml with this version."}' > cws.json
+          echo "line=$(node -p 'require("./cws.json").line.replace(/[\r\n]/g, " ")')" >> "$GITHUB_OUTPUT"
+
+      - name: The patch check, on the new live release
+        if: (steps.publish.outcome == 'success' || steps.already.outcome == 'success') && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run patch-check.yml -f channels=stable,ptb,canary || echo "::warning::The patch check did not start; its next scheduled run checks the new release."
+
+      - name: RESULT
+        if: always()
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          BUILD: ${{ needs.check.outputs.build }}
+          BASE: ${{ needs.check.outputs.base }}
+          APP_VERSION: ${{ needs.check.outputs.app_version }}
+          KIND: ${{ needs.check.outputs.kind }}
+          ALREADY_OUTCOME: ${{ steps.already.outcome }}
+          ALREADY_NOTE: ${{ steps.already.outputs.note }}
+          PUBLISH: ${{ steps.publish.outcome }}
+          DRY_STEPS: ${{ steps.publish.outputs.dry }}
+          CWS_LINE: ${{ steps.cws.outputs.line }}
+          WARNINGS: ${{ steps.patches_again.outputs.warnings || needs.check.outputs.warnings }}
+          FLAKY: ${{ needs.check.outputs.flaky }}
+          WHY: ${{ needs.check.outputs.why || (steps.get.outcome == 'failure' && 'The checked files could not be fetched from the check job. Nothing was published; dispatch again.') || steps.rebuild.outputs.why || steps.lock.outputs.why || steps.recheck.outputs.why || steps.patches_again.outputs.why }}
+          PUBLISH_WHY: ${{ steps.publish.outputs.why }}
+        run: |
+          extra=""; [ -n "$WARNINGS" ] && extra="$extra Warnings: $WARNINGS"; [ "${FLAKY:-0}" != 0 ] && extra="$extra ${FLAKY} test(s) passed only on a rerun (see the log)."
+          store="${CWS_LINE:-Chrome Web Store: no result.}"
+          # What publish-hotfix.sh got to, from its log (read even after a timeout cut the step off).
+          public=no; [ -f publish.log ] && grep -q '^== 2\.' publish.log && public=yes
+          stopline=""; [ -f publish.log ] && stopline=$(grep '^STOP:' publish.log | tail -n 1 | cut -c1-300)
+          if [ "$KIND" = already ]; then
+            if [ "$ALREADY_OUTCOME" = success ] && [ "$DRY" = true ]; then line="already published. Subline $VERSION (build $BUILD) is live; a dry run finishes nothing.$ALREADY_NOTE"
+            elif [ "$ALREADY_OUTCOME" = success ]; then line="already published. Subline $VERSION (build $BUILD) is live.$ALREADY_NOTE $store"
+            else line="already published. Subline $VERSION is live, but finishing it (dev tag, add-on zip for the store) failed (${WHY:-see the log}). Dispatch again."; fi
+          elif [ "$PUBLISH" = success ] && [ "$DRY" = true ]; then
+            line="dry run passed. Subline $VERSION (build $BUILD): every check passed; publish printed ${DRY_STEPS:-0} public steps and ran none.$extra"
+          elif [ "$PUBLISH" = success ]; then
+            line="published Subline $VERSION (build $BUILD) on top of $BASE. Feed, GitHub release with the add-on zip and the app $APP_VERSION files carried, plugin source, dev tag. $store$extra"
+          elif [ -n "$PUBLISH" ] && [ "$PUBLISH" != skipped ] && [ "$public" = no ]; then
+            line="not published: the publish stopped before any public change (${PUBLISH_WHY:-${stopline:-$PUBLISH}}). Dispatch again once that is fixed."
+          elif [ -n "$PUBLISH" ] && [ "$PUBLISH" != skipped ]; then
+            line="publish did NOT finish ($PUBLISH: ${PUBLISH_WHY:-${stopline:-cut off}}). Part of it may be public. Dispatch again with the same ref: it keeps what is out and finishes the rest, the store included."
+          elif [ -n "$WHY" ]; then
+            line="not published: $WHY"
+          else
+            line="not published. The run stopped before the checks finished: see the log."
+          fi
+          echo "RESULT: $line"
+          echo "RESULT: $line" >> "$GITHUB_STEP_SUMMARY"

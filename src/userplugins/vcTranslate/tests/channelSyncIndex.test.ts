@@ -40,9 +40,17 @@ const BEA = "222222222222222222";
 const HOUR = 60 * 60_000;
 const SALT = "00000000000000aa";
 
+/**
+ * Hashes in flight: crypto.subtle.digest runs in Node's thread pool, so a
+ * fixed number of turns missed it on a loaded machine (the full run on Linux,
+ * 2026-12-19). flush() also waits until no hash is in flight.
+ */
+let digests = 0;
+const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+
 async function flush() {
     for (let i = 0; i < 40; i++) await Promise.resolve();
-    for (let i = 0; i < 40; i++) await new Promise(r => setImmediate(r));
+    for (let i = 0; (i < 40 || digests > 0) && i < 200_000; i++) await new Promise(r => setImmediate(r));
 }
 
 function status(linked: boolean) {
@@ -62,6 +70,11 @@ const globe = (channelId: string) => {
 };
 
 beforeEach(() => {
+    digests = 0;
+    vi.spyOn(crypto.subtle, "digest").mockImplementation(async (...a: Parameters<SubtleCrypto["digest"]>) => {
+        digests++;
+        try { return await realDigest(...a); } finally { digests--; }
+    });
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
     vi.setSystemTime(new Date(Date.UTC(2026, 9, 16, 12, 0, 0)));
     for (const f of Object.values(native)) f.mockReset();
@@ -103,6 +116,7 @@ afterEach(() => {
     vi.unstubAllGlobals();
     clearStore();
     vi.useRealTimers();
+    vi.restoreAllMocks();
 });
 
 describe("the 🌐 choices follow the Discord account", () => {

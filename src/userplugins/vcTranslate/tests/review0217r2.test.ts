@@ -290,7 +290,7 @@ describe("ROUND 2 ITEM 1: after a mark, only Discord's own unread counts", () =>
             // The walks really reach offers (not a comparison of two empty screens).
             expect(offers).toBeGreaterThan(3000);
         }
-    });
+    }, 60_000);
 });
 
 describe("ROUND 2 ITEM 5: a fetch that did not reach the read point says so before anything is marked done", () => {

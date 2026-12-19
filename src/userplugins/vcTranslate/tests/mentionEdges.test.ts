@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { splitEdgeMentions, withEdgeMentions } from "../mentionEdges";
+import { leastCpuMs } from "./cpu";
 
 describe("splitEdgeMentions (spec 0.2.8, the mention case)", () => {
     it("a leading mention: the words are judged alone", () => {
@@ -44,10 +45,10 @@ describe("splitEdgeMentions (spec 0.2.8, the mention case)", () => {
         const long = `<@1> ${"palabra ".repeat(500)}<@2>`;
         expect(splitEdgeMentions(long)?.core).toBe("palabra ".repeat(500).trim());
         const many = `${"<@1> ".repeat(2000)}x${" <@2>".repeat(2000)}`;
-        const t0 = performance.now();
         expect(splitEdgeMentions(many)?.core).toBe("x");
         expect(splitEdgeMentions(" , ".repeat(3000) + "<@1>")).toBeNull();
-        expect(performance.now() - t0).toBeLessThan(500);
+        // CPU, least of 3 (tests/cpu.ts): a loaded machine never turns this red; a quadratic scan still does.
+        expect(leastCpuMs(() => { splitEdgeMentions(many); splitEdgeMentions(" , ".repeat(3000) + "<@1>"); }).ms).toBeLessThan(500);
     });
 });
 

@@ -966,6 +966,31 @@ describe("when re-patching fails", () => {
  * ------------------------------------------------------------------------ */
 
 describe("trigger B — a new mod build", () => {
+    // A MOD-ONLY RELEASE CARRIES THE APP OF THE RELEASE BEFORE (release-publish.yml,
+    // publish-hotfix.sh): its disk images and Windows installer bundle the OLDER
+    // mod. A fresh install from them installs that mod and registers the helper
+    // (RunAtLoad / a past StartBoundary, so it runs at once). The installer never
+    // seeds lastUpdateCheckAt, so that FIRST run is due a feed check without any
+    // force, and takes the feed's newer mod. The first Discord start may run the
+    // older mod; the next start has the new one.
+    it("a fresh install from a carried app: the helper's first run, unforced, installs the feed's newer mod", async () => {
+        patchForReal(harness);
+        const next = makeModBundleFixture({ buildId: "9988776655443322", pluginVersion: "0.2.0" });
+        harness.nextBundle = next;
+        const bytes = new TextEncoder().encode("the newer mod on the feed");
+        harness.feed = ok(releaseDocument(next.buildId, bytes));
+        harness.download = ok(bytes);
+
+        const report = await runHelperOnce(harness.ports, { settle: FAST_SETTLE });
+
+        expect(report.updateChecked).toBe(true);
+        expect(report.updateInstalled).toBe("9988776655443322");
+        const installed = inspectModBundle(harness.runtimeDir);
+        expect(installed.ok && installed.value.buildId).toBe("9988776655443322");
+        const marker = readMarker(harness.fixture.install.resourcesPath);
+        expect(marker.ok && marker.value?.pluginBuildId).toBe("9988776655443322");
+    });
+
     it("downloads, verifies, installs and re-patches", async () => {
         patchForReal(harness);
         await harness.run();

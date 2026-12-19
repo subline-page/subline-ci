@@ -312,8 +312,22 @@ describe("patch-fix-publish.yml", () => {
         expect(named("Gates again, on Discord's code of now").run).toContain("scripts/patchFixGate.mjs bundle");
         expect(named("Gates again, on Discord's code of now").run).toContain("scripts/patchFixGate.mjs diff");
     });
-    it("one run at a time, never cancelled", () => {
-        expect(wf.concurrency).toEqual({ group: "patch-fix-publish", "cancel-in-progress": false });
+    it("one run at a time, never dropped: no concurrency group (GitHub cancels an older pending run); the publish lock first", () => {
+        expect(wf.concurrency).toBeUndefined();
+        const lock = steps.findIndex(s => s.id === "lock");
+        expect(lock).toBeGreaterThan(-1);
+        expect(lock).toBeLessThan(steps.findIndex(s => s.id === "draft"));
+        expect(steps[lock]!.run).toContain("node scripts/publishLock.mjs");
+        expect(steps[lock]!.run).toContain("set -o pipefail");
+        // A drill never takes the lock (it never delays a real autofix).
+        expect(steps.find(s => s.id === "draft")!.if).toBe("steps.lock.outcome == 'success' || (env.DRILL == 'true' && steps.lock.outcome == 'skipped')");
+        // A lock that gave up reaches the relay as publish-failed with its reason.
+        expect(named("Tell the relay").env.FAILED).toContain("steps.lock.outputs.why");
+    });
+    it("a publish-hotfix STOP (stderr) is caught: pipefail, and stderr into the log", () => {
+        const r = named("Publish").run as string;
+        expect(r).toContain("set -o pipefail");
+        expect(r.match(/publish-hotfix\.sh 2>&1 \| tee publish\.log \|\|/g)).toHaveLength(2);
     });
     it("the publish token goes to the publish step only", () => {
         for (const s of steps) {

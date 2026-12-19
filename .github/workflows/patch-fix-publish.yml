@@ -51,9 +51,12 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: patch-fix-publish
-  cancel-in-progress: false
+# One publish at a time, and none dropped: no concurrency group (GitHub keeps
+# one pending run per group and cancels the older one without a word). The
+# step "One publish at a time" (scripts/publishLock.mjs) waits only for a job
+# that holds the lock or waits for it ahead of this one. A release run holds
+# it only in its publish job (minutes), never while it is checked; a drill
+# never takes it.
 
 env:
   # The code lives in the private dev repo; this public repo only runs it.
@@ -70,7 +73,11 @@ jobs:
     # Always green: GitHub mails the owner every red run (owner decision
     # 2026-12-05). A failed step still shows red in the run and its summary.
     continue-on-error: true
-    timeout-minutes: 90
+    # The lock (at most 30 min: a release holds it only for its own publish,
+    # never for its checks), then the checks and the publish (85 min).
+    # All of it ends before the relay starts the run again (PUBLISH_RETRY_MS,
+    # 2 hours, relay/src/fixes.ts).
+    timeout-minutes: 115
     permissions:
       # The code, its drafts, tags and branches are in DEV_REPO (DEV_PUSH_TOKEN);
       # this repo's token only starts patch-check.yml.
@@ -103,8 +110,20 @@ jobs:
       # relay mails stale or publish-failed once, and the run ends GREEN (owner
       # rule 2026-11-07: GitHub mails every red run). Every later step names
       # the outcomes it needs, so nothing public runs after a failed check.
+      - name: One publish at a time (waits for earlier publish runs)
+        id: lock
+        # A drill publishes nothing: it never takes the lock, so it never delays a real autofix.
+        if: env.DRILL != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          node scripts/publishLock.mjs --max-minutes 30 2>&1 | tee lock.log || { echo "why=$(grep '^lock: STOP:' lock.log | tail -n 1 | sed 's/^lock: STOP: //' | cut -c1-400)" >> "$GITHUB_OUTPUT"; exit 1; }
+
       - name: The draft
         id: draft
+        if: steps.lock.outcome == 'success' || (env.DRILL == 'true' && steps.lock.outcome == 'skipped')
         continue-on-error: true
         env:
           # The draft is a release of the dev repo (patch-fix.yml made it there).
@@ -262,12 +281,14 @@ jobs:
           BASE: ${{ steps.draft.outputs.base_version }}
         run: |
           [ -n "$GH_PUBLISH" ] || { echo "why=The repo secret PUBLISH_TOKEN is not set." >> "$GITHUB_OUTPUT"; exit 1; }
+          # pipefail, and stderr too: publish-hotfix.sh writes its STOP line there.
+          set -o pipefail
           if [ "$DRILL" = true ]; then
             # The drill: every check of the publish script, nothing pushed.
-            DRY_RUN=1 bash scripts/publish-hotfix.sh | tee publish.log
+            DRY_RUN=1 bash scripts/publish-hotfix.sh 2>&1 | tee publish.log || { echo "why=$(grep '^STOP:' publish.log | tail -n 1 | cut -c1-300)" >> "$GITHUB_OUTPUT"; exit 1; }
             echo "dry=$(grep -c '^DRY RUN, would run:' publish.log)" >> "$GITHUB_OUTPUT"
           else
-            bash scripts/publish-hotfix.sh | tee publish.log
+            bash scripts/publish-hotfix.sh 2>&1 | tee publish.log || { echo "why=$(grep '^STOP:' publish.log | tail -n 1 | cut -c1-300)" >> "$GITHUB_OUTPUT"; exit 1; }
           fi
           tail -n 1 publish.log | grep -q -E '^(already )?published$'
 
@@ -283,7 +304,7 @@ jobs:
         run: |
           # Never fails the run: the feed is out. The mail says what the store did.
           node scripts/cwsPublish.mjs --zip "$FILES/subline-chromium-$VERSION.zip" --version "$VERSION" --item "$STORE_ID" --out cws.json \
-            || echo '{"line":"Chrome Web Store: the upload step crashed. Upload the add-on zip from the release by hand."}' > cws.json
+            || echo '{"line":"Chrome Web Store: the upload step crashed. Dispatch store-upload.yml with this version."}' > cws.json
           echo "line=$(node -p 'require("./cws.json").line')" >> "$GITHUB_OUTPUT"
 
       - name: main's version follows (its next release must be higher)
@@ -341,7 +362,7 @@ jobs:
           ALREADY: ${{ steps.live.outputs.already }}
           DRY_STEPS: ${{ steps.publish.outputs.dry }}
           STALE: ${{ steps.live.outputs.why || steps.gates.outputs.why || steps.boot.outputs.why }}
-          FAILED: ${{ steps.draft.outputs.why || steps.release_gate.outputs.why || steps.publish.outputs.why || 'The publish run stopped. See the run log.' }}
+          FAILED: ${{ steps.lock.outputs.why || steps.draft.outputs.why || steps.release_gate.outputs.why || steps.publish.outputs.why || 'The publish run stopped. See the run log.' }}
         run: |
           printf '%s' "$CANDIDATE" | grep -Eq '^(live|drill)-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' || { echo "Not a candidate id: nothing published, nothing mailed." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
           [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }

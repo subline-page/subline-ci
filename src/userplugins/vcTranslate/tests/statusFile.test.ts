@@ -215,7 +215,9 @@ describe("native.reportStatus — the IPC surface the renderer actually calls", 
         else process.env.LOCALAPPDATA = savedLocalAppData;
     });
 
-    it("is reachable as a native export and writes through to the resolved path", async () => {
+    // Subline ships for macOS and Windows; statusPathFor has no row for any
+    // other system (the release runner is Linux), so there is nothing to write.
+    it.skipIf(process.platform !== "darwin" && process.platform !== "win32")("is reachable as a native export and writes through to the resolved path", async () => {
         // The renderer cannot write files; Vencord exposes every export of
         // native.ts on VencordNative.pluginHelpers.VcTranslate, which is the
         // mechanism translateBatch already uses. This is that same surface, not

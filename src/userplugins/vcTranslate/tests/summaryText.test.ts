@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { charEnds, fitTexts, flatText, graphemes, MIDDLE_MARK, shortenMiddle, SUMMARY_FIT_FLOOR, SUMMARY_MAX_CHARS, SUMMARY_MAX_NAME, SUMMARY_MAX_TEXT, summaryName, summaryText, withinMaxChars } from "../summaryText";
 
@@ -104,5 +104,40 @@ describe("summaryText.ts: one cleaning, one measure, for the plugin and the rela
         expect(summaryName(n)).toBe(n);
         expect(summaryName("\u0001\n")).toBe("");
         expect(summaryName("  Ana\nBo  ")).toBe("Ana Bo");
+    });
+});
+
+describe("fitTexts COST: linear, each text segmented at most once and only when cut (the relay runs it under a CPU limit)", () => {
+    afterEach(() => vi.restoreAllMocks());
+    /** Units passed to Intl.Segmenter while `fn` runs. */
+    const segmentedBy = (fn: () => void) => {
+        let n = 0;
+        const real = Intl.Segmenter.prototype.segment;
+        vi.spyOn(Intl.Segmenter.prototype, "segment").mockImplementation(function (this: Intl.Segmenter, s: string) { n += s.length; return real.call(this, s); });
+        fn();
+        vi.restoreAllMocks();
+        return n;
+    };
+
+    it("T8 400 texts of SUMMARY_MAX_TEXT units (every one joining, so none takes the fast path): segmented once in all, log2 passes", () => {
+        const texts = Array.from({ length: 400 }, (_, i) => ("\u{1F44D} word" + i + " é ").repeat(SUMMARY_MAX_TEXT).slice(0, SUMMARY_MAX_TEXT));
+        const total = texts.reduce((n, t) => n + t.length, 0);
+        let passes = 0;
+        let out: string[] | null = null;
+        const n = segmentedBy(() => { out = fitTexts(texts, l => { passes++; return withinMaxChars(l); }); });
+        expect(out).not.toBeNull();
+        expect(withinMaxChars(out!)).toBe(true);
+        expect(n).toBeLessThanOrEqual(total);
+        // The first look, the floor, then a binary search over at most SUMMARY_MAX_TEXT lengths.
+        expect(passes).toBeLessThanOrEqual(2 + Math.ceil(Math.log2(SUMMARY_MAX_TEXT)));
+    });
+
+    it("T9 a text that fits is never segmented by summaryText; fitTexts segments each text at most once (the floor probe reaches them all)", () => {
+        const texts = Array.from({ length: 400 }, (_, i) => "\u{1F44D} " + "short text ".repeat(10) + i);
+        expect(segmentedBy(() => { for (const t of texts) summaryText(t); })).toBe(0);
+        expect(segmentedBy(() => fitTexts(texts, () => true))).toBe(0);
+        const mixed = [...texts, ...Array.from({ length: 30 }, () => "\u{1F44D} " + "x".repeat(SUMMARY_MAX_TEXT - 10))];
+        const total = mixed.reduce((n, t) => n + t.length, 0);
+        expect(segmentedBy(() => fitTexts(mixed, l => l.reduce((s, t) => s + t.length, 0) <= 60_000))).toBeLessThanOrEqual(total);
     });
 });

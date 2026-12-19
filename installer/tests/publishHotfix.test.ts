@@ -28,9 +28,15 @@ const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex")
 const FAKE_GH = `#!/bin/bash
 D="$FAKE_DIR"; echo "gh $*" >> "$D/log"
 if [ "$1 $2" = "release view" ]; then
-  if [ "$3" = "-R" ]; then cat "$D/latest"; exit 0; fi
-  [ -d "$D/releases/$3" ] && exit 0 || exit 1
+  if [ "$3" = "-R" ]; then
+    n=$(( $(cat "$D/views" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/views"
+    if [ -f "$D/latest.after" ] && [ $n -ge 2 ]; then cat "$D/latest.after"; else cat "$D/latest"; fi; exit 0
+  fi
+  [ -d "$D/releases/$3" ] || exit 1
+  case "$*" in *isDraft*) [ -f "$D/releases/$3/.draft" ] && echo true || echo false;; esac
+  exit 0
 fi
+if [ "$1 $2" = "release delete" ]; then rm -rf "$D/releases/$3"; exit 0; fi
 if [ "$1 $2" = "release download" ]; then
   tag="$3"; shift 3; dest=.; pats=()
   while [ $# -gt 0 ]; do case "$1" in -D) dest="$2"; shift 2;; -p) pats+=("$2"); shift 2;; *) shift;; esac; done
@@ -95,7 +101,8 @@ function world() {
     return { dir, draft, src, dev, run, g };
 }
 
-describe("publish-hotfix.sh", () => {
+// Real git clones, zips and a 0.2-MB source export per test: 3-17 s each under a full parallel run (2026-12-19). 120 s is headroom, honest.
+describe("publish-hotfix.sh", { timeout: 120_000 }, () => {
     let w: ReturnType<typeof world>;
     beforeAll(() => { w = world(); });
 
@@ -206,6 +213,48 @@ describe("publish-hotfix.sh", () => {
         expect(r.status).not.toBe(0);
         expect(r.stderr).toContain("does not match the base feed");
         expect(readFileSync(join(x.dir, "log"), "utf8")).not.toContain("release create");
+    });
+
+    it("R8 a release from the owner's Mac that went out while this ran: stop right before the create, nothing released", () => {
+        const x = world();
+        writeFileSync(join(x.dir, "latest.after"), "v9.9.9\n");
+        const r = x.run();
+        expect(r.stderr).toContain("STOP: the latest release changed to v9.9.9 while this ran");
+        expect(existsSync(join(x.dir, "releases", `v${VERSION}`))).toBe(false);
+        expect(readFileSync(join(x.dir, "log"), "utf8")).not.toMatch(/release create/);
+    });
+
+    it("a draft a cut-off upload left (never public) is replaced; a published one stops it", () => {
+        const x = world();
+        const left = join(x.dir, "releases", `v${VERSION}`);
+        mkdirSync(left, { recursive: true });
+        writeFileSync(join(left, ".draft"), "");
+        writeFileSync(join(left, "half-uploaded.dmg"), "x");
+        const r = x.run({ RELEASE_KIND: "release from main" });
+        expect(r.stderr).not.toContain("STOP");
+        expect(r.stdout).toContain("replacing the draft");
+        expect(r.stdout.trim().split("\n").at(-1)).toBe("published");
+        expect(existsSync(join(left, "half-uploaded.dmg"))).toBe(false);
+        expect(existsSync(join(left, `subline-mod-${BUILD}.zip`))).toBe(true);
+        expect(x.g(x.dir, "--git-dir", x.dev, "tag", "-n1")).toContain("release from main");
+
+        const y = world();
+        mkdirSync(join(y.dir, "releases", `v${VERSION}`), { recursive: true });
+        const s = y.run();
+        expect(s.status).not.toBe(0);
+        expect(s.stderr).toContain("exists (not latest)");
+        expect(readFileSync(join(y.dir, "log"), "utf8")).not.toContain("release create");
+    });
+
+    it("a run cut off after the release (no dev tag): the next run says already published and adds only the dev tag", () => {
+        const x = world();
+        expect(x.run().stdout.trim().split("\n").at(-1)).toBe("published");
+        x.g(x.dir, "--git-dir", x.dev, "tag", "-d", `v${VERSION}`);
+        const before = readFileSync(join(x.dir, "log"), "utf8").split("\n").length;
+        const r = x.run();
+        expect(r.stdout.trim().split("\n").at(-1)).toBe("already published");
+        expect(x.g(x.dir, "--git-dir", x.dev, "tag")).toContain(`v${VERSION}`);
+        expect(readFileSync(join(x.dir, "log"), "utf8").split("\n").slice(before - 1).join("\n")).not.toContain("release create");
     });
 
     it("DRY_RUN pushes and creates nothing", () => {

@@ -72,7 +72,7 @@ afterEach(() => {
 });
 
 function ports(overrides: { processesStdout?: string } = {}) {
-    return createFlowPorts({
+    const real = createFlowPorts({
         appResourcesPath: appResources,
         productVersion: "0.1.0",
         log: { info: () => {}, warn: () => {}, error: () => {} },
@@ -86,6 +86,11 @@ function ports(overrides: { processesStdout?: string } = {}) {
             return { stdout: overrides.processesStdout ?? "" };
         }
     });
+    // The flow's settle pauses (RECOVERY_SETTLE_MS, 5 s, twice per install) are
+    // waits for a real Discord to finish closing; this fixture has none. Real
+    // sleeps made each test here 10 s of nothing (2026-12-19); every other port stays real.
+    real.sleep = async () => {};
+    return real;
 }
 
 const RUNTIME_MOD_DIR = () => join(home, "Library", "Application Support", "Subline", "mod");

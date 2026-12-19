@@ -687,6 +687,13 @@ describe("macOS signing configuration", () => {
     });
 });
 
+/**
+ * macOS's own plist parser. The tests that need it run on every Mac (the
+ * signed build runs on the owner's Mac); a Linux runner (release-publish.yml,
+ * a mod-only release, which refuses any change to packaging/) skips them.
+ */
+const PLUTIL = existsSync("/usr/bin/plutil");
+
 describe("the entitlements", () => {
     it("are well-formed XML: no double hyphen inside a comment", () => {
         // plutil accepts one; electron-builder's strict XML parser does not,
@@ -701,7 +708,7 @@ describe("the entitlements", () => {
         }
     });
 
-    it("are EXACTLY the three the app needs, and nothing else", () => {
+    it.skipIf(!PLUTIL)("are EXACTLY the three the app needs, and nothing else", () => {
         // Listed exhaustively rather than checked one at a time. Every entitlement
         // is a hole in the hardened runtime and Apple's notary reads the list, so
         // the assertion worth having is that nothing was ADDED — a test that only
@@ -718,7 +725,7 @@ describe("the entitlements", () => {
         });
     });
 
-    it("DO NOT sandbox the app — a sandboxed app cannot hold App Management", () => {
+    it.skipIf(!PLUTIL)("DO NOT sandbox the app — a sandboxed app cannot hold App Management", () => {
         // THE entitlement question this product turns on. There is NO entitlement
         // that grants the right to modify another application: App Management is
         // a user grant in System Settings, keyed to the signing identity. Adding
@@ -728,7 +735,7 @@ describe("the entitlements", () => {
         expect(entitlements("entitlements.mac.inherit.plist")["com.apple.security.app-sandbox"]).toBeUndefined();
     });
 
-    it("do not disable library validation or allow DYLD injection", () => {
+    it.skipIf(!PLUTIL)("do not disable library validation or allow DYLD injection", () => {
         const plist = entitlements("entitlements.mac.plist");
         // Subline edits another application's bundle. An entitlement that lets a
         // library be injected into THIS process is worth more to an attacker here
@@ -737,7 +744,7 @@ describe("the entitlements", () => {
         expect(plist["com.apple.security.cs.allow-dyld-environment-variables"]).toBeUndefined();
     });
 
-    it("keep Apple events away from the child processes that inherit", () => {
+    it.skipIf(!PLUTIL)("keep Apple events away from the child processes that inherit", () => {
         const inherit = entitlements("entitlements.mac.inherit.plist");
         expect(inherit["com.apple.security.inherit"]).toBe(true);
         // The renderer runs with `sandbox: true` and never sends Apple events;
@@ -745,7 +752,7 @@ describe("the entitlements", () => {
         expect(inherit["com.apple.security.automation.apple-events"]).toBeUndefined();
     });
 
-    it("are valid property lists as far as the system's own parser is concerned", () => {
+    it.skipIf(!PLUTIL)("are valid property lists as far as the system's own parser is concerned", () => {
         for (const name of ["entitlements.mac.plist", "entitlements.mac.inherit.plist"]) {
             const path = join(INSTALLER_DIR, "packaging", name);
             // A malformed plist is not a build error — codesign takes the file and
