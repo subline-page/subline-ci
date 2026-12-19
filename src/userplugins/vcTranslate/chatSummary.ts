@@ -334,31 +334,47 @@ export function channelKind(type: unknown): ChannelKind {
  * The newest unread messages, oldest first, at most `max`: Discord's history
  * read backwards from the newest, page by page, until the last read message
  * (ackId) or `max`. `fetchPage(before)` answers one page (any order).
+ * `info.complete` (when given) says whether the fetch reached the last read
+ * message or the start of the channel: false means older unread messages may
+ * exist that were not fetched (the panel says so).
  */
 export async function collectUnread(
     fetchPage: (before: string | undefined) => Promise<RawMessage[]>,
     ackId: string | null,
-    max: number = SUMMARY_MAX_MESSAGES
+    max: number = SUMMARY_MAX_MESSAGES,
+    info?: { complete: boolean; }
 ): Promise<RawMessage[]> {
     const out: RawMessage[] = [];
+    let complete = false;
     const seen = new Set<string>();
     let before: string | undefined;
     for (let page = 0; page < Math.ceil(max / SUMMARY_PAGE) + 1 && out.length < max; page++) {
         const rows = (await fetchPage(before)).filter(m => m && typeof m.id === "string" && ID_RE.test(m.id));
-        if (rows.length === 0) break;
+        if (rows.length === 0) { complete = true; break; }
         rows.sort((a, b) => compareIds(b.id, a.id));
         let reachedRead = false;
-        for (const m of rows) {
+        /** Rows of this page left unread because `max` was hit. */
+        let left = false;
+        for (let k = 0; k < rows.length; k++) {
+            const m = rows[k]!;
             if (ackId !== null && compareIds(m.id, ackId) <= 0) { reachedRead = true; break; }
             if (seen.has(m.id)) continue;
             seen.add(m.id);
             out.push(m);
-            if (out.length >= max) break;
+            if (out.length >= max) {
+                left = k < rows.length - 1;
+                // The next row is the read point itself: nothing unread was left out.
+                if (left && ackId !== null && compareIds(rows[k + 1]!.id, ackId) <= 0) { reachedRead = true; left = false; }
+                break;
+            }
         }
         const oldest = rows[rows.length - 1]!.id;
-        if (reachedRead || rows.length < SUMMARY_PAGE || oldest === before) break;
+        // The read point, or a short page (the start of the channel) while `max` was not hit: nothing older is unread.
+        if (reachedRead || (rows.length < SUMMARY_PAGE && !left)) { complete = true; break; }
+        if (out.length >= max || oldest === before) break;
         before = oldest;
     }
+    if (info) info.complete = complete;
     return out.sort((a, b) => compareIds(a.id, b.id));
 }
 
@@ -451,11 +467,16 @@ export function summaryBody(messages: readonly RawMessage[], lang: string, nameO
 /**
  * The panel's "The latest X of Y new messages" line, or null when the summary
  * read everything: more were new than were fetched (over SUMMARY_MAX_MESSAGES),
- * or the model read fewer than a person wrote (the relay's `covered`).
+ * the fetch did not reach the last read message or the start of the channel
+ * (`complete` false: no read point and only Discord's estimate, "45+"), or
+ * the model read fewer than a person wrote (the relay's `covered`). A seen
+ * summary marks everything up to its newest message done, so every case where
+ * older unread messages were left out is said here.
  */
-export function summaryCovers(v: { covered: number; total: number; more: boolean; read?: number; persons?: number; }): string | null {
+export function summaryCovers(v: { covered: number; total: number; more: boolean; read?: number; persons?: number; complete?: boolean; }): string | null {
     const read = typeof v.read === "number" ? v.read : v.covered;
     if (v.covered >= SUMMARY_MAX_MESSAGES && v.total > v.covered) return SUMMARY_COPY.covers(Math.min(read, v.covered), v.total, v.more);
+    if (v.complete === false) return SUMMARY_COPY.covers(Math.min(read, v.covered), Math.max(v.total, v.covered), true);
     if (typeof v.persons === "number" && read < v.persons) return SUMMARY_COPY.covers(read, v.persons, false);
     return null;
 }
@@ -531,20 +552,32 @@ export function nextUtcMidnight(now: number): number {
 }
 
 /**
- * What is new AFTER the reader's mark (the newest message a summary covered):
- * `unread` as it is when it starts at or after the mark; else only the loaded
- * messages after the mark count (Discord counts from its own last read
- * message, which knows nothing of summaries). Null when none are.
+ * What is new AFTER the reader's mark (the newest message a summary covered,
+ * or the newest a free tap let go). `unread` is what was kept this visit,
+ * `live` what Discord has unread NOW (null: nothing; left out: `unread` is
+ * Discord's own).
+ *  - `unread` starts at or after the mark: `unread` as it is.
+ *  - Else it counts from the LATER of the mark and Discord's last read
+ *    message: Discord's last read message at or past the mark, Discord's own
+ *    unread after it (a message the reader watched arrive is read, never
+ *    counted); before the mark, the loaded messages after the mark (all
+ *    unread in Discord), never more than Discord counts. Nothing unread in
+ *    Discord: nothing.
+ * Null when none are.
  */
-export function afterMark(unread: Unread | null, mark: string | null | undefined, loadedIds: () => readonly string[]): Unread | null {
+export function afterMark(unread: Unread | null, mark: string | null | undefined, loadedIds: () => readonly string[], live: Unread | null = unread): Unread | null {
     if (unread === null || mark == null || compareAcks(unread.ackId, mark) >= 0) return unread;
+    if (live === null) return null;
+    if (live.ackId !== null && compareIds(live.ackId, mark) >= 0) {
+        return { channelId: unread.channelId, guildId: unread.guildId, ackId: live.ackId, count: live.count, more: live.more, source: "after-summary" };
+    }
     const ids = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id));
     const newer = ids.filter(id => compareIds(id, mark) > 0);
     if (newer.length === 0) return null;
     // Exactly these when the mark (or one before it) is loaded too; a lower bound otherwise.
     const covers = ids.some(id => compareIds(id, mark) <= 0);
-    const count = unread.more ? newer.length : Math.min(newer.length, unread.count);
-    return { ...unread, ackId: mark, count, more: !covers, source: "after-summary" };
+    const count = live.more ? newer.length : Math.min(newer.length, live.count);
+    return { channelId: unread.channelId, guildId: unread.guildId, ackId: mark, count, more: !covers, source: "after-summary" };
 }
 
 /** The later of two marks. */
@@ -622,7 +655,7 @@ export type BarView = { kind: "offer" | "free" | "busy" | "reopen"; text: string
 export type PanelView =
     | { kind: "loading"; count: number; more: boolean; }
     | { kind: "error"; text: string; retry: boolean; }
-    | { kind: "done"; summary: ChatSummary; count: number; covered: number; total: number; more: boolean; guildId: string | null; read?: number; persons?: number; };
+    | { kind: "done"; summary: ChatSummary; count: number; covered: number; total: number; more: boolean; guildId: string | null; read?: number; persons?: number; complete?: boolean; };
 
 interface Job {
     unread: Unread;
@@ -645,6 +678,8 @@ interface Result {
      */
     persons: number;
     read: number;
+    /** The fetch reached the last read message or the start of the channel (collectUnread); false: the panel says older ones are left out. */
+    complete: boolean;
     /** What was new when the reader pressed. */
     total: number;
     more: boolean;
@@ -658,6 +693,8 @@ interface Result {
 interface ChannelState {
     /** What Discord said was unread this visit, kept as KEPT says. */
     kept: Unread | null;
+    /** What Discord has unread now (its last look): after a mark, only this counts (afterMark). */
+    live: Unread | null;
     job: Job | null;
     /** The visit's summary: open, closed (reopen), or landed while the reader was away. */
     result: Result | null;
@@ -746,7 +783,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
 
     function stateOf(channelId: string): ChannelState {
         let s = states.get(channelId);
-        if (!s) states.set(channelId, s = { kept: null, job: null, result: null, panel: false, error: null, hidden: false, away: false, openOnReturn: false });
+        if (!s) states.set(channelId, s = { kept: null, live: null, job: null, result: null, panel: false, error: null, hidden: false, away: false, openOnReturn: false });
         return s;
     }
     const idle = (s: ChannelState) => !s.job && !s.result && !s.panel && !s.error && !s.hidden && !s.away;
@@ -847,9 +884,13 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         let next = mergeUnread(prev, live, () => d.loadedIds(channelId));
         // An open panel keeps what it summarises, whatever Discord marks read.
         if (next === null && s?.panel) next = prev;
-        if (sameUnread(prev, next)) return false;
+        if (sameUnread(prev, next) && sameUnread(s?.live ?? null, live)) return false;
         if (next === null && s && idle(s)) states.delete(channelId);
-        else stateOf(channelId).kept = next;
+        else if (next !== null || s) {
+            const st = stateOf(channelId);
+            st.kept = next;
+            st.live = live;
+        }
         return true;
     }
 
@@ -877,7 +918,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
     function offerOf(channelId: string): { raw: Unread | null; offer: Unread | null; } {
         const raw = states.get(channelId)?.kept ?? null;
         try {
-            return { raw, offer: afterMark(raw, markOf(channelId), () => d.loadedIds(channelId)) };
+            return { raw, offer: afterMark(raw, markOf(channelId), () => d.loadedIds(channelId), states.get(channelId)?.live ?? null) };
         } catch (e) {
             d.log(`the messages after the summary could not be counted: ${whyOf(e)}`);
             failed.set(channelId, { reason: "error", error: errorClass(e) });
@@ -1139,7 +1180,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         if (s.job) return { kind: "loading", count: s.job.unread.count, more: s.job.unread.more };
         if (s.error !== null) return { kind: "error", text: s.error.text, retry: s.error.retry };
         const r = s.result;
-        if (r) return { kind: "done", summary: r.summary, count: r.count, covered: r.covered, total: r.total, more: r.more, guildId: r.guildId, read: r.read, persons: r.persons };
+        if (r) return { kind: "done", summary: r.summary, count: r.count, covered: r.covered, total: r.total, more: r.more, guildId: r.guildId, read: r.read, persons: r.persons, complete: r.complete };
         return null;
     }
 
@@ -1232,7 +1273,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             if (!s || s.job || !s.error?.retry || d.off() || !bookReady()) return;
             if (!d.paid()) { close(channelId); d.openPlan(); return; }
             const { offer } = offerOf(channelId);
-            const unread = offer !== null && offer.count >= SUMMARY_MIN_UNREAD ? offer : afterMark(s.error.unread, markOf(channelId), () => d.loadedIds(channelId));
+            const unread = offer !== null && offer.count >= SUMMARY_MIN_UNREAD ? offer : afterMark(s.error.unread, markOf(channelId), () => d.loadedIds(channelId), s.live);
             if (unread === null) { close(channelId); return; }
             await start(channelId, unread);
         } catch (e) {
@@ -1268,9 +1309,10 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             if (hide) s.hidden = true;
         });
         let messages: RawMessage[];
+        const fetched = { complete: false };
         try {
             const max = unread.ackId === null ? Math.min(SUMMARY_MAX_MESSAGES, Math.max(unread.count, SUMMARY_MIN_UNREAD)) : SUMMARY_MAX_MESSAGES;
-            messages = await collectUnread(before => d.fetchPage(channelId, before), unread.ackId, max);
+            messages = await collectUnread(before => d.fetchPage(channelId, before), unread.ackId, max, fetched);
         } catch (e) {
             d.log(`the channel's messages could not be read for the summary: ${whyOf(e)}`);
             fail(SUMMARY_COPY.failed, true);
@@ -1317,7 +1359,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             if (read < body.total) d.log(`the summary covers the latest ${read} of ${body.total} messages; the earlier ones are left out`);
             const result: Result = {
                 summary: res.summary, count: body.count, covered: messages.length, total: Math.max(unread.count, messages.length),
-                persons: body.total, read,
+                persons: body.total, read, complete: fetched.complete,
                 more: unread.more, mark: newest, guildId: unread.guildId ?? d.guildOf(channelId), seen: false
             };
             finish(() => {
