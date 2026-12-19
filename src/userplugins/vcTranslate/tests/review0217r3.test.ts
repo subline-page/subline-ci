@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-    afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, mergeUnread, messageText,
+    afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, messageText,
     nextUtcMidnight, parseDoneBook, type RawMessage, serializeDoneBook, SUMMARY_COPY, SUMMARY_DONE_CAP, SUMMARY_LIMIT_MAX_MS, SUMMARY_MAX_MESSAGES,
     SUMMARY_MIN_UNREAD, SUMMARY_PAGE, SUMMARY_SEND_BYTES, summaryBody, type SummaryDeps, type SummaryDiag, type Unread,
     MIDDLE_MARK, SUMMARY_SEND_CHARS, SUMMARY_SEND_TEXT, summaryCovers
@@ -128,137 +128,39 @@ function slowSend() {
     const send = vi.fn(() => new Promise<any>(r => { answer = r; }));
     return { send, answer: (v: any) => answer(v) };
 }
-const badge = (c: ReturnType<typeof createSummaryController>) => c.view(CH, "chatbutton")?.text ?? null;
-
-describe("ROUND 3 ATTACK: messages that came while the window was in the background", () => {
-    async function seen() {
-        const t = setup({ total: 80, ackN: 39, window: 200 });
-        await t.c.press(CH); await tick(); open(t.c); t.c.close(CH);
-        return t;
-    }
-
-    it("CONTROL never summarised: read to the end, window to the background, 100 come, reader returns and Discord reads them: the offer is KEPT", () => {
-        const { d, c } = setup({ total: 80, ackN: 79, window: 200 });
-        expect(badge(c)).toBeNull();
-        d.arrive(100); c.refresh(CH);
-        expect(badge(c)).toBe("100");
-        d.ackAll(); c.refresh(CH);                       // focus back: Discord reads them at once
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "100" });
-    });
-
-    it("R3-1 summarised this visit, read to the end, window to the background, 100 come, reader returns: the offer must be KEPT too", async () => {
-        const { d, c } = await seen();
-        d.ackAll(); c.refresh(CH);                       // reader scrolled to the bottom after the summary
-        d.arrive(100); c.refresh(CH);                    // window in the background: Discord leaves them unread
-        expect(badge(c)).toBe("100");
-        d.ackAll(); c.refresh(CH);                       // focus back: Discord reads them at once
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "100" });
-    });
-
-    it("R3-2 summarised, left before scrolling (Discord's read point before the mark), 100 come, reader returns and Discord reads them: KEPT", async () => {
-        const { d, c } = await seen();
-        c.onChannelSelect(OTHER);
-        d.arrive(100);
-        c.onChannelSelect(CH);
-        expect(badge(c)).toBe("100");
-        d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "100" });
-    });
-
-    it("R3-3 (passes) summarised, read to the end, left, 100 come, back: kept (the visit state was reset)", async () => {
-        const { d, c } = await seen();
-        d.ackAll(); c.refresh(CH);
-        c.onChannelSelect(OTHER);
-        d.arrive(100);
-        c.onChannelSelect(CH);
-        expect(badge(c)).toBe("100");
-        d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "100" });
-    });
-
-    it("R3-4 free tap this visit, then 100 come in the background, reader returns: the plan offer is kept like a never-tapped channel", () => {
-        const { d, c } = setup({ total: 80, ackN: 39, window: 200 }, { paid: vi.fn(() => false) });
-        void c.press(CH);
-        d.ackAll(); c.refresh(CH);
-        d.arrive(100); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "free", text: "100" });
-        d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "free", text: "100" });
-    });
-});
 
 /**
  * Round 3, the plugin's own worst-case rows (one test per row):
  * | row | worst case                                                                       | test |
- * | 1   | idle / background after a SEEN summary: 30..3,000 come, Discord reads them later  | K1   |
- * | 2   | the same after a free tap                                                         | K2   |
  * | 3   | watched messages after the mark (Discord acks each in MESSAGE_CREATE)             | K3   |
- * | 4   | a NEW summary of the kept ones moves the mark: the kept offer goes                | K4   |
- * | 5   | Mark As Read after a kept offer: it goes (as never summarised)                    | K5   |
- * | 6   | loadedIds throws while the kept-after-mark state is built                         | K6   |
+ * | 6   | loadedIds throws while counting after the mark                                    | K6   |
  * | 7   | a fetch that fills max exactly at a page's end, read point next: complete        | P1   |
  * | 8   | the same with one more unread: not complete                                       | P2   |
  * | 9   | no read point, the channel is exactly max messages: complete (start reached)     | P3   |
  * | 10  | the extra page fails or repeats rows: not complete, never an error                | P4   |
  * Differential (summarised = never summarised under random events): review0217r2 M9.
  */
-describe("ROUND 3: kept after the mark, and the page boundary", () => {
+describe("ROUND 3: after the mark, and the page boundary", () => {
     async function seen(o: Partial<SummaryDeps> = {}) {
         const t = setup({ total: 80, ackN: 39, window: 5000 }, o);
         await t.c.press(CH); await tick(); open(t.c); t.c.close(CH);
         return t;
     }
 
-    it("K1 after a seen summary, 30 / 300 / 3,000 come while the window is in the background, then Discord reads them: all stay offered", async () => {
-        for (const n of [30, 300, 3000]) {
-            const { d, c } = await seen();
-            d.ackAll(); c.refresh(CH);
-            d.arrive(n); c.refresh(CH);
-            d.ackAll(); c.refresh(CH);
-            // The badge shows at most 999+.
-            expect(c.view(CH, "chatbutton"), String(n)).toMatchObject({ kind: "offer", text: n > 999 ? "999+" : String(n) });
-        }
-    });
 
-    it("K2 after a free tap, the same: the plan offer for them stays", () => {
-        const { d, c } = setup({ total: 80, ackN: 39, window: 5000 }, { paid: vi.fn(() => false) });
-        void c.press(CH);
-        d.arrive(45); c.refresh(CH);
-        d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "free", text: "45" });
-    });
 
     it("K3 watched after the mark (each read at once), also between unread bursts under 30: never counted", async () => {
         const { d, c } = await seen();
         d.ackAll(); c.refresh(CH);
         for (let i = 0; i < 500; i++) { d.arrive(1); d.ackAll(); c.refresh(CH); }
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
         d.arrive(20); c.refresh(CH); d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
     });
 
-    it("K4 a summary of the kept ones moves the mark: the kept offer goes, the next press sends nothing new", async () => {
-        const { d, dp, c } = await seen();
-        d.ackAll(); c.refresh(CH);
-        d.arrive(40); c.refresh(CH);
-        d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.text).toBe("40");
-        await c.press(CH); await tick();
-        expect(JSON.parse(dp.send.mock.calls.at(-1)![0]).messages.length).toBe(40);
-        open(c); c.close(CH);
-        c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
-    });
 
-    it("K5 Mark As Read drops the kept offer, as in a channel never summarised", async () => {
-        const { d, c } = await seen();
-        d.arrive(40); c.refresh(CH); d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.text).toBe("40");
-        c.markedRead(CH);
-        expect(c.view(CH, "chatbutton")?.kind ?? null).not.toBe("offer");
-    });
 
-    it("K6 the loaded messages cannot be read while the kept state is built: never a throw, the offer stays as it was", async () => {
+    it("K6 the loaded messages cannot be read while counting after the mark: never a throw", async () => {
         let boom = false;
         const { d, dp, c } = await seen();
         const loaded = dp.loadedIds;

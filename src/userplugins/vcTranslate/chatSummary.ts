@@ -8,22 +8,35 @@
  * Discord account in the DoneBook, the newest SUMMARY_DONE_CAP channels).
  * The offer takes as little room as it can and never any from typing.
  *
- * THE OFFER (SUMMARY_MIN_UNREAD or more new messages; fewer: nothing).
- *  - Discord's blue "N new messages" bar on screen: "✦ Summarize" inside it.
- *  - No bar (a voice chat, Discord marked it read, the patch did not apply):
- *    a small number badge ON ✦ ("45+"), absolutely placed, no width added.
- *    Its click never reaches ✦. ✦ hidden by the reader: no badge.
- *  - New messages count from the later of Discord's last read message and the
- *    reader's mark (afterMark); the next summary covers only those.
- *  - Discord marks the chat read while the reader looks (voice chats do on
- *    open): the offer is KEPT for this visit, until the reader leaves,
- *    summarises, or presses Mark As Read.
- *  - A message the reader watches arrive is read: Discord marks it read
- *    inside its own MESSAGE_CREATE (reader at the bottom of the open, focused
- *    chat), before any listener runs, so it is never counted. One that came
- *    while the chat was not on screen (scrolled up, window in the background,
- *    idle) is unread in Discord and counts once. The count never exceeds the
- *    messages after the read point (mergeUnread).
+ * THE OFFER FOLLOWS DISCORD'S BAR (owner, 2026-12-19). The offer lives
+ * exactly as long as Discord's own "N new messages" bar: Discord decides what
+ * counts as read. Discord draws that bar while ReadStateStore.getUnreadCount
+ * of the chat is above 0 (its message list, build 2026-12-18:
+ * `unreadCount > 0 && showNewMessagesBar && messages ready`; no scroll
+ * position in it). The count drops to 0 only when Discord acks the chat:
+ * Mark As Read, the reader sending a message, or the automatic ack, which
+ * needs the window focused, the reader not idle, the chat scrolled to the
+ * bottom and its messages loaded (shouldAutomaticallyAck). So "read" is
+ * Discord's ack; scrolling up again never brings the bar back, a mark as
+ * unread (the read point moved back) does. Nothing is kept past Discord's
+ * count.
+ *  - SUMMARY_MIN_UNREAD or more new messages; fewer: nothing.
+ *  - Discord's blue bar on screen: "✦ Summarize" inside it.
+ *  - No bar on screen while Discord counts (the patch did not apply, an
+ *    activity panel hides the bar): a small number badge ON ✦ ("45+"),
+ *    absolutely placed, no width added. Its click never reaches ✦. ✦ hidden
+ *    by the reader: no badge.
+ *  - After a mark (a summary seen, a free tap), new messages are Discord's
+ *    count less the EXACT number of messages from its read point to the mark
+ *    (MarkBase, countAfterMark): Discord opens a long unread chat at its
+ *    oldest unread message, so the newest are often not loaded. The next
+ *    summary covers only those. An offer may come late or not at all; it
+ *    never counts a message already summarised (an estimate, "34+", or a 0
+ *    from a reconnect is never a base).
+ *  - A message the reader watches arrive is read: Discord acks it inside its
+ *    own MESSAGE_CREATE, before any listener runs, so it is never counted.
+ *    One that came while the chat was not on screen (scrolled up, window in
+ *    the background, idle) is unread in Discord and counts.
  *  - Free readers: the same offer; a tap opens the plan page and lets those
  *    messages go (no offer again until SUMMARY_MIN_UNREAD newer ones).
  *  - The relay's daily limit (summary_limit): said once in the panel, then no
@@ -33,16 +46,25 @@
  * THE PANEL. Pressing opens it at once with the loading line (the button says
  * busy). It drops down INSIDE the chat under Discord's blue bar (a host
  * patched into the messages wrapper), or above the message box when that
- * host is missing. While it is open with a summary, no offer shows. ✕ closes
- * it; the reader can open it again ("✦ Summary" in the bar, a dot on ✦)
- * until they leave or a new offer replaces it. Leaving or Mark As Read: gone
- * for good. Jump keeps it open (Discord centres the message; the panel stays
- * in the top half). An error shows in it with Try again; nothing is done.
+ * host is missing. While it is open with a summary, no offer shows. It stays
+ * open when Discord marks the chat read, until ✕. After ✕ a SEEN summary
+ * reopens only from "✦ Summary" inside Discord's blue bar, never a dot on ✦;
+ * once Discord's count reaches 0 with the panel closed it is over (a later
+ * bar never carries it). A summary paid for and NOT seen yet (✕ while it
+ * loaded) stays reachable: "✦ Summary" in the bar, else one dot on ✦, and
+ * a new offer waits until it is seen. It is kept when the reader leaves and
+ * shows again on return while its messages are still new (never paid for
+ * twice); it ends when opened, on Mark As Read, an account switch, or a
+ * return after its messages were read. A seen summary: leaving or Mark As
+ * Read, gone for good. Jump keeps it open (Discord centres the message; the
+ * panel stays in the top half). An error shows in it with Try again;
+ * nothing is done.
  * Over SUMMARY_MAX_MESSAGES (or a relay that read only the latest): the newest
  * are summarised, the panel says so, and all of them are done: no press ever
  * pays for the same summary twice. Messages that come while it loads are not in it.
- * The reader leaves while it loads: the answer is kept and opens on return
- * only while its messages are still new.
+ * The reader leaves while it loads: the answer is kept, and on return (only
+ * while its messages are still new) it opens if the panel was open, else
+ * shows as "✦ Summary" / the dot.
  *
  * Pure: every Discord, storage and relay call is a dependency, so this is
  * tested on its own (tests/chatSummary.test.ts).
@@ -85,7 +107,7 @@ export const SUMMARY_COPY = {
     chip: (n: number, more: boolean) => n > 999 ? "999+" : `${n}${more ? "+" : ""}`,
     chipBusy: "…",
     open: "✦ Summary",
-    /** The tooltip of "✦ Summary" in the bar and of the dot on ✦. */
+    /** The tooltip of "✦ Summary" in the bar (the only place it reopens from). */
     reopen: "✦ Open the summary again",
     free: "✦ Summary: on the AI plan",
     loading: (n: number, more: boolean) => `Reading ${n}${more ? "+" : ""} new messages…`,
@@ -108,10 +130,7 @@ export const SUMMARY_COPY = {
 export interface ReadStateLike {
     ackMessageId(channelId: string): string | null | undefined;
     getUnreadCount(channelId: string): number;
-    hasUnread(channelId: string): boolean;
     isEstimated?(channelId: string): boolean;
-    getTrackedAckMessageId?(channelId: string): string | null | undefined;
-    hasTrackedUnread?(channelId: string): boolean;
     lastMessageId?(channelId: string): string | null | undefined;
 }
 
@@ -190,179 +209,35 @@ export interface Unread {
      * deleted); a count from a loaded window is not (it moves with scrolling).
      */
     exact?: boolean;
-    /**
-     * A kept count after Discord moved its last read message past `ackId`
-     * (mergeUnread): `before` messages from `ackId` up to `splitAck` (fixed
-     * once counted) and Discord's own count `after` it. count = before + after,
-     * so the same Discord state merged again gives the same count: a message
-     * is counted once, however often the button is drawn (the 999+ badge,
-     * 2026-12-18: the old merge added Discord's count again at every draw).
-     */
-    split?: { before: number; splitAck: string; after: number; top?: string | null; };
 }
 
 const idOrNull = (v: unknown): string | null => typeof v === "string" && ID_RE.test(v) ? v : null;
 /** The most unread one channel is counted with (status.json's own limit): a larger number from Discord is not a real count. */
 export const SUMMARY_COUNT_MAX = 1_000_000;
-const countOf = (v: unknown): number => typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.min(Math.floor(v), SUMMARY_COUNT_MAX) : 0;
+/**
+ * Discord's count as a count. Not a number (undefined, NaN, a string: Discord
+ * changed what getUnreadCount returns) throws, so the controller logs it and
+ * status.json says "error", never a silent "no-unread".
+ */
+const countOf = (v: unknown): number => {
+    if (typeof v !== "number" || Number.isNaN(v)) throw new TypeError(`getUnreadCount returned ${v === null ? "null" : typeof v === "number" ? "NaN" : typeof v}`);
+    return v > 0 ? Math.min(Math.floor(v), SUMMARY_COUNT_MAX) : 0;
+};
 
 /**
- * What Discord says is unread in `channelId` NOW, or null when nothing is.
- * Discord's count first (the one its blue bar shows); else, while Discord
- * still says the channel is unread, the loaded messages after the last read
- * one. Throws when Discord's store does (the caller logs it).
+ * What Discord says is unread in `channelId` NOW, or null when nothing is:
+ * Discord's own count, the one its blue bar shows. A count of 0 is no bar, so
+ * nothing (also while Discord's read point says unread: Discord draws no bar
+ * then either). Throws when Discord's store does (the caller logs it).
  */
-export function liveUnread(rs: ReadStateLike, channelId: string, guildId: string | null, loadedIds: () => readonly string[]): Unread | null {
+export function liveUnread(rs: ReadStateLike, channelId: string, guildId: string | null): Unread | null {
     const count = countOf(rs.getUnreadCount(channelId));
+    if (count === 0) return null;
     const ackId = idOrNull(rs.ackMessageId(channelId));
     let top: string | null = null;
     try { top = idOrNull(rs.lastMessageId?.(channelId)); } catch { top = null; }
-    if (count > 0) {
-        const more = rs.isEstimated?.(channelId) === true;
-        return { channelId, guildId, ackId, count, more, source: more ? "discord-estimated" : "discord", top, ...(more ? {} : { exact: true }) };
-    }
-    const unread = rs.hasUnread(channelId) === true || rs.hasTrackedUnread?.(channelId) === true;
-    if (!unread) return null;
-    const ack = ackId ?? idOrNull(rs.getTrackedAckMessageId?.(channelId));
-    const ids = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id));
-    const newer = ids.filter(id => ack === null || compareIds(id, ack) > 0);
-    if (newer.length === 0) return null;
-    // Exactly these when the last read message is loaded too; a lower bound otherwise.
-    const covers = ack !== null && ids.some(id => compareIds(id, ack) <= 0);
-    return { channelId, guildId, ackId: ack, count: newer.length, more: !covers, source: "loaded", top };
-}
-
-/**
- * What to offer, from what was kept and what Discord says now:
- *  - nothing unread now: the kept state when it was worth offering (30+), as
- *    "kept" (Discord marked the channel read after the reader saw it);
- *  - unread now and nothing worth keeping: Discord's;
- *  - Discord's last read message is OLDER than the kept one (marked unread
- *    further back): Discord's;
- *  - the same last read message: Discord's, never fewer than kept;
- *  - a NEWER last read message (Discord marked part read, more came since):
- *    the kept start; the messages up to Discord's last read one (`before`,
- *    counted once) plus Discord's count after it (`after`, replaced, never
- *    added again). Idempotent: the same `live` merged again changes nothing.
- *
- * `before` grows only when Discord's last read message moves, by the
- * messages counted before that are now read (never by one that came and was
- * read at once: Discord reads a message the reader watches arrive inside its
- * own MESSAGE_CREATE, so it is never seen unread here):
- *  - the new last read message is at or past the newest message of the last
- *    count (`top`): every message counted after the old one (`after`);
- *  - else the loaded messages between the old and the new one, when the old
- *    one is loaded (exact: all of them were counted, none is newer than `top`);
- *  - else `after` less what Discord still counts after the new one, the
- *    messages newer than `top` taken out when the loaded window shows them;
- *    when it does not, as if none came (fewer, never more than exist).
- */
-export function mergeUnread(kept: Unread | null, live: Unread | null, loadedIds?: () => readonly string[], ackNow?: string | null): Unread | null {
-    // A kept state that is not whole (a count that is not a count, a split that does not add up) is dropped: Discord's counts again.
-    if (kept !== null && !wholeUnread(kept)) kept = null;
-    if (kept && live && kept.channelId !== live.channelId) kept = null;
-    // Worth keeping: 30 or more, or a part Discord read this visit (it rebuilds the total when Discord counts again).
-    const worth = kept !== null && (kept.count >= SUMMARY_MIN_UNREAD || (kept.split?.before ?? 0) > 0);
-    if (live === null) {
-        if (!worth) return null;
-        // Nothing unread while Discord's last read message did not move: the unread ones were deleted, not read
-        // (reading moves it). Only those go: the part Discord read before stays (a reconnect that reports 0 once
-        // keeps it too, and Discord's count after it adds up again: before + after).
-        if (typeof ackNow === "string" && ID_RE.test(ackNow) && ackNow === (kept!.split?.splitAck ?? kept!.ackId)) {
-            const k = kept!;
-            const read = k.split ? readPartNow(k.split.before, k.ackId, k.split.splitAck, loadedIds) : 0;
-            if (!k.split || read === 0) return null;
-            return { ...k, count: read, source: "kept", split: { ...k.split, before: read, after: 0 } };
-        }
-        return { ...kept!, source: "kept" };
-    }
-    if (!worth) return live;
-    const k = kept!;
-    const order = compareAcks(live.ackId, k.ackId);
-    if (order < 0) return live;
-    // The same last read message: an exact count is trusted (deleted messages go); a loaded-window count never counts fewer.
-    if (order === 0) return live.exact || live.count >= k.count ? live : { ...live, count: k.count, more: live.more || k.more };
-    // Newer than kept's start, so a message id.
-    const at = live.ackId!;
-    const prevAck = k.split?.splitAck ?? k.ackId;
-    const prevAfter = k.split ? k.split.after : k.count;
-    const prevTop = k.split ? k.split.top ?? null : k.top ?? null;
-    const base = k.split?.before ?? 0;
-    const step = compareAcks(at, prevAck);
-    let before: number;
-    // The same split point: the part read before, less any of it deleted since (exact only).
-    if (step === 0) before = readPartNow(base, k.ackId, at, loadedIds);
-    else if (step > 0) before = base + readSince(prevAck, prevAfter, prevTop, at, live, loadedIds);
-    // Discord moved back, still after kept's start: recount from the start, never more than before.
-    else before = between(k.ackId, at, loadedIds) ?? Math.min(base, k.count);
-    const top = live.top ?? prevTop;
-    return { ...k, count: before + live.count, more: k.more || live.more, source: "kept", split: { before, splitAck: at, after: live.count, top } };
-}
-
-/**
- * Of the `prevAfter` messages counted after `prevAck` (the newest of them
- * `prevTop`), how many Discord has read now that its last read message is
- * `at` (mergeUnread). Never more than `prevAfter`. Never throws.
- */
-function readSince(prevAck: string | null, prevAfter: number, prevTop: string | null, at: string, live: Unread, loadedIds?: () => readonly string[]): number {
-    if (prevTop !== null && compareIds(at, prevTop) >= 0) return prevAfter;
-    const exact = between(prevAck, at, loadedIds);
-    if (exact !== null) return Math.min(exact, prevAfter);
-    // Still counted after `at`: Discord's count now, less the messages newer than prevTop (when the window shows them all).
-    const came = prevTop === null ? null : newerLoaded(prevTop, live.top ?? null, loadedIds);
-    const left = Math.max(0, live.count - (came ?? 0));
-    return Math.max(0, Math.min(prevAfter, prevAfter - left));
-}
-
-/** The loaded messages newer than `from`, when the loaded window holds `from` (or older) and the newest `top`; else null. Never throws. */
-function newerLoaded(from: string, top: string | null, loadedIds?: () => readonly string[]): number | null {
-    if (!loadedIds || top === null) return null;
-    try {
-        const ids = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id));
-        if (!ids.some(id => compareIds(id, from) <= 0) || !ids.some(id => compareIds(id, top) >= 0)) return null;
-        return ids.filter(id => compareIds(id, from) > 0).length;
-    } catch {
-        return null;
-    }
-}
-
-const okCount = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
-/** A kept state that adds up: counts that are counts, ids that are ids, before + after = count. */
-function wholeUnread(u: Unread): boolean {
-    const idOrNone = (v: unknown) => v === undefined || v === null || (typeof v === "string" && ID_RE.test(v));
-    if (!okCount(u.count) || typeof u.channelId !== "string" || (u.ackId !== null && !(typeof u.ackId === "string" && ID_RE.test(u.ackId))) || !idOrNone(u.top)) return false;
-    if (u.split === undefined) return true;
-    const sp = u.split;
-    return sp !== null && typeof sp === "object" && okCount(sp.before) && okCount(sp.after) && sp.before + sp.after === u.count
-        && typeof sp.splitAck === "string" && ID_RE.test(sp.splitAck) && idOrNone(sp.top);
-}
-
-/** The loaded messages after `from` up to and including `to`; null when `from` is unknown or not loaded (not exact). Never throws. */
-function between(from: string | null, to: string, loadedIds?: () => readonly string[]): number | null {
-    if (!loadedIds || from === null) return null;
-    try {
-        const ids = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id));
-        if (!ids.some(id => compareIds(id, from) <= 0)) return null;
-        return ids.filter(id => compareIds(id, from) > 0 && compareIds(id, to) <= 0).length;
-    } catch {
-        return null;
-    }
-}
-
-/**
- * The part Discord read (`before`, from `from` up to `to`), less the ones
- * deleted since: the loaded messages in that range when the window holds both
- * ends (exact), never more than `before`; else `before` as it is.
- */
-function readPartNow(before: number, from: string | null, to: string, loadedIds?: () => readonly string[]): number {
-    if (!loadedIds || from === null || before === 0) return before;
-    try {
-        const ids = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id));
-        if (!ids.some(id => compareIds(id, from) <= 0) || !ids.some(id => compareIds(id, to) >= 0)) return before;
-        return Math.min(before, ids.filter(id => compareIds(id, from) > 0 && compareIds(id, to) <= 0).length);
-    } catch {
-        return before;
-    }
+    const more = rs.isEstimated?.(channelId) === true;
+    return { channelId, guildId, ackId, count, more, source: more ? "discord-estimated" : "discord", top, ...(more ? {} : { exact: true }) };
 }
 
 /** What kind of chat (status.json `summary.kind`). */
@@ -569,15 +444,32 @@ export interface DoneBook {
     marks: Map<string, string>;
     /** No new offers before this time (ms since epoch); 0: none. */
     limitUntil: number;
+    /** channel -> Discord's count and read point when its mark was set (MarkBase), when known. */
+    bases: Map<string, MarkBase>;
 }
 
-export const emptyDoneBook = (): DoneBook => ({ marks: new Map(), limitUntil: 0 });
+/**
+ * The messages from Discord's read point `ack` to the mark, `count` of them,
+ * NEVER fewer than there are (a base too low would offer summarised messages
+ * again): the messages the summary's fetch saw when it reached the read point,
+ * else Discord's own exact count then (it holds every message up to the mark,
+ * and maybe a few newer ones: late, never wrong). An estimate or a 0 is never
+ * a base (no base: the loaded window counts). While Discord's read point is
+ * still `ack`, the messages after the mark are Discord's count now less
+ * `count` (countAfterMark), whatever the loaded window holds: Discord opens a
+ * long unread chat at its oldest unread message, so the newest ones are often
+ * not loaded at all.
+ */
+export interface MarkBase { mark: string; ack: string | null; count: number; }
+
+export const emptyDoneBook = (): DoneBook => ({ marks: new Map(), limitUntil: 0, bases: new Map() });
 
 function trimDoneBook(b: DoneBook): void {
     while (b.marks.size > SUMMARY_DONE_CAP) {
         const oldest = b.marks.keys().next();
         if (oldest.done) break;
         b.marks.delete(oldest.value);
+        b.bases.delete(oldest.value);
     }
 }
 
@@ -585,7 +477,7 @@ function trimDoneBook(b: DoneBook): void {
 export function parseDoneBook(raw: unknown): DoneBook {
     const book = emptyDoneBook();
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return book;
-    const o = raw as { marks?: unknown; limitUntil?: unknown; };
+    const o = raw as { marks?: unknown; limitUntil?: unknown; bases?: unknown; };
     if (Array.isArray(o.marks)) {
         for (const e of o.marks) {
             if (!Array.isArray(e) || e.length !== 2) continue;
@@ -596,14 +488,26 @@ export function parseDoneBook(raw: unknown): DoneBook {
             book.marks.set(ch, had !== undefined && compareIds(had, id) > 0 ? had : id);
         }
     }
+    if (Array.isArray(o.bases)) {
+        for (const e of o.bases) {
+            // Four fields; a five-field base (a test build's, maybe Discord's estimate) is not trusted.
+            if (!Array.isArray(e) || e.length !== 4) continue;
+            const [ch, mark, ack, count] = e as unknown[];
+            // Only for the mark the book has: a base of an older mark says nothing.
+            if (typeof ch !== "string" || typeof mark !== "string" || book.marks.get(ch) !== mark) continue;
+            if (!(ack === null || (typeof ack === "string" && ID_RE.test(ack))) || !Number.isSafeInteger(count) || (count as number) <= 0) continue;
+            book.bases.set(ch, { mark, ack: ack as string | null, count: Math.min(count as number, SUMMARY_COUNT_MAX) });
+        }
+    }
     trimDoneBook(book);
     if (typeof o.limitUntil === "number" && Number.isFinite(o.limitUntil) && o.limitUntil > 0) book.limitUntil = o.limitUntil;
     return book;
 }
 
 /** The book as stored: plain JSON, the oldest mark first. */
-export function serializeDoneBook(b: DoneBook): { v: 1; marks: Array<[string, string]>; limitUntil?: number; } {
-    return { v: 1, marks: [...b.marks], ...(b.limitUntil > 0 ? { limitUntil: b.limitUntil } : {}) };
+export function serializeDoneBook(b: DoneBook): { v: 1; marks: Array<[string, string]>; limitUntil?: number; bases?: Array<[string, string, string | null, number]>; } {
+    const bases = [...b.bases].filter(([ch, x]) => b.marks.get(ch) === x.mark).map(([ch, x]): [string, string, string | null, number] => [ch, x.mark, x.ack, x.count]);
+    return { v: 1, marks: [...b.marks], ...(b.limitUntil > 0 ? { limitUntil: b.limitUntil } : {}), ...(bases.length > 0 ? { bases } : {}) };
 }
 
 /** The next midnight, UTC (the relay's day). */
@@ -615,19 +519,17 @@ export function nextUtcMidnight(now: number): number {
 /**
  * What Discord has unread AFTER the reader's mark (the newest message a
  * summary covered, or the newest a free tap let go), as one live look.
- * `unread` is what was kept this visit, `live` what Discord has unread NOW
- * (null: nothing; left out: `unread` is Discord's own).
+ * `unread` is what the count is for (Discord's look, or the one a failed
+ * press was for), `live` what Discord has unread NOW (null: nothing; left
+ * out: `unread` is Discord's own).
  *  - `unread` starts at or after the mark: `unread` as it is.
  *  - Else it counts from the LATER of the mark and Discord's last read
  *    message: Discord's last read message at or past the mark, Discord's own
  *    unread after it (a message the reader watched arrive is read, never
  *    counted); before the mark, the loaded messages after the mark (all
  *    unread in Discord), never more than Discord counts. Nothing unread in
- *    Discord: nothing.
- * Null when none are. The controller keeps these looks as KEPT says
- * (mergeUnread), so unread messages after a mark that Discord reads later
- * (the reader comes back to the window) stay offered, as in a channel never
- * summarised.
+ *    Discord (its bar is gone): nothing.
+ * Null when none are.
  */
 export function afterMark(unread: Unread | null, mark: string | null | undefined, loadedIds: () => readonly string[], live: Unread | null = unread): Unread | null {
     if (unread === null || mark == null || compareAcks(unread.ackId, mark) >= 0) return unread;
@@ -641,10 +543,64 @@ export function afterMark(unread: Unread | null, mark: string | null | undefined
     const covers = ids.some(id => compareIds(id, mark) <= 0);
     // Exact when the window also holds Discord's newest message: every message after the mark is in it.
     const exact = covers && typeof live.top === "string" && ids.some(id => compareIds(id, live.top!) >= 0);
-    // None after the mark: exactly none (deleted) is a count of 0, so a kept count for them goes; else unknown.
-    if (newer.length === 0) return exact ? { channelId: unread.channelId, guildId: unread.guildId, ackId: mark, count: 0, more: false, source: "after-summary", top: live.top, exact: true } : null;
+    if (newer.length === 0) return null;
     const count = live.more ? newer.length : Math.min(newer.length, live.count);
     return { channelId: unread.channelId, guildId: unread.guildId, ackId: mark, count, more: !covers, source: "after-summary", ...(live.top ? { top: live.top } : {}), ...(exact ? { exact: true } : {}) };
+}
+
+/** Messages in (from, to] in the loaded window, only when it holds both ends (from or older, to or newer); else null. Never throws. */
+function loadedBetween(from: string | null, to: string, loadedIds: () => readonly string[]): number | null {
+    try {
+        const ids = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id));
+        if (!ids.some(id => compareIds(id, to) >= 0)) return null;
+        if (from !== null && !ids.some(id => compareIds(id, from) <= 0)) return null;
+        return ids.filter(id => (from === null || compareIds(id, from) > 0) && compareIds(id, to) <= 0).length;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The messages after a mark, from DISCORD'S OWN COUNT (owner, 2026-12-19:
+ * the loaded window sits at the oldest unread message, so counting loaded
+ * messages missed new ones and the offer never came).
+ *  - Discord's read point at or past the mark: Discord's count as it is.
+ *  - Discord's read point still where it was at the mark (`base.ack`):
+ *    Discord's count less `base.count` (never below 0: deleted ones).
+ *  - Discord's count an estimate: it may be high as well as low, so never
+ *    more than the loaded messages after the mark (all unread in Discord,
+ *    so certainly new), shown with "+"; nothing held from it. Usually that
+ *    is nothing until Discord's count is exact: late, never wrong.
+ *  - It moved, still before the mark (mark unread, another device): Discord's
+ *    count less the messages up to the mark, when the loaded window holds
+ *    that range; else `held` (the last value worked out), never more than
+ *    Discord's count; else undefined (not known: the caller falls back to the
+ *    loaded messages after the mark, a lower bound).
+ * `known` is the value worked out (to hold), null when it was not.
+ */
+export function countAfterMark(live: Unread | null, base: MarkBase, loadedIds: () => readonly string[], held: number | null): { unread: Unread | null | undefined; known: number | null; } {
+    if (live === null) return { unread: null, known: null };
+    if (compareAcks(live.ackId, base.mark) >= 0) return { unread: live, known: null };
+    let n: number | null = null;
+    let known: number | null = null;
+    if (compareAcks(live.ackId, base.ack) === 0) n = known = Math.max(0, live.count - base.count);
+    else {
+        const upToMark = loadedBetween(live.ackId, base.mark, loadedIds);
+        if (upToMark !== null) n = known = Math.max(0, live.count - upToMark);
+        else if (held !== null) n = Math.min(held, live.count);
+    }
+    if (n === null) return { unread: undefined, known: null };
+    if (live.more) {
+        // An estimate proves nothing: only the loaded messages after the mark are certainly new.
+        let proven = 0;
+        try { proven = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id) && compareIds(id, base.mark) > 0).length; } catch { proven = 0; }
+        n = Math.min(n, proven);
+        known = null;
+    }
+    const count = Math.min(n, live.count);
+    const more = live.more;
+    const unread: Unread | null = count === 0 ? null : { channelId: live.channelId, guildId: live.guildId, ackId: base.mark, count, more, source: "after-summary", ...(live.top ? { top: live.top } : {}), ...(more ? {} : { exact: true }) };
+    return { unread, known };
 }
 
 /** The later of two marks. */
@@ -753,23 +709,15 @@ interface Result {
     /** The newest message it covers. */
     mark: string;
     guildId: string | null;
+    /** Discord's count and read point when its messages were fetched (null: Discord could not be read then). */
+    base: MarkBase | null;
     /** Drawn in an open panel at least once: its messages are done. */
     seen: boolean;
 }
 
 interface ChannelState {
-    /** What Discord said was unread this visit, kept as KEPT says. */
-    kept: Unread | null;
-    /** What Discord has unread now (its last look). */
+    /** What Discord has unread now (its last look; null: nothing, so no bar). */
     live: Unread | null;
-    /**
-     * After a mark: Discord's looks after it (afterMark), kept as KEPT says
-     * (mergeUnread), for that mark only. Built from looks whose read point is
-     * at or past the mark, so a message the reader watched arrive (read at
-     * once) is never in it; one that came unread stays when Discord reads it
-     * later. Reset with `kept` when the reader leaves.
-     */
-    after: { mark: string; kept: Unread | null; } | null;
     job: Job | null;
     /** The visit's summary: open, closed (reopen), or landed while the reader was away. */
     result: Result | null;
@@ -789,7 +737,7 @@ export interface SummaryController {
     onChannelSelect(channelId: string): void;
     /** Read Discord again for `channelId` (a new message, focus back), when it is selected or on screen. Never throws. */
     refresh(channelId: string): void;
-    /** Discord's Mark As Read (a manual ack of everything) in `channelId`: the panel, the kept offer and the summary go. */
+    /** Discord's Mark As Read (a manual ack of everything) in `channelId`: the panel and the summary go. */
     markedRead(channelId: string): void;
     /** The channel is gone (deleted, or no access any more): its state and its mark go. */
     forget(channelId: string): void;
@@ -819,8 +767,7 @@ const errorClass = (e: unknown): string => {
 };
 const sameUnread = (a: Unread | null, b: Unread | null) =>
     a === b || (a !== null && b !== null && a.channelId === b.channelId && a.ackId === b.ackId && a.count === b.count && a.more === b.more && a.source === b.source
-        && (a.top ?? null) === (b.top ?? null) && (a.exact === true) === (b.exact === true)
-        && a.split?.before === b.split?.before && a.split?.splitAck === b.split?.splitAck && a.split?.after === b.split?.after && (a.split?.top ?? null) === (b.split?.top ?? null));
+        && (a.top ?? null) === (b.top ?? null) && (a.exact === true) === (b.exact === true));
 const validId = (v: unknown): v is string => typeof v === "string" && ID_RE.test(v);
 const isThenable = (v: unknown): v is PromiseLike<unknown> => v !== null && typeof v === "object" && typeof (v as { then?: unknown; }).then === "function";
 
@@ -831,6 +778,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
     const mounted: Record<MountPlace, Map<string, number>> = { bluebar: new Map(), chatbutton: new Map(), panel: new Map(), spark: new Map() };
     const subs = new Set<() => void>();
     const barSent = new Set<string>();
+    /** Per channel, the last count after the mark worked out (countAfterMark), held while it cannot be worked out. */
+    const held = new Map<string, { mark: string; value: number; }>();
     /** Why the last read of Discord failed, per channel (status.json). */
     const failed = new Map<string, { reason: SummaryReason; error?: string; }>();
     /** Bumped by reset(): an answer of an older generation is dropped. */
@@ -858,7 +807,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
 
     function stateOf(channelId: string): ChannelState {
         let s = states.get(channelId);
-        if (!s) states.set(channelId, s = { kept: null, live: null, after: null, job: null, result: null, panel: false, error: null, hidden: false, away: false, openOnReturn: false });
+        if (!s) states.set(channelId, s = { live: null, job: null, result: null, panel: false, error: null, hidden: false, away: false, openOnReturn: false });
         return s;
     }
     const idle = (s: ChannelState) => !s.job && !s.result && !s.panel && !s.error && !s.hidden && !s.away;
@@ -879,6 +828,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
                 states.clear();
                 failed.clear();
                 barSent.clear();
+                held.clear();
             }
             bookFor = acct;
             ready = false;
@@ -920,13 +870,15 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         }
     }
 
-    /** Everything up to `id` in `channelId` is done (never moves back). */
-    function setMark(channelId: string, id: string | null | undefined): void {
+    /** Everything up to `id` in `channelId` is done (never moves back). `base`: Discord's count and read point then. */
+    function setMark(channelId: string, id: string | null | undefined, base: MarkBase | null): void {
         if (!validId(id) || !bookReady()) return;
         const had = book.marks.get(channelId);
         if (had !== undefined && compareIds(had, id) >= 0) return;
         book.marks.delete(channelId);
         book.marks.set(channelId, id);
+        if (base !== null && base.mark === id) book.bases.set(channelId, base);
+        else book.bases.delete(channelId);
         trimDoneBook(book);
         saveBook();
     }
@@ -938,7 +890,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
 
     /* ------------------------------------------------------- discord -- */
 
-    /** Read Discord for `channelId` and merge with what was kept. True when it changed. */
+    /** Read Discord for `channelId`. True when it changed. */
     function observe(channelId: string): boolean {
         // An account switch clears the last account's state before Discord is read for the new one.
         bookReady();
@@ -956,38 +908,57 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         }
         let live: Unread | null;
         try {
-            live = liveUnread(rs, channelId, d.guildOf(channelId), () => d.loadedIds(channelId));
+            live = liveUnread(rs, channelId, d.guildOf(channelId));
         } catch (e) {
             d.log(`the unread state could not be read: ${whyOf(e)}`);
             failed.set(channelId, { reason: "error", error: errorClass(e) });
             return false;
         }
-        failed.delete(channelId);
+        const wasFailed = failed.delete(channelId);
         const s = states.get(channelId);
-        const prev = s?.kept ?? null;
-        let ackNow: string | null = null;
-        try { const v = rs.ackMessageId(channelId); ackNow = validId(v) ? v : null; } catch { ackNow = null; }
-        let next = mergeUnread(prev, live, () => d.loadedIds(channelId), ackNow);
-        // An open panel keeps what it summarises, whatever Discord marks read.
-        if (next === null && s?.panel) next = prev;
-        const mark = markOf(channelId);
-        const prevAfter = mark !== null && s?.after?.mark === mark ? s.after.kept : null;
-        let after: Unread | null = prevAfter;
-        try {
-            if (mark !== null) after = afterKept(channelId, mark, live, prevAfter);
-        } catch (e) {
-            // The loaded messages could not be read: the kept state after the mark stays as it was.
-            d.log(`the messages after the summary could not be counted: ${whyOf(e)}`);
-        }
-        if (sameUnread(prev, next) && sameUnread(s?.live ?? null, live) && (s?.after?.mark ?? null) === mark && sameUnread(prevAfter, after)) return false;
-        if (next === null && after === null && s && idle(s)) states.delete(channelId);
-        else if (next !== null || after !== null || s) {
-            const st = stateOf(channelId);
-            st.kept = next;
-            st.live = live;
-            st.after = mark === null ? null : { mark, kept: after };
-        }
+        // Discord read the chat (its bar is gone) with a SEEN summary closed: its "✦ Summary" ends; a later bar never carries it.
+        if (live === null && s && endSeen(channelId, s)) return true;
+        if (!wasFailed && sameUnread(s?.live ?? null, live)) return false;
+        // Nothing unread and nothing open: no state. An open panel, a job or a summary keep theirs.
+        if (live === null && s && idle(s)) states.delete(channelId);
+        else if (live !== null || s) stateOf(channelId).live = live;
         return true;
+    }
+
+    /** A seen summary, closed, while Discord counts nothing: it goes (and the state with it when nothing else is left). True when it went. */
+    function endSeen(channelId: string, s: ChannelState): boolean {
+        if (!s.result?.seen || s.panel || s.job) return false;
+        s.result = null;
+        s.live = null;
+        if (idle(s) && states.get(channelId) === s) states.delete(channelId);
+        return true;
+    }
+
+    /**
+     * The base of a mark at `mark` (MarkBase), or null (the loaded messages
+     * count then). `fetch`: what the summary's fetch saw, from `from` (the
+     * read point it fetched from, or an earlier mark) to the mark, `seen`
+     * messages, `complete` when it reached `from`. Exact from the fetch when it
+     * reached Discord's read point (or an earlier mark whose base starts
+     * there); else Discord's own count, only when exact and above 0.
+     */
+    function baseNow(channelId: string, mark: string | null | undefined, fetch?: { from: string | null; seen: number; complete: boolean; }): MarkBase | null {
+        if (!validId(mark)) return null;
+        try {
+            const rs = d.readState();
+            if (!rs) return null;
+            const ack = idOrNull(rs.ackMessageId(channelId));
+            if (fetch?.complete && fetch.seen > 0) {
+                if (compareAcks(fetch.from, ack) === 0) return { mark, ack, count: Math.min(fetch.seen, SUMMARY_COUNT_MAX) };
+                const b = fetch.from === null ? null : baseOf(channelId, fetch.from);
+                if (b !== null && compareAcks(b.ack, ack) === 0) return { mark, ack, count: Math.min(b.count + fetch.seen, SUMMARY_COUNT_MAX) };
+            }
+            const u = liveUnread(rs, channelId, null);
+            return u !== null && !u.more ? { mark, ack, count: u.count } : null;
+        } catch (e) {
+            d.log(`the unread state could not be read for the summary mark: ${whyOf(e)}`);
+            return null;
+        }
     }
 
     /** Discord's last read message now (null: nothing read, or unknown). */
@@ -1009,23 +980,30 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         const r = states.get(channelId)?.result;
         return laterMark(book.marks.get(channelId), r?.mark);
     };
+    /** The base of the mark that counts (markOf), or null. */
+    const baseOf = (channelId: string, mark: string): MarkBase | null => {
+        const r = states.get(channelId)?.result;
+        if (r && r.mark === mark && r.base) return r.base;
+        const b = book.bases.get(channelId);
+        return b && b.mark === mark ? b : null;
+    };
 
-    /** The kept state after `mark`: `prev` (kept for that mark) merged with Discord's look after it. Throws only what afterMark throws. */
-    function afterKept(channelId: string, mark: string, live: Unread | null, prev: Unread | null): Unread | null {
-        const loaded = () => d.loadedIds(channelId);
-        return mergeUnread(prev, afterMark(live, mark, loaded, live), loaded, liveAck(channelId));
-    }
-
-    /** What is new for the reader in `channelId`: Discord's (and kept) unread, after their mark. */
+    /** What is new for the reader in `channelId`: Discord's unread now (`raw`), after their mark (`offer`). */
     function offerOf(channelId: string): { raw: Unread | null; offer: Unread | null; } {
-        const s = states.get(channelId);
-        const raw = s?.kept ?? null;
+        const raw = states.get(channelId)?.live ?? null;
         try {
             const mark = markOf(channelId);
-            // No mark, or this visit's unread starts after it: the visit's own (KEPT).
-            if (mark === null || (raw !== null && compareAcks(raw.ackId, mark) >= 0)) return { raw, offer: raw };
-            // Else what came after the mark, kept as in a channel never summarised (the stored looks plus Discord's now).
-            return { raw, offer: afterKept(channelId, mark, s?.live ?? null, s?.after?.mark === mark ? s.after.kept : null) };
+            if (mark === null) return { raw, offer: raw };
+            const loaded = () => d.loadedIds(channelId);
+            const base = baseOf(channelId, mark);
+            if (base !== null) {
+                const h = held.get(channelId);
+                const { unread, known } = countAfterMark(raw, base, loaded, h && h.mark === mark ? h.value : null);
+                if (known !== null) held.set(channelId, { mark, value: known });
+                if (unread !== undefined) return { raw, offer: unread };
+            }
+            // No base (a mark from before 0.2.17's bases, or Discord unreadable then): the loaded messages after the mark, a lower bound.
+            return { raw, offer: afterMark(raw, mark, loaded) };
         } catch (e) {
             d.log(`the messages after the summary could not be counted: ${whyOf(e)}`);
             failed.set(channelId, { reason: "error", error: errorClass(e) });
@@ -1040,24 +1018,29 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
     const isMounted = (place: MountPlace, channelId: string) => (mounted[place].get(channelId) ?? 0) > 0;
     /** Where the panel of `channelId` is drawn now: at the top while the host is there, else above the message box. */
     const panelWhere = (channelId: string): PanelWhere => isMounted("panel", channelId) ? "top" : "popout";
+    /** A summary of this visit the reader has not seen yet. */
+    const unseen = (channelId: string): boolean => { const r = states.get(channelId)?.result; return r != null && !r.seen; };
     const sparkHidden = (): boolean => { try { return d.sparkHidden?.() === true; } catch { return false; } };
 
     /** What the button is in `channelId` now, and why. The caller guards. */
     function decide(channelId: string): Decision {
         const s = states.get(channelId);
-        if (d.off()) return { kind: null, reason: "off-switch", unread: s?.kept ?? null };
+        if (d.off()) return { kind: null, reason: "off-switch", unread: s?.live ?? null };
         if (s?.job) return { kind: "busy", reason: "shown", unread: s.job.unread };
-        if (s?.panel && (s.result || s.error)) return { kind: null, reason: "panel-open", unread: s.kept };
+        if (s?.panel && (s.result || s.error)) return { kind: null, reason: "panel-open", unread: s.live };
         // Discord could not be read: nothing (and status.json says why).
         const f = failed.get(channelId);
-        if (f) return { kind: null, reason: f.reason, unread: s?.kept ?? null };
-        if (!bookReady()) return { kind: null, reason: "starting", unread: s?.kept ?? null };
+        if (f) return { kind: null, reason: f.reason, unread: s?.live ?? null };
+        if (!bookReady()) return { kind: null, reason: "starting", unread: s?.live ?? null };
         const { raw, offer } = offerOf(channelId);
         // Counting after the mark failed just now: nothing.
         const g = failed.get(channelId);
         if (g) return { kind: null, reason: g.reason, unread: null };
         if (s?.hidden) return { kind: null, reason: "dismissed", unread: offer };
-        const reopen = s?.result ? "reopen" as const : null;
+        // A summary paid for and not seen yet comes first: a new offer only once it is seen (a press never replaces it).
+        if (s?.result && !s.result.seen) return { kind: "reopen", reason: "reopen", unread: offer };
+        // "✦ Summary" again: a seen summary only inside Discord's bar while it is there.
+        const reopen = s?.result && raw !== null ? "reopen" as const : null;
         if (offer !== null && offer.count >= SUMMARY_MIN_UNREAD) {
             if (!d.paid()) return { kind: "free", reason: "shown", unread: offer };
             if (limited()) return { kind: reopen, reason: "limit", unread: offer };
@@ -1098,6 +1081,9 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             if (dec.kind !== null) {
                 if (isMounted("bluebar", channelId)) {
                     where = "bluebar";
+                } else if (dec.kind === "reopen") {
+                    // A seen summary only inside Discord's bar; one not seen yet as a dot on ✦.
+                    where = !unseen(channelId) || !isMounted("chatbutton", channelId) ? "none" : "chatbutton";
                 } else {
                     where = isMounted("chatbutton", channelId) ? "chatbutton" : "none";
                     if (dec.reason === "shown") {
@@ -1134,10 +1120,11 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         const s = states.get(channelId);
         failed.delete(channelId);
         if (!s) return;
-        // A summary the reader asked for and has not seen yet: it opens on return (if still new then).
-        const waiting = s.result !== null && !s.result.seen && (s.panel || s.openOnReturn);
-        s.kept = null;
-        s.after = null;
+        // A summary paid for and not seen yet is kept (no mark yet: dropped, the same messages would be paid for again).
+        // On return, while its messages are still new: open if the reader wanted it open, else "✦ Summary" / the dot.
+        const unseenPaid = s.result !== null && !s.result.seen;
+        const wanted = unseenPaid && (s.panel || s.openOnReturn);
+        s.live = null;
         s.error = null;
         s.hidden = false;
         s.panel = false;
@@ -1147,9 +1134,9 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             s.away = true;
             return;
         }
-        if (waiting) {
+        if (unseenPaid) {
             s.away = true;
-            s.openOnReturn = true;
+            s.openOnReturn = wanted;
             return;
         }
         // A summary seen, or never wanted, is gone for good.
@@ -1168,11 +1155,11 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         const r = s.result;
         const open = s.openOnReturn;
         s.openOnReturn = false;
-        if (r !== null && !r.seen && open) {
+        if (r !== null && !r.seen) {
             // Only while its messages are still new: unread in Discord, and not covered by a summary since.
             const mark = book.marks.get(channelId) ?? null;
             if (compareAcks(liveAck(channelId), r.mark) < 0 && (mark === null || compareIds(mark, r.mark) < 0)) {
-                s.panel = true;
+                s.panel = open;
                 return;
             }
         }
@@ -1208,7 +1195,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
 
     function markedRead(channelId: string): void {
         if (!states.has(channelId)) return;
-        // Everything is read: the kept offer, the summary and a job on its way go.
+        // Everything is read: the summary and a job on its way go.
         // Discord is read again at the next draw (after its store took the ack).
         states.delete(channelId);
         report(channelId);
@@ -1220,6 +1207,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         states.delete(channelId);
         failed.delete(channelId);
         barSent.delete(channelId);
+        held.delete(channelId);
+        book.bases.delete(channelId);
         if (book.marks.delete(channelId)) saveBook();
         changed();
     }
@@ -1231,8 +1220,9 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             if (!validId(channelId)) return null;
             if (observe(channelId)) changedSoon();
             const dec = placed(channelId);
-            // On ✦ only while Discord's blue bar does not carry it.
-            const out = dec.kind === null || (place === "chatbutton" && isMounted("bluebar", channelId)) ? null : textOf(dec.kind, place, dec.unread);
+            // On ✦ only while Discord's blue bar does not carry it. A seen summary reopens only inside the bar (never a dot);
+            // one not seen yet (paid for, closed while it loaded) shows one dot on ✦.
+            const out = dec.kind === null || (place === "chatbutton" && (isMounted("bluebar", channelId) || (dec.kind === "reopen" && !unseen(channelId)))) ? null : textOf(dec.kind, place, dec.unread);
             if (out !== null && out.kind === "offer" && !barSent.has(channelId)) {
                 barSent.add(channelId);
                 d.event("sum_bar");
@@ -1309,7 +1299,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
                 // Drawn: the reader sees it, so its messages are done (never offered again).
                 r.seen = true;
                 // All of them, also when the model read only the latest (the panel says so): never the same summary twice.
-                setMark(channelId, r.mark);
+                setMark(channelId, r.mark, r.base);
                 changedSoon();
             }
             return v;
@@ -1326,6 +1316,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             s.panel = false;
             s.error = null;
             if (s.job) s.job.wanted = false;
+            // Closed after Discord read the chat: a seen summary ends here.
+            if (s.live === null) endSeen(channelId, s);
             report(channelId);
         } catch (e) {
             d.log(`the summary panel could not close: ${whyOf(e)}`);
@@ -1347,6 +1339,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
     async function press(channelId: string): Promise<void> {
         try {
             if (!validId(channelId)) return;
+            // Discord's count now, not the last draw's: a press acts on what is true now.
+            observe(channelId);
             const s = states.get(channelId);
             const dec = placed(channelId);
             if (dec.kind === "busy" && s?.job) {
@@ -1358,7 +1352,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             } else if (dec.kind === "free") {
                 d.event("sum_free_tap");
                 // One tap lets these messages go: no offer again until 30 newer ones.
-                setMark(channelId, newestOf(channelId, dec.unread));
+                const upTo = newestOf(channelId, dec.unread);
+                setMark(channelId, upTo, baseNow(channelId, upTo));
                 report(channelId);
                 changed();
                 d.openPlan();
@@ -1430,6 +1425,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         const newest = messages.at(-1)?.id ?? null;
         // Nothing there any more (deleted): no offer this visit.
         if (newest === null) { fail(SUMMARY_COPY.nothing, false, true); return; }
+        // The messages from Discord's read point to the mark: what comes later counts toward the next summary.
+        const base = baseNow(channelId, newest, { from: unread.ackId, seen: messages.length, complete: fetched.complete });
         let body: ReturnType<typeof summaryBody>;
         try {
             let markup: MarkupResolvers | undefined;
@@ -1442,7 +1439,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         }
         if (body === null) {
             // Nothing in them a person wrote: these messages are done.
-            setMark(channelId, newest);
+            setMark(channelId, newest, base);
             fail(SUMMARY_COPY.nothing, false);
             return;
         }
@@ -1468,11 +1465,13 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             const result: Result = {
                 summary: res.summary, count: body.count, covered: messages.length, total: Math.max(unread.count, messages.length),
                 persons: body.total, read, complete: fetched.complete,
-                more: unread.more, mark: newest, guildId: unread.guildId ?? d.guildOf(channelId), seen: false
+                more: unread.more, mark: newest, guildId: unread.guildId ?? d.guildOf(channelId), base, seen: false
             };
             finish(() => {
                 if (s.away) {
-                    if (job.wanted) { s.result = result; s.openOnReturn = true; }
+                    // Paid for: kept for the return also when the panel was closed (it shows as "✦ Summary" / the dot then).
+                    s.result = result;
+                    s.openOnReturn = job.wanted;
                     return;
                 }
                 s.result = result;
@@ -1488,7 +1487,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         }
         if (res.error === "ai_required" || res.error === "not_linked") {
             // As a free tap: these messages are let go, and the plan panel opens (only where the reader is).
-            setMark(channelId, newest);
+            setMark(channelId, newest, base);
             const here = !s.away;
             finish(() => { s.panel = false; s.error = null; });
             if (here) d.openPlan();
@@ -1529,6 +1528,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             states.clear();
             failed.clear();
             barSent.clear();
+            held.clear();
             for (const m of Object.values(mounted)) m.clear();
             current = null;
             book = emptyDoneBook();

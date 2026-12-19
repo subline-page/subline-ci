@@ -5199,9 +5199,8 @@ function catchUp(channelId: string, opts: CatchUpOptions = {}) {
 
 function onChannelSelect({ channelId }: { channelId: string; }) {
     if (!channelId) return;
-    // The chat summary reads the unread state now, before Discord marks the
-    // channel read, and drops what it kept for the channel left (chatSummary.ts
-    // KEPT). Never throws.
+    // The chat summary reads Discord's unread count for the channel opened and
+    // drops the summary of the channel left (chatSummary.ts). Never throws.
     summaryController?.onChannelSelect(channelId);
     // The backlog may not be fetched yet for a channel not visited this
     // session, so the history load that follows is still part of THIS open and
@@ -7566,7 +7565,7 @@ function summaryOnMessage(payload: any): void {
 }
 
 /**
- * Mark As Read drops what was kept; any other ack is read again. Mark As
+ * Mark As Read drops the summary and its panel; any other ack is read again. Mark As
  * Read is a manual ack of everything (Discord's bar button, the channel menu,
  * Escape: no messageId). A manual ack WITH a messageId is a single message
  * or an Undo, which can move the read mark back: read again, nothing dropped.
@@ -7604,6 +7603,12 @@ const SUMMARY_EVENTS: Array<[string, (payload: any) => void]> = [
     ["MESSAGE_CREATE", summaryOnMessage],
     ["LOAD_MESSAGES_SUCCESS", summaryOnMessage],
     ["CHANNEL_ACK", summaryOnAck],
+    // Another device read (or marked unread) the chat: Discord moves its count in its own MESSAGE_ACK handler
+    // (payload { channelId, messageId, manual, newMentionCount, version }, web bundle 2026-12-18); the offer follows it.
+    ["MESSAGE_ACK", summaryOnMessage],
+    // Discord's count goes down with deleted unread messages: the offer follows it at once.
+    ["MESSAGE_DELETE", summaryOnMessage],
+    ["MESSAGE_DELETE_BULK", summaryOnMessage],
     ["WINDOW_FOCUS", summaryOnFocus],
     ["CHANNEL_DELETE", summaryOnDelete],
     ["THREAD_DELETE", summaryOnDelete]

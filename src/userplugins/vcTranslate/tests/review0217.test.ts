@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-    afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, mergeUnread, messageText,
+    afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, messageText,
     nextUtcMidnight, parseDoneBook, type RawMessage, serializeDoneBook, SUMMARY_COPY, SUMMARY_DONE_CAP, SUMMARY_LIMIT_MAX_MS, SUMMARY_MAX_MESSAGES,
     SUMMARY_MIN_UNREAD, SUMMARY_PAGE, SUMMARY_SEND_BYTES, summaryBody, type SummaryDeps, type SummaryDiag, type Unread,
     MIDDLE_MARK, SUMMARY_SEND_CHARS, SUMMARY_SEND_TEXT, summaryCovers
@@ -131,46 +131,6 @@ function slowSend() {
 
 const badge = (c: ReturnType<typeof createSummaryController>) => c.view(CH, "chatbutton")?.text ?? null;
 
-describe("ATTACK count", () => {
-    it("A1 partial read while the old read point is not loaded: the count must stay 40, not 60", () => {
-        // 80 messages, read up to 39 (40 unread). Discord has only the newest 10 loaded.
-        const { d, c } = setup({ window: 10 });
-        expect(badge(c)).toBe("40");
-        // Discord's read point moves to 59 (20 of the 40 read, 20 left). No message arrived.
-        d.state.ackN = 59;
-        expect(badge(c)).toBe("40");
-    });
-    it("A2 repeated partial reads, old read point not loaded: never more than the 40 that exist", () => {
-        const { d, c } = setup({ window: 10 });
-        badge(c);
-        for (const a of [49, 59, 69]) { d.state.ackN = a; badge(c); }
-        expect(badge(c)).toBe("40");
-    });
-    it("A3 reader entered with 40 unread and watched 1,000 messages live (Discord read each): the badge stays 40", () => {
-        // Discord's real order (ReadStateStore MESSAGE_CREATE, web bundle 2026-12-18): the reader at the bottom of the open,
-        // focused chat gets each new message marked read INSIDE Discord's MESSAGE_CREATE handler (ack() sets
-        // ackMessageId and unreadCount = 0 at once; only the server call waits 3 s), and the Dispatcher runs plugin
-        // subscriptions after every store handler (_dispatch). So a watched message is never seen unread: it arrives read.
-        const { d, c } = setup();
-        d.ackAll(); c.refresh(CH);
-        for (let i = 0; i < 1000; i++) { d.arrive(1); d.ackAll(); c.refresh(CH); badge(c); }
-        expect(badge(c)).toBe("40");
-        // One message the reader did NOT see arrive (scrolled up, window in the background): that one counts, once.
-        d.arrive(1); c.refresh(CH);
-        for (let i = 0; i < 20; i++) expect(badge(c)).toBe("41");
-    });
-    it("A3b (the reviewer's literal order) each message seen UNREAD before Discord reads it arrived while the chat was not on screen: counted once each", () => {
-        // In Discord this order happens only when the reader did not see the message arrive (scrolled up, away from
-        // the window, idle): ReadStateStore leaves it unread, and reads it later when the reader comes back to it.
-        // The reviewer's rule counts those; each counts once, however often the button is drawn.
-        const { d, dp, c } = setup();
-        d.ackAll(); c.refresh(CH);
-        for (let i = 0; i < 1000; i++) { d.arrive(1); c.refresh(CH); d.ackAll(); c.refresh(CH); badge(c); }
-        expect(badge(c)).toBe("999+");
-        expect(lastDiag(dp)).toMatchObject({ unread: 1040, source: "kept" });
-    });
-});
-
 describe("ATTACK partial coverage", () => {
     it("A4 relay covers fewer than sent (e.g. drops one it found empty): after reading the summary, the same messages are offered again and each press costs a daily slot", async () => {
         let sends = 0;
@@ -204,9 +164,9 @@ describe("ATTACK partial coverage", () => {
 
 /* ---------------------------------------------------------------------------
  * Worst cases per item of the 0.2.17 review (one test per row of the table in
- * the hand-off). The reviewer's A1-A5 above stay as they were written, except
- * A3, which now follows Discord's real order (see its comment) with the
- * literal order kept as A3b.
+ * the hand-off). The reviewer's A1-A3b and W3.2-W4.3 pinned a count kept past
+ * Discord's ack; the offer follows Discord's bar since 2026-12-19, so they went
+ * (tests/chatSummary.test.ts "FOLLOWS DISCORD'S BAR").
  * ------------------------------------------------------------------------- */
 
 describe("ITEM 1 worst cases: a summary seen is never offered or paid for again", () => {
@@ -308,52 +268,6 @@ describe("ITEM 3 worst cases: the count never exceeds the messages after the rea
         for (let seed = 1; seed <= 300; seed++) walk(seed);
     });
 
-    it("W3.2 partial read and new messages in the same look, the read point not loaded: never more than exist", () => {
-        const { d, c } = setup({ window: 10 });
-        badge(c);
-        d.state.ackN = 59; d.arrive(5);
-        c.refresh(CH);
-        const n = Number(badge(c));
-        expect(n).toBeLessThanOrEqual(45);
-        expect(n).toBeGreaterThanOrEqual(40);
-    });
 
-    it("W3.3 the read point moves to a message older than the newest counted one, window shows the new ones: exact", () => {
-        const { d, c } = setup({ window: 10 });
-        badge(c);
-        d.arrive(3); c.refresh(CH);
-        expect(badge(c)).toBe("43");
-        d.state.ackN = 59; c.refresh(CH);
-        for (let i = 0; i < 20; i++) expect(badge(c)).toBe("43");
-    });
 });
 
-describe("ITEM 4 worst cases: a message the reader saw arrive is read", () => {
-    it("W4.1 watched arrivals between unwatched ones: only the unwatched count, each once", () => {
-        const { d, c } = setup();
-        d.ackAll(); c.refresh(CH);
-        for (let i = 0; i < 300; i++) {
-            d.arrive(1); d.ackAll(); c.refresh(CH);            // watched
-            if (i % 10 === 0) { d.arrive(1); c.refresh(CH); }  // unwatched: stays unread
-        }
-        expect(Number(badge(c))).toBe(40 + 30);
-    });
-
-    it("W4.2 the reader scrolled up: 50 come unread; scrolling down reads them; 10 more watched: 90, never 100", () => {
-        const { d, c } = setup();
-        d.ackAll(); c.refresh(CH);
-        for (let i = 0; i < 50; i++) { d.arrive(1); c.refresh(CH); }
-        expect(badge(c)).toBe("90");
-        d.ackAll(); c.refresh(CH);
-        for (let i = 0; i < 10; i++) { d.arrive(1); d.ackAll(); c.refresh(CH); }
-        expect(badge(c)).toBe("90");
-    });
-
-    it("W4.3 watched arrivals with the old read point not loaded (tiny window): still 40", () => {
-        const { d, c } = setup({ window: 3 });
-        d.ackAll(); c.refresh(CH);
-        for (let i = 0; i < 500; i++) { d.arrive(1); d.ackAll(); c.refresh(CH); }
-        d.arrive(2); c.refresh(CH);
-        expect(badge(c)).toBe("42");
-    });
-});

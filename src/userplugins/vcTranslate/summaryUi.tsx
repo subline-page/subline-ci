@@ -4,8 +4,10 @@
  *  - The button: inside Discord's blue "N new messages" bar (white on the
  *    bar's blue, like Discord's own Mark As Read), or a badge ON ✦ in the
  *    message box when that bar does not carry it (white on Discord's brand
- *    colour, readable in every theme; a dot when it reopens the summary). The
- *    badge is absolutely placed: it adds no width to the message box.
+ *    colour, readable in every theme). The badge is absolutely placed: it
+ *    adds no width to the message box. A SEEN summary reopens only from
+ *    "✦ Summary" inside Discord's bar; one not seen yet (closed while it
+ *    loaded) also shows one dot on ✦ while that bar is not there.
  *  - The panel (0.2.15 rework): it drops down INSIDE the chat, under the blue
  *    bar, in Discord's own colours (its CSS variables), with a thin Discord
  *    scrollbar. Its host is patched into the chat's messages wrapper, so it
@@ -196,7 +198,7 @@ export function SummaryBlueBar({ channelId }: { channelId: string; }) {
     return <SummaryButton channelId={channelId} place="bluebar" />;
 }
 
-/** A badge on ✦ in the message box (a number; a dot to reopen), while Discord's blue bar does not carry it. */
+/** A badge on ✦ in the message box (a number, … while it loads, a dot for a summary not seen yet), while Discord's blue bar does not carry it. */
 export function SummaryChip({ channelId }: { channelId: string; }) {
     return <SummaryButton channelId={channelId} place="chatbutton" />;
 }

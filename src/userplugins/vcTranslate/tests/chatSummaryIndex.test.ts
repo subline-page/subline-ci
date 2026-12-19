@@ -21,6 +21,7 @@ import settings from "../settings";
 import { __beaconSnapshot } from "../statusBeacon";
 import { clearStore } from "../store";
 import { SURFACE_PATCHES } from "../surfaces/patches";
+import { subscribeSummary } from "../summaryUi";
 import { __resetTaste } from "../taste";
 import * as DataStore from "./stubs/api-datastore";
 import { accessories } from "./stubs/api-messageaccessories";
@@ -33,7 +34,7 @@ import {
  * CHAT SUMMARY, wired into the plugin (the field fix): the button goes into
  * Discord's new messages bar through the patch, else next to ✦; the unread
  * state is read from Discord whenever it can change (not only at a switch);
- * Mark As Read drops what was kept; the plan and the owner's off switch come
+ * the offer lives as long as Discord's own count (its bar); the plan and the owner's off switch come
  * from the status answer; and status.json says what happened. A Discord
  * lookup that fails shows nothing and breaks nothing.
  */
@@ -214,7 +215,7 @@ describe("the chat summary in the plugin", () => {
         expect(summaryPanels(spark())).toHaveLength(1);
         // The summary was drawn: its messages are done, on disk per account.
         await settle(10);
-        expect(await DataStore.get(SUMMARY_DONE_KEY_PREFIX + ME)).toEqual({ v: 1, marks: [[CH, id(59)]] });
+        expect(await DataStore.get(SUMMARY_DONE_KEY_PREFIX + ME)).toMatchObject({ v: 1, marks: [[CH, id(59)]] });
         // Leaving closes it for good.
         FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: "777", guildId: GUILD });
         expect(summaryPanels(spark())).toHaveLength(0);
@@ -256,20 +257,20 @@ describe("the chat summary in the plugin", () => {
         expect(summaryButtons(blueBar())).toHaveLength(1);
     });
 
-    it("ROW 16: the reader's own loaded messages never count (Discord never counts them: sending marks the chat read)", async () => {
+    it("ROW 16: the reader's own loaded messages never count (Discord never counts them: sending marks the chat read); no count from Discord is no bar, so no offer", async () => {
         stubMessages.set(CH, [
             ...Array.from({ length: 20 }, (_, i) => ({ id: id(i), channel_id: CH, author: { id: "u1" } })),
             ...Array.from({ length: 31 }, (_, i) => ({ id: id(20 + i), channel_id: CH, author: { id: i < 2 ? ME : "u1" } }))
         ]);
         expect(loadedMessageIds(CH)).toHaveLength(49);
         expect(loadedMessageIds(CH)).not.toContain(id(20));
-        // Discord has no count (only "unread"): 29 others after the read mark, no offer.
+        // Discord has no count (only "unread"): Discord draws no bar, so no offer (2026-12-19; the loaded count is used only after a mark).
         stubReadStates.set(CH, { ack: id(19), count: 0, unread: true });
         await startWith(status("subscribed"));
         FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
         await flush();
         expect(summaryButtons(spark())).toHaveLength(0);
-        expect(__beaconSnapshot()!.summary).toMatchObject({ unread: 29, source: "loaded", reason: "below-30" });
+        expect(__beaconSnapshot()!.summary).toMatchObject({ unread: 0, source: "none", reason: "no-unread" });
     });
 
     it("Mark As Read is a manual ack with no message id; a manual ack of one message (or an Undo) is not", () => {
@@ -282,18 +283,52 @@ describe("the chat summary in the plugin", () => {
         expect(summaryAckIsMarkAsRead(undefined)).toBe(false);
     });
 
-    it("a chat deleted: its mark leaves the book; the delete events are heard from start, not after stop", async () => {
+    it("a chat deleted: its mark leaves the book; the delete events (chats and messages: Discord's count drops with deleted unread ones) are heard from start, not after stop", async () => {
         await DataStore.set(SUMMARY_DONE_KEY_PREFIX + ME, { v: 1, marks: [[CH, id(59)], ["501", id(9)]] });
         await startWith(status("subscribed"));
         FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
         await flush();
-        for (const ev of ["CHANNEL_DELETE", "THREAD_DELETE"]) expect(FluxDispatcher.isSubscribed(ev)).toBe(true);
+        for (const ev of ["CHANNEL_DELETE", "THREAD_DELETE", "MESSAGE_DELETE", "MESSAGE_DELETE_BULK"]) expect(FluxDispatcher.isSubscribed(ev)).toBe(true);
         FluxDispatcher.dispatch("CHANNEL_DELETE", { channel: { id: CH } });
         await settle(10);
         expect(await DataStore.get(SUMMARY_DONE_KEY_PREFIX + ME)).toEqual({ v: 1, marks: [["501", id(9)]] });
         FluxDispatcher.dispatch("THREAD_DELETE", { channel: undefined }); // junk: nothing breaks
         plugin.stop!();
         expect(FluxDispatcher.isSubscribed("THREAD_DELETE")).toBe(false);
+        expect(FluxDispatcher.isSubscribed("MESSAGE_DELETE")).toBe(false);
+    });
+
+    it("unread messages deleted: Discord's count drops, the open chat is read again at once (the badge on ✦ redraws, then goes under 30)", async () => {
+        await startWith(status("subscribed"));
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+        await flush();
+        expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
+        const redraw = vi.fn();
+        const unsub = subscribeSummary(redraw);
+        for (const [ev, left] of [["MESSAGE_DELETE", 25], ["MESSAGE_DELETE_BULK", 10]] as const) {
+            redraw.mockClear();
+            stubReadStates.set(CH, { ack: id(19), count: left, unread: true });
+            FluxDispatcher.dispatch(ev, { id: id(30), ids: [id(30)], channelId: CH });
+            expect(redraw, ev).toHaveBeenCalled();
+        }
+        unsub();
+        expect(summaryButtons(spark())).toHaveLength(0);
+    });
+
+    it("another device reads the chat (MESSAGE_ACK, Discord's payload { channelId, messageId, manual, newMentionCount, version }): the offer follows at once", async () => {
+        await startWith(status("subscribed"));
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+        await flush();
+        expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
+        const redraw = vi.fn();
+        const unsub = subscribeSummary(redraw);
+        stubReadStates.set(CH, { ack: id(59), count: 0, unread: false });
+        FluxDispatcher.dispatch("MESSAGE_ACK", { channelId: CH, messageId: id(59), manual: false, newMentionCount: 0, version: 7 });
+        expect(redraw).toHaveBeenCalled();
+        unsub();
+        expect(summaryButtons(spark())).toHaveLength(0);
+        plugin.stop!();
+        FluxDispatcher.dispatch("MESSAGE_ACK", { channelId: CH, messageId: id(59) }); // after stop: nothing breaks
     });
 
     it("ROW 17: ✦ hidden by the reader (Vencord's right-click hide) and no host at the top: no offer in the bar either", async () => {
@@ -322,12 +357,20 @@ describe("the chat summary in the plugin", () => {
         expect(text(summaryButtons(blueBar())[0])).toContain(SUMMARY_COPY.barShort);
     });
 
-    it("(c) Discord marks it read after opening: kept next to ✦; Mark As Read (a manual ack) drops it", async () => {
+    it("(c) Discord marks it read after opening: the offer goes with Discord's bar; an Undo (the read mark moves back) brings both back (2026-12-19)", async () => {
         await startWith(status("subscribed"));
         FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+        expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
         stubReadStates.set(CH, { ack: id(59), count: 0, unread: false });
         FluxDispatcher.dispatch("CHANNEL_ACK", { channelId: CH });
+        expect(summaryButtons(spark())).toHaveLength(0);
+        expect(summaryButtons(blueBar())).toHaveLength(0);
+        // Undo (a manual ack WITH a message id): Discord counts the 40 again, its bar is back, so is the offer.
+        stubReadStates.set(CH, { ack: id(19), count: 40, unread: true });
+        FluxDispatcher.dispatch("CHANNEL_ACK", { channelId: CH, messageId: id(19), location: { object: "Undo Mark As Read", objectType: "ack_manual" } });
         expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
+        // Mark As Read (a manual ack of everything): gone.
+        stubReadStates.set(CH, { ack: id(59), count: 0, unread: false });
         FluxDispatcher.dispatch("CHANNEL_ACK", { channelId: CH, location: { section: "New Messages Banner", object: "Mark Channel As Read Button", objectType: "ack_manual" } });
         expect(summaryButtons(spark())).toHaveLength(0);
         expect(summaryButtons(blueBar())).toHaveLength(0);

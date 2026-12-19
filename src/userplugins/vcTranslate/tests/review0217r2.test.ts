@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-    afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, mergeUnread, messageText,
+    afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, messageText,
     nextUtcMidnight, parseDoneBook, type RawMessage, serializeDoneBook, SUMMARY_COPY, SUMMARY_DONE_CAP, SUMMARY_LIMIT_MAX_MS, SUMMARY_MAX_MESSAGES,
     SUMMARY_MIN_UNREAD, SUMMARY_PAGE, SUMMARY_SEND_BYTES, summaryBody, type SummaryDeps, type SummaryDiag, type Unread,
     MIDDLE_MARK, SUMMARY_SEND_CHARS, SUMMARY_SEND_TEXT, summaryCovers
@@ -159,7 +159,8 @@ describe("R2-1 detail", () => {
         await c.press(CH); await tick(); open(c); c.close(CH);
         d.ackAll(); c.refresh(CH);
         for (let i = 0; i < 30; i++) { d.arrive(1); d.ackAll(); c.refresh(CH); }
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        // Discord read everything (its bar is gone): no "✦ Summary" in a bar, no dot on ✦ (2026-12-19).
+        expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
         await c.press(CH); await tick();
         expect(dp.send).toHaveBeenCalledTimes(1);
     });
@@ -184,7 +185,7 @@ describe("ROUND 2 ITEM 1: after a mark, only Discord's own unread counts", () =>
             const { d, dp, c } = await seen();
             d.ackAll(); c.refresh(CH);
             for (let i = 0; i < n; i++) { d.arrive(1); d.ackAll(); c.refresh(CH); }
-            expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+            expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
             await c.press(CH); await tick();
             expect(dp.send).toHaveBeenCalledTimes(1);
         }
@@ -199,15 +200,15 @@ describe("ROUND 2 ITEM 1: after a mark, only Discord's own unread counts", () =>
         expect(sentCount(dp)).toBe(30);
     });
 
-    it("M3 window in the background: 40 come unread (offer 40); the reader comes back and Discord reads them: the 40 stay offered (round 3: as in a channel never summarised)", async () => {
+    it("M3 window in the background: 40 come unread (offer 40); the reader comes back and Discord reads them: the offer goes with Discord's bar (2026-12-19)", async () => {
         const { d, c } = await seen();
         d.arrive(40); c.refresh(CH);
         expect(c.view(CH, "chatbutton")?.text).toBe("40");
         d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "40" });
+        expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
     });
 
-    it("M4 scrolled up: 45 unread; Discord reads 20 of them as the reader scrolls: the visit's 45 stay (KEPT, as never summarised); 10 more unread: 55", async () => {
+    it("M4 scrolled up: 45 unread; Discord reads 20 of them: Discord's 25 (no offer, as never summarised); 10 more unread: 35 (2026-12-19)", async () => {
         const { d, c } = await seen();
         const n = setup({ total: 80, ackN: 79, window: 200 });
         for (const x of [d, n.d]) x.arrive(45);
@@ -215,12 +216,12 @@ describe("ROUND 2 ITEM 1: after a mark, only Discord's own unread counts", () =>
         expect(c.view(CH, "chatbutton")?.text).toBe("45");
         for (const x of [d, n.d]) { x.state.ackN = 99; x.state.count = undefined; }
         c.refresh(CH); n.c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "45" });
-        expect(n.c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "45" });
+        expect(c.view(CH, "chatbutton")).toBeNull();
+        expect(n.c.view(CH, "chatbutton")).toBeNull();
         for (const x of [d, n.d]) x.arrive(10);
         c.refresh(CH); n.c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.text).toBe("55");
-        expect(n.c.view(CH, "chatbutton")?.text).toBe("55");
+        expect(c.view(CH, "chatbutton")?.text).toBe("35");
+        expect(n.c.view(CH, "chatbutton")?.text).toBe("35");
     });
 
     it("M5 a popout (on screen, not the selected channel): watched there, nothing; unwatched, offered", async () => {

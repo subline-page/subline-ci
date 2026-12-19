@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-    afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, mergeUnread, messageText,
+    afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, messageText,
     nextUtcMidnight, parseDoneBook, type RawMessage, serializeDoneBook, SUMMARY_COPY, SUMMARY_DONE_CAP, SUMMARY_LIMIT_MAX_MS, SUMMARY_MAX_MESSAGES,
     SUMMARY_MIN_UNREAD, SUMMARY_PAGE, SUMMARY_SEND_BYTES, summaryBody, type SummaryDeps, type SummaryDiag, type Unread,
     MIDDLE_MARK, SUMMARY_SEND_CHARS, SUMMARY_SEND_TEXT, summaryCovers
@@ -144,7 +144,7 @@ describe("R4 deletes", () => {
         expect(c.view(CH, "chatbutton")?.text).toBe("35");
         d.remove(10); c.refresh(CH);
         // 25 real ones: under 30, no offer (Discord's exact count trusted); a press reopens the summary, sends nothing.
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        expect([c.view(CH, "bluebar")?.kind, c.view(CH, "chatbutton")]).toEqual(["reopen", null]);
         await c.press(CH); await tick();
         expect(dp.send).toHaveBeenCalledTimes(1);
     });
@@ -153,7 +153,7 @@ describe("R4 deletes", () => {
         d.arrive(35); c.refresh(CH);
         d.remove(33); c.refresh(CH);
         // 2 real ones: no offer, and no summary is spent on them.
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        expect([c.view(CH, "bluebar")?.kind, c.view(CH, "chatbutton")]).toEqual(["reopen", null]);
         await c.press(CH); await tick();
         expect(dp.send).toHaveBeenCalledTimes(1);
     });
@@ -168,7 +168,7 @@ describe("R4 deletes", () => {
         const { d, dp, c } = await seen();
         d.arrive(35); c.refresh(CH);
         d.remove(35); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        expect([c.view(CH, "bluebar")?.kind, c.view(CH, "chatbutton")]).toEqual(["reopen", null]);
         await c.press(CH); await tick();
         expect(dp.send).toHaveBeenCalledTimes(1);
         // The press reopens the summary of the first 40, never "nothing to summarize".
@@ -225,7 +225,8 @@ describe("R4 visits", () => {
         expect(open(c)?.kind).toBe("done");
         c.close(CH);
         d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        // Discord read it (its bar is gone): no "✦ Summary", no dot (2026-12-19).
+        expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
     });
     it("V5 Discord restart: stored mark, Discord ack still before it, 35 newer unread: 35", async () => {
         const { dp } = await seen();
@@ -294,15 +295,16 @@ describe("ROUND 4: deleted messages and account switches, worst cases", () => {
         d.arrive(35); c.refresh(CH);
         expect(badge(c)).toBe("35");
         d.remove(35); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
+        expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
     });
 
-    it("E3 after a mark, 35 come unread and Discord then reads them: still offered (read is not deleted)", async () => {
+    it("E3 after a mark, 35 come unread and Discord then reads them: the offer goes with Discord's bar (2026-12-19)", async () => {
         const { d, c } = await seen();
         d.ackAll(); c.refresh(CH);
         d.arrive(35); c.refresh(CH);
+        expect(badge(c)).toBe("35");
         d.ackAll(); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "35" });
+        expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
     });
 
     it("E4 the account changes while A's summary loads: the answer never lands, B sees only B's", async () => {
@@ -345,23 +347,6 @@ describe("ROUND 4: deleted messages and account switches, worst cases", () => {
 
 /** Round 5 verify (reviewer: /tmp/claude-501/r5/src/userplugins/vcTranslate/tests/_attack.test.ts "R5 regressions"), asserting. */
 describe("R5 regressions", () => {
-    it("F1 never summarised: 40 kept; Discord reads 35 (5 left); the 5 are deleted: the 35 Discord read stay offered", () => {
-        const { d, c } = setup({ total: 80, ackN: 39, window: 200 });
-        expect(badge(c)).toBe("40");
-        d.state.ackN = 74; d.state.count = undefined; c.refresh(CH);
-        expect(badge(c)).toBe("40");
-        d.remove(5); c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.text).toBe("35");
-    });
-    it("F2 never summarised: 40 kept, Discord read 35 (5 left); a reconnect says 0 once, read point unchanged: 35 during it, 40 after", () => {
-        const { d, c } = setup({ total: 80, ackN: 39, window: 200 });
-        d.state.ackN = 74; d.state.count = undefined; c.refresh(CH);
-        expect(badge(c)).toBe("40");
-        d.state.count = 0; c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.text).toBe("35");
-        d.state.count = undefined; c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.text).toBe("40");
-    });
     it("F3 never summarised, no partial read: transient 0 then back", () => {
         const { d, c } = setup({ total: 80, ackN: 39, window: 200 });
         d.state.count = 0; c.refresh(CH);
@@ -390,24 +375,10 @@ describe("R5 regressions", () => {
 /**
  * Round 5, the plugin's own worst-case rows (one test each):
  * | row | worst case                                                                           | test |
- * | 1   | reconnect storm: 200 looks flapping 0 / Discord's count, after a partial read          | G1   |
  * | 2   | reconnect storm after a mark (unsplit kept): never above the real count, back each time | G2   |
- * | 3   | 10 of the READ part deleted: the offer drops by 10                                    | G3   |
  * | 4   | all 35 of the read part deleted, 5 unread left: no offer, no summary spent            | G4   |
- * | 5   | the unread tail deleted, then new ones arrive: read part + new                       | G5   |
- * | 6   | a partial read, then the account changes, then back: nothing of the split stays      | G6   |
  */
 describe("ROUND 5: partial reads, reconnects, deletes", () => {
-    it("G1 reconnect storm after a partial read: 35 during every 0, 40 after every return, 200 looks", () => {
-        const { d, c } = setup({ total: 80, ackN: 39, window: 200 });
-        d.state.ackN = 74; d.state.count = undefined; c.refresh(CH);
-        for (let i = 0; i < 100; i++) {
-            d.state.count = 0; c.refresh(CH);
-            expect(c.view(CH, "chatbutton")?.text).toBe("35");
-            d.state.count = undefined; c.refresh(CH);
-            expect(c.view(CH, "chatbutton")?.text).toBe("40");
-        }
-    });
     it("G2 reconnect storm after a mark: back to 35 every time, never more", async () => {
         const { d, c } = await seen();
         d.ackAll(); c.refresh(CH);
@@ -419,14 +390,6 @@ describe("ROUND 5: partial reads, reconnects, deletes", () => {
             expect(c.view(CH, "chatbutton")?.text).toBe("35");
         }
     });
-    it("G3 10 of the read part deleted: 30 left offered (25 read + 5 unread)", () => {
-        const { d, c } = setup({ total: 80, ackN: 39, window: 200 });
-        d.state.ackN = 74; d.state.count = undefined; c.refresh(CH);
-        expect(badge(c)).toBe("40");
-        // The fake counts by position: Discord still has the 5 after its read point unread.
-        d.all.splice(40, 10); d.state.count = 5; c.refresh(CH);
-        expect(c.view(CH, "chatbutton")?.text).toBe("30");
-    });
     it("G4 all 35 of the read part deleted, 5 unread left: no offer, a press is never possible", () => {
         const { d, dp, c } = setup({ total: 80, ackN: 39, window: 200 });
         d.state.ackN = 74; d.state.count = undefined; c.refresh(CH);
@@ -434,23 +397,5 @@ describe("ROUND 5: partial reads, reconnects, deletes", () => {
         d.all.splice(40, 35); d.state.count = 5; c.refresh(CH);
         expect(c.view(CH, "chatbutton")).toBeNull();
         expect(dp.send).not.toHaveBeenCalled();
-    });
-    it("G5 the unread tail deleted, then 10 new unread: 35 read + 10", () => {
-        const { d, c } = setup({ total: 80, ackN: 39, window: 200 });
-        d.state.ackN = 74; d.state.count = undefined; c.refresh(CH);
-        d.remove(5); c.refresh(CH);
-        expect(badge(c)).toBe("35");
-        d.arrive(10); c.refresh(CH);
-        expect(badge(c)).toBe("45");
-    });
-    it("G6 a partial read, the account changes and comes back: nothing of the split stays (only Discord's own 5)", () => {
-        const acct = { id: ME as string };
-        const { d, c } = setup({ total: 80, ackN: 39, window: 200 }, { account: vi.fn(() => acct.id) });
-        d.state.ackN = 74; d.state.count = undefined; c.refresh(CH);
-        expect(badge(c)).toBe("40");
-        acct.id = "8"; c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toBeNull();
-        acct.id = ME; c.refresh(CH);
-        expect(c.view(CH, "chatbutton")).toBeNull();
     });
 });
