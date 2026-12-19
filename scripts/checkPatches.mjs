@@ -470,10 +470,16 @@ export function modulesFromRuntime(source, ts) {
     return out;
 }
 
-async function download(url, dest) {
+/**
+ * One file of Discord's bundle, 3 tries. Each try has a deadline (the
+ * request and the body): a server that stops answering never holds the
+ * check, or the publish lock that waits on it, for ever.
+ */
+export const DOWNLOAD_TIMEOUT_MS = 60_000;
+export async function download(url, dest, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
     for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-            const res = await fetch(url, { headers: { "user-agent": "Mozilla/5.0 (subline patch check)" } });
+            const res = await fetch(url, { headers: { "user-agent": "Mozilla/5.0 (subline patch check)" }, signal: AbortSignal.timeout(timeoutMs) });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
             return;

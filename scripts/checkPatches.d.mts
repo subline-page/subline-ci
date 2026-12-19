@@ -85,3 +85,6 @@ export function countMatches(match: string | RegExp, code: string): number;
 export function applyReplacement(code: string, match: string | RegExp, replace: string | ((...a: any[]) => string)): string;
 /** The plugins a built Vencord checkout ships, which Vencord starts, and its intl hash. */
 export function loadShipped(vencordDir: string): Promise<{ plugins: any[]; active: Set<string>; hashKey: (key: string) => string }>;
+/** One bundle file, 3 tries, each with a deadline (the request and the body). */
+export const DOWNLOAD_TIMEOUT_MS: number;
+export function download(url: string, dest: string, timeoutMs?: number): Promise<void>;

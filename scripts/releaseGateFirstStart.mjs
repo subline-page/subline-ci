@@ -31,12 +31,15 @@ export const WORKFLOW = "discord-update-first-start.yml";
 /**
  * The gate's decision, pure. `verdicts`: first-start-verdict.json contents,
  * each with the repo and run it came from and `at` (the run's created_at).
- * The NEWEST verdict for exactly these trees decides: a newer red beats an
- * older pass. PASS needs it to have passed on both systems with both guards,
- * on Stable.
+ * Only RELEASE-GATE runs count: no watchKey (a host-watch run, discordHostWatch.mjs,
+ * checks one system, often on PTB or Canary, and its pass is always false),
+ * channel stable, and both mac and win in oses. Of those, the NEWEST verdict
+ * for exactly these trees decides: a newer red beats an older pass. PASS
+ * needs it to have passed on both systems with both guards.
  */
+export const isGateRun = v => !!v && !v.watchKey && v.channel === "stable" && Array.isArray(v.oses) && v.oses.includes("mac") && v.oses.includes("win");
 export function firstStartDecision(verdicts, want) {
-    const mine = verdicts.filter(({ v }) => v && v.installerTree === want.installerTree && v.srcTree === want.srcTree)
+    const mine = verdicts.filter(({ v }) => isGateRun(v) && v.installerTree === want.installerTree && v.srcTree === want.srcTree)
         .sort((a, b) => String(b.at ?? "").localeCompare(String(a.at ?? "")));
     if (mine.length === 0) return { ok: false, line: `first-start gate: STOP: no passing run of ${WORKFLOW} for this code (installer ${want.installerTree.slice(0, 10)}, src ${want.srcTree.slice(0, 10)})` };
     const { repo, run, v } = mine[0];

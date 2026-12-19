@@ -432,7 +432,9 @@ jobs:
         id: lock
         # A dry run publishes nothing: it never takes the lock (it never delays an autofix).
         if: inputs.dry_run != true && (steps.rebuild.outcome == 'success' || needs.check.outputs.kind == 'already')
-        continue-on-error: true
+        # No step continue-on-error: a lock that gives up fails for real, so the jobs API
+        # reports its conclusion as failure and it never looks held (publishLock.mjs).
+        # The job's continue-on-error keeps the run green; later steps skip; the report runs always().
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -441,6 +443,7 @@ jobs:
 
       - name: Already published (finish what a cut-off run left)
         id: already
+        timeout-minutes: 3   # under the lock (the already path: this, the store, the patch check: 8 min)
         if: (steps.lock.outcome == 'success' || (inputs.dry_run && steps.lock.outcome == 'skipped')) && needs.check.outputs.kind == 'already'
         continue-on-error: true
         env:
@@ -469,6 +472,7 @@ jobs:
 
       - name: "9. Still the live release the check built on (an autofix may have gone out)"
         id: recheck
+        timeout-minutes: 2   # under the lock; the steps under the lock add up to 19 minutes at most
         if: steps.rebuild.outcome == 'success' && (steps.lock.outcome == 'success' || (inputs.dry_run && steps.lock.outcome == 'skipped'))
         continue-on-error: true
         env:
@@ -490,6 +494,7 @@ jobs:
 
       - name: "10. Every shipped patch again, on Discord's bundles of now (a build may have shipped during the checks)"
         id: patches_again
+        timeout-minutes: 6   # under the lock; a real run checks the three channels in under a minute
         if: steps.recheck.outcome == 'success'
         continue-on-error: true
         run: |
@@ -514,6 +519,7 @@ jobs:
       # ---- The first public change is below. Every check above passed. ----
       - name: Publish (plugin source, release with the carried app files, dev tag)
         id: publish
+        timeout-minutes: 6   # under the lock; a real publish takes under a minute
         if: steps.patches_again.outcome == 'success'
         continue-on-error: true
         env:
@@ -537,6 +543,7 @@ jobs:
 
       - name: Chrome Web Store (the same add-on zip, after the feed; uploads only if the store is behind)
         id: cws
+        timeout-minutes: 4   # under the lock; at most 12 polls of 10 s for the upload
         if: (steps.publish.outcome == 'success' || steps.already.outcome == 'success') && inputs.dry_run != true
         env:
           CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
@@ -551,6 +558,8 @@ jobs:
           echo "line=$(node -p 'require("./cws.json").line.replace(/[\r\n]/g, " ")')" >> "$GITHUB_OUTPUT"
 
       - name: The patch check, on the new live release
+        id: patch_check
+        timeout-minutes: 1   # under the lock: only starts patch-check.yml
         if: (steps.publish.outcome == 'success' || steps.already.outcome == 'success') && inputs.dry_run != true
         env:
           GH_TOKEN: ${{ github.token }}

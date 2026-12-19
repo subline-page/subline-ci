@@ -114,7 +114,9 @@ jobs:
         id: lock
         # A drill publishes nothing: it never takes the lock, so it never delays a real autofix.
         if: env.DRILL != 'true'
-        continue-on-error: true
+        # No step continue-on-error: a lock that gives up fails for real, so the jobs API
+        # reports its conclusion as failure and it never looks held (publishLock.mjs).
+        # The job's continue-on-error keeps the run green; later steps skip; the report runs always().
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -362,6 +364,9 @@ jobs:
           ALREADY: ${{ steps.live.outputs.already }}
           DRY_STEPS: ${{ steps.publish.outputs.dry }}
           STALE: ${{ steps.live.outputs.why || steps.gates.outputs.why || steps.boot.outputs.why }}
+          # The lock gave up (another publish held it): retryable, never "failed" (relay publish-busy).
+          LOCK_OUTCOME: ${{ steps.lock.outcome }}
+          LOCK_WHY: ${{ steps.lock.outputs.why }}
           FAILED: ${{ steps.lock.outputs.why || steps.draft.outputs.why || steps.release_gate.outputs.why || steps.publish.outputs.why || 'The publish run stopped. See the run log.' }}
         run: |
           printf '%s' "$CANDIDATE" | grep -Eq '^(live|drill)-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' || { echo "Not a candidate id: nothing published, nothing mailed." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
@@ -374,6 +379,7 @@ jobs:
           elif [ "$OK" = true ]; then
             kind=published
             reason="Update feed: Subline $VERSION is live (build $BUILD). Installed apps update by themselves. | GitHub release v$VERSION: the mod, its feed file and the add-on zip subline-chromium-$VERSION.zip. | ${CWS_LINE:-Chrome Web Store: no result.} | Site downloads: the disk images and the Windows installer are still the v$BASE_VERSION files. New downloads still carry the old mod until the next full release."
+          elif [ "$LOCK_OUTCOME" = failure ]; then kind=publish-busy; reason="${LOCK_WHY:-another publish run held the publish lock}"
           elif [ -n "$STALE" ]; then kind=stale; reason="$STALE"
           else kind=publish-failed; reason="$FAILED"; fi
           if [ "$kind" = published ] && [ "$DRILL" = true ]; then
@@ -381,4 +387,10 @@ jobs:
           fi
           echo "Result: $kind. ${reason//|/;}" >> "$GITHUB_STEP_SUMMARY"
           node scripts/patchFix.mjs event --kind "$kind" --reason "$reason" "${args[@]}" > event.json
-          printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"
+          post() { printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"; }
+          if post; then :
+          elif [ "$kind" = publish-busy ]; then
+            # A relay from before publish-busy refuses it: tell it publish-failed, as before.
+            node scripts/patchFix.mjs event --kind publish-failed --reason "$reason" "${args[@]}" > event.json
+            post
+          else exit 1; fi

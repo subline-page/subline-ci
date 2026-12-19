@@ -17,7 +17,7 @@ import { describe, expect, it } from "vitest";
 
 import { appInputsVerdict, isAppInput, liveRecheck, packageJsonDiffers, preflightVerdict } from "../../scripts/releasePublish.mjs";
 import { decideRelease, RELEASE_SUITES } from "../../scripts/testGate.mjs";
-import { firstStartDecision } from "../../scripts/releaseGateFirstStart.mjs";
+import { firstStartDecision, isGateRun } from "../../scripts/releaseGateFirstStart.mjs";
 import { cwsEnsure, cwsLine, revisionVersion } from "../../scripts/cwsPublish.mjs";
 import { acquire, blockers, LOCK_STEP, type LockJob } from "../../scripts/publishLock.mjs";
 
@@ -343,7 +343,7 @@ console.error("first-start gate: STOP: " + r); process.exit(1);`;
 
 describe("R1 the desktop first start: the same gate as a release from the owner's Mac", () => {
     const want = { installerTree: "i".repeat(40), srcTree: "s".repeat(40) };
-    const v = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...over });
+    const v = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", watchKey: null, oses: ["mac", "win"], pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...over });
     it("a pass for exactly these trees, both systems, both guards, Stable: PASS", () => {
         expect(firstStartDecision([{ repo: "r", run: 1, v: v() }], want).ok).toBe(true);
     });
@@ -558,8 +558,8 @@ describe("R4 the publish lock: one at a time, none dropped (ordered by the lock 
         const autofix = job(2, "2026-12-19T10:20:00Z", "in_progress");
         const w = world(() => [autofix]);
         expect(await w.run(2)).toEqual({ ok: true, why: null });
-        // Only the second look (15 s) before it goes: no wait for the release's checks.
-        expect(w.time()).toBe(15_000);
+        // Only the second look (60 s, its lock step still running) before it goes: no wait for the release's checks.
+        expect(w.time()).toBe(60_000);
     });
     it("H the release's publish job, when it gets there, waits while the autofix publishes, then goes", async () => {
         const autofixHolds = job(2, "2026-12-19T10:20:00Z", "completed", "success");
@@ -574,7 +574,7 @@ describe("R4 the publish lock: one at a time, none dropped (ordered by the lock 
         const w = world(t => t < 3 * MIN ? [job(1, "a", "completed", "success"), job(2, "b", "in_progress")] : [job(2, "b", "in_progress")]);
         await w.run(2);
         expect(w.sleeps.filter(ms => ms === 60_000).length).toBeGreaterThanOrEqual(3);
-        expect(w.sleeps.filter(ms => ms !== 15_000).every(ms => ms === 60_000)).toBe(true);
+        expect(w.sleeps.every(ms => ms === 60_000)).toBe(true);
     });
     it("an earlier run that never ends: a STOP with a reason, never a silent drop", async () => {
         const w = world(() => [job(1, "a", "completed", "success"), job(2, "b", "in_progress")]);
@@ -691,7 +691,7 @@ describe("L a drill never delays a real autofix; the patch-fix lock wait ends be
 
 describe("L the desktop first start: the newest verdict wins; the started run is found despite clock skew", () => {
     const want = { installerTree: "i".repeat(40), srcTree: "s".repeat(40) };
-    const v = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...over });
+    const v = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", watchKey: null, oses: ["mac", "win"], pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...over });
     it("a newer red beats an older pass, in any order and across repos", () => {
         const older = { repo: "a", run: 1, at: "2026-12-19T10:00:00Z", v: v() };
         const newer = { repo: "b", run: 2, at: "2026-12-19T12:00:00Z", v: v({ pass: false, win: "FAIL" }) };
@@ -722,6 +722,102 @@ describe("L the desktop first start: the newest verdict wins; the started run is
         writeFileSync(join(b.d, "runs.json"), JSON.stringify([{ databaseId: 5, displayTitle: `first start stable ${"a".repeat(39)}`, status: "completed", createdAt: old }]));
         const r = runStep(step("first_start").run, b.d, { ...b.env, SHA: "a".repeat(40), HAVE: "false", SINCE: old });
         expect(r.outputs.why).toContain("state: none");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Review of 0cb4373 (2026-12-19). Each test was red on the code before.
+// ---------------------------------------------------------------------------
+
+describe("M2 only release-gate first-start runs count (never a host-watch run)", () => {
+    const want = { installerTree: "i".repeat(40), srcTree: "s".repeat(40) };
+    const gate = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", watchKey: null, oses: ["mac", "win"], pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...over });
+    const pass = { repo: "a", run: 1, at: "2026-12-19T10:00:00Z", v: gate() };
+    it("a newer host-watch run for the same code (one system, often PTB or Canary, pass always false) never stops a release", () => {
+        const watches = [
+            gate({ watchKey: "stable-win-1.0.9280", oses: ["win"], pass: false, mac: "NOT-RUN", macGuard: "NOT-RUN" }),
+            gate({ watchKey: "canary-mac-0.0.900", channel: "canary", oses: ["mac"], pass: false, win: "NOT-RUN", winGuard: "NOT-RUN" }),
+            gate({ watchKey: "ptb-mac-0.0.300", channel: "ptb", oses: ["mac"], pass: false, mac: "FAIL", win: "NOT-RUN" })
+        ];
+        for (const [i, v] of watches.entries()) {
+            const d = firstStartDecision([pass, { repo: "a", run: 10 + i, at: "2026-12-19T12:00:00Z", v }], want);
+            expect(d.ok, JSON.stringify(v)).toBe(true);
+            expect(d.line).toContain("a run 1");
+        }
+    });
+    it("not a gate run: a watch key, not Stable, or not both systems", () => {
+        for (const over of [{ watchKey: "k" }, { channel: "ptb" }, { oses: ["mac"] }, { oses: ["win"] }, { oses: undefined }]) {
+            expect(isGateRun(gate(over)), JSON.stringify(over)).toBe(false);
+            expect(firstStartDecision([{ ...pass, v: gate(over) }], want).ok, JSON.stringify(over)).toBe(false);
+        }
+        expect(isGateRun(gate())).toBe(true);
+        // A newer red GATE run still beats an older pass.
+        expect(firstStartDecision([pass, { repo: "a", run: 2, at: "2026-12-19T12:00:00Z", v: gate({ pass: false, win: "FAIL" }) }], want).ok).toBe(false);
+    });
+});
+
+describe("M1 a lock that gives up is retryable, and the release holds the lock for under 20 minutes", () => {
+    const pf = yaml.load(readFileSync(join(ROOT, "ci", "public", "workflows", "patch-fix-publish.yml"), "utf8"));
+    const tell = (pf.jobs.publish.steps as any[]).find(s => s.name === "Tell the relay");
+    /** Runs "Tell the relay" as the runner does, with a fake patchFix.mjs and a fake curl (refuses the kinds in FAKE_REFUSE). */
+    const report = (env: Record<string, string>) => {
+        const b = bench({ "patchFix.mjs": `const a = process.argv; process.stdout.write(JSON.stringify({ kind: a[a.indexOf("--kind") + 1], reason: a[a.indexOf("--reason") + 1] }));` });
+        writeFileSync(join(b.d, "bin", "curl"), `#!/bin/bash
+cat > /dev/null
+while [ $# -gt 0 ]; do [ "$1" = --data-binary ] && f="\${2#@}"; shift; done
+body=$(cat "$f"); echo "$body" >> "\${0%/bin/curl}/posted.log"
+kind=$(printf '%s' "$body" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).kind))')
+case ",\${FAKE_REFUSE:-}," in *",$kind,"*) echo '{"ok":false,"error":"bad event"}'; exit 22;; esac
+echo '{"ok":true}'
+`);
+        chmodSync(join(b.d, "bin", "curl"), 0o755);
+        const r = runStep(tell.run, b.d, { ...b.env, CANDIDATE: "live-0.2.17-123", WATCH_REPORT_SECRET: "s", OK: "false", TRACK: "patch", RELAY_FIX_URL: "http://relay.invalid/v1/watch/fix", DRILL: "false", ...env });
+        let posted: Array<{ kind: string; reason: string }> = [];
+        try { posted = readFileSync(join(b.d, "posted.log"), "utf8").trim().split("\n").map(l => JSON.parse(l)); } catch { /* none */ }
+        return { status: r.status, posted };
+    };
+    const STOP = "another publish run is still running after 30 minutes (release-publish.yml 7). Nothing was published; dispatch again.";
+    it("the lock gave up: the relay is told publish-busy (the fix stays pending and is started again), never publish-failed", () => {
+        const r = report({ LOCK_OUTCOME: "failure", LOCK_WHY: STOP, FAILED: STOP });
+        expect(r.status).toBe(0);
+        expect(r.posted).toEqual([{ kind: "publish-busy", reason: STOP }]);
+    });
+    it("a relay from before publish-busy refuses it: publish-failed is sent instead, as before", () => {
+        const r = report({ LOCK_OUTCOME: "failure", LOCK_WHY: STOP, FAILED: STOP, FAKE_REFUSE: "publish-busy" });
+        expect(r.status).toBe(0);
+        expect(r.posted.map(p => p.kind)).toEqual(["publish-busy", "publish-failed"]);
+    });
+    it("any other report the relay refuses still fails the step (the relay was not told)", () => {
+        const r = report({ LOCK_OUTCOME: "success", FAILED: "publish-hotfix.sh stopped", FAKE_REFUSE: "publish-failed" });
+        expect(r.status).not.toBe(0);
+        expect(r.posted.map(p => p.kind)).toEqual(["publish-failed"]);
+    });
+    it("a lock that gives up fails its step for real (no step continue-on-error), so the jobs API never shows it held", () => {
+        expect(step("lock")["continue-on-error"]).toBeUndefined();
+        expect((pf.jobs.publish.steps as any[]).find(s => s.id === "lock")["continue-on-error"]).toBeUndefined();
+        // The runs stay green (job-level), and the reports still run.
+        expect(WF.jobs.publish["continue-on-error"]).toBe(true);
+        expect(pf.jobs.publish["continue-on-error"]).toBe(true);
+        expect(RESULT().if).toBe("always()");
+        expect(tell.if).toBe("always()");
+    });
+    it("each step under the release's lock has a timeout; they add up to under 20 minutes", () => {
+        const under = PUB.slice(at("lock") + 1).filter(s => s.name !== "RESULT");
+        for (const s of under) expect(s["timeout-minutes"], s.name).toBeGreaterThan(0);
+        const go = under.filter(s => s.id !== "already").reduce((n, s) => n + s["timeout-minutes"], 0);
+        const already = under.filter(s => ["already", "cws", "patch_check"].includes(s.id)).reduce((n, s) => n + s["timeout-minutes"], 0);
+        expect(go).toBeLessThan(20);
+        expect(already).toBeLessThan(20);
+    });
+    it("after 'go' the lock looks once more a minute later (its step still running), so a job GitHub listed late is seen", async () => {
+        const job = (run: number, started: string): LockJob => ({ run, job: run, status: "in_progress", started_at: started, lock: { status: "in_progress", conclusion: null } });
+        const me = job(2, "2026-12-19T10:00:05Z"), late = job(1, "2026-12-19T10:00:00Z");
+        let t = 0; const seen: number[] = [];
+        // The jobs API lists the earlier job only 45 s late.
+        const r = await acquire({ list: async () => { seen.push(t); return t < 45_000 ? [me] : t < 5 * 60_000 ? [late, me] : [me]; }, meRun: 2, sleep: async ms => { t += ms; }, now: () => t, log: () => {} });
+        expect(r.ok).toBe(true);
+        expect(seen[1]).toBe(60_000);
+        expect(t).toBeGreaterThanOrEqual(5 * 60_000);
     });
 });
 

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
-    activePlugins, buildFromHtml, canonicalize, checkOneOf, checkPatch, checkPlugins, GONE_SPOTS, goneSpotCovered, lazyChunkFiles, modulesFromChunk, modulesFromRuntime
+    activePlugins, buildFromHtml, canonicalize, checkOneOf, checkPatch, checkPlugins, download, DOWNLOAD_TIMEOUT_MS, GONE_SPOTS, goneSpotCovered, lazyChunkFiles, modulesFromChunk, modulesFromRuntime
 } from "../../scripts/checkPatches.mjs";
 import { SURFACE_PATCHES } from "../../src/userplugins/vcTranslate/surfaces/patches";
 
@@ -332,5 +332,24 @@ describe("the Discord build a check read", () => {
     it("is null when the page has no build number", () => {
         expect(buildFromHtml("<html></html>")).toBeNull();
         expect(buildFromHtml('"BUILD_NUMBER":"12"')).toBeNull();
+    });
+});
+
+describe("a bundle download never hangs (the publish lock waits on this check)", () => {
+    it("a server that accepts and never answers: each try gives up at its deadline, then a clear error", async () => {
+        const { createServer } = await import("node:http");
+        const { mkdtempSync } = await import("node:fs");
+        const { tmpdir } = await import("node:os");
+        const server = createServer(() => { /* never answers */ });
+        await new Promise<void>(r => server.listen(0, "127.0.0.1", () => r()));
+        const port = (server.address() as { port: number }).port;
+        const t0 = Date.now();
+        try {
+            await expect(download(`http://127.0.0.1:${port}/a.js`, join(mkdtempSync(join(tmpdir(), "subline-dl-")), "a.js"), 300)).rejects.toThrow(/download http:\/\/127\.0\.0\.1:\d+\/a\.js failed/);
+        } finally {
+            server.closeAllConnections(); server.close();
+        }
+        expect(Date.now() - t0).toBeLessThan(10_000);
+        expect(DOWNLOAD_TIMEOUT_MS).toBe(60_000);
     });
 });

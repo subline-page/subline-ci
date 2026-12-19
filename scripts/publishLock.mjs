@@ -21,8 +21,15 @@
  *   - a queued job, a finished job, a job before its lock step (checkout,
  *     setup), a lock step that failed or was skipped (a drill, a dry run):
  *     no one waits for it.
- * "No one to wait for" is believed only when a second look 15 s later says
- * the same (a job that just started can be missing from the first list).
+ * "No one to wait for" is believed only when a second look 60 s later says
+ * the same. During that minute this job's lock step is still running, so
+ * every other job sees it as waiting, never as holding: a job the jobs API
+ * listed late (it lags by seconds) is seen in the second look, and of two
+ * such jobs only the one that started first goes. The lock step ends (and
+ * the first public step can start) only after that second look.
+ * A lock that gives up FAILS its step for real (no step continue-on-error,
+ * the job's continue-on-error keeps the run green): its conclusion is
+ * "failure", so a stopped lock never looks held; its job then ends at once.
  *
  *   node scripts/publishLock.mjs [--max-minutes N]
  *
@@ -60,7 +67,7 @@ const label = j => `${j.workflow ?? "run"} ${j.run}`;
  * Wait until no one is left to wait for. `list()` returns the lock jobs of
  * every active publish run (this run's included). Injectable clock for the tests.
  */
-export async function acquire({ list, meRun, maxMs = 60 * 60_000, everyMs = 60_000, settleMs = 15_000, maxPauseMs = 5 * 60_000,
+export async function acquire({ list, meRun, maxMs = 60 * 60_000, everyMs = 60_000, settleMs = 60_000, maxPauseMs = 5 * 60_000,
     sleep = ms => new Promise(r => setTimeout(r, ms)), now = () => Date.now(), log = console.log }) {
     const start = now();
     let pause = everyMs, settled = false, problem = null, waitingFor = [];
