@@ -172,6 +172,13 @@ export interface Unread {
      */
     top?: string | null;
     /**
+     * The count is exact (round 4): Discord's own count (not an estimate), or
+     * every loaded message from the mark to Discord's newest. At the same last
+     * read message an exact count is trusted, also when it is lower (messages
+     * deleted); a count from a loaded window is not (it moves with scrolling).
+     */
+    exact?: boolean;
+    /**
      * A kept count after Discord moved its last read message past `ackId`
      * (mergeUnread): `before` messages from `ackId` up to `splitAck` (fixed
      * once counted) and Discord's own count `after` it. count = before + after,
@@ -200,7 +207,7 @@ export function liveUnread(rs: ReadStateLike, channelId: string, guildId: string
     try { top = idOrNull(rs.lastMessageId?.(channelId)); } catch { top = null; }
     if (count > 0) {
         const more = rs.isEstimated?.(channelId) === true;
-        return { channelId, guildId, ackId, count, more, source: more ? "discord-estimated" : "discord", top };
+        return { channelId, guildId, ackId, count, more, source: more ? "discord-estimated" : "discord", top, ...(more ? {} : { exact: true }) };
     }
     const unread = rs.hasUnread(channelId) === true || rs.hasTrackedUnread?.(channelId) === true;
     if (!unread) return null;
@@ -238,17 +245,23 @@ export function liveUnread(rs: ReadStateLike, channelId: string, guildId: string
  *    messages newer than `top` taken out when the loaded window shows them;
  *    when it does not, as if none came (fewer, never more than exist).
  */
-export function mergeUnread(kept: Unread | null, live: Unread | null, loadedIds?: () => readonly string[]): Unread | null {
+export function mergeUnread(kept: Unread | null, live: Unread | null, loadedIds?: () => readonly string[], ackNow?: string | null): Unread | null {
     // A kept state that is not whole (a count that is not a count, a split that does not add up) is dropped: Discord's counts again.
     if (kept !== null && !wholeUnread(kept)) kept = null;
     if (kept && live && kept.channelId !== live.channelId) kept = null;
     const worth = kept !== null && kept.count >= SUMMARY_MIN_UNREAD;
-    if (live === null) return worth ? { ...kept!, source: "kept" } : null;
+    if (live === null) {
+        if (!worth) return null;
+        // Nothing unread while Discord's last read message did not move: they were deleted, not read (reading moves it).
+        if (typeof ackNow === "string" && ID_RE.test(ackNow) && ackNow === (kept!.split?.splitAck ?? kept!.ackId)) return null;
+        return { ...kept!, source: "kept" };
+    }
     if (!worth) return live;
     const k = kept!;
     const order = compareAcks(live.ackId, k.ackId);
     if (order < 0) return live;
-    if (order === 0) return live.count >= k.count ? live : { ...live, count: k.count, more: live.more || k.more };
+    // The same last read message: an exact count is trusted (deleted messages go); a loaded-window count never counts fewer.
+    if (order === 0) return live.exact || live.count >= k.count ? live : { ...live, count: k.count, more: live.more || k.more };
     // Newer than kept's start, so a message id.
     const at = live.ackId!;
     const prevAck = k.split?.splitAck ?? k.ackId;
@@ -583,15 +596,18 @@ export function afterMark(unread: Unread | null, mark: string | null | undefined
     if (unread === null || mark == null || compareAcks(unread.ackId, mark) >= 0) return unread;
     if (live === null) return null;
     if (live.ackId !== null && compareIds(live.ackId, mark) >= 0) {
-        return { channelId: unread.channelId, guildId: unread.guildId, ackId: live.ackId, count: live.count, more: live.more, source: "after-summary", ...(live.top ? { top: live.top } : {}) };
+        return { channelId: unread.channelId, guildId: unread.guildId, ackId: live.ackId, count: live.count, more: live.more, source: "after-summary", ...(live.top ? { top: live.top } : {}), ...(live.exact ? { exact: true } : {}) };
     }
     const ids = loadedIds().filter(id => typeof id === "string" && ID_RE.test(id));
     const newer = ids.filter(id => compareIds(id, mark) > 0);
-    if (newer.length === 0) return null;
     // Exactly these when the mark (or one before it) is loaded too; a lower bound otherwise.
     const covers = ids.some(id => compareIds(id, mark) <= 0);
+    // Exact when the window also holds Discord's newest message: every message after the mark is in it.
+    const exact = covers && typeof live.top === "string" && ids.some(id => compareIds(id, live.top!) >= 0);
+    // None after the mark: exactly none (deleted) is a count of 0, so a kept count for them goes; else unknown.
+    if (newer.length === 0) return exact ? { channelId: unread.channelId, guildId: unread.guildId, ackId: mark, count: 0, more: false, source: "after-summary", top: live.top, exact: true } : null;
     const count = live.more ? newer.length : Math.min(newer.length, live.count);
-    return { channelId: unread.channelId, guildId: unread.guildId, ackId: mark, count, more: !covers, source: "after-summary", ...(live.top ? { top: live.top } : {}) };
+    return { channelId: unread.channelId, guildId: unread.guildId, ackId: mark, count, more: !covers, source: "after-summary", ...(live.top ? { top: live.top } : {}), ...(exact ? { exact: true } : {}) };
 }
 
 /** The later of two marks. */
@@ -766,7 +782,7 @@ const errorClass = (e: unknown): string => {
 };
 const sameUnread = (a: Unread | null, b: Unread | null) =>
     a === b || (a !== null && b !== null && a.channelId === b.channelId && a.ackId === b.ackId && a.count === b.count && a.more === b.more && a.source === b.source
-        && (a.top ?? null) === (b.top ?? null)
+        && (a.top ?? null) === (b.top ?? null) && (a.exact === true) === (b.exact === true)
         && a.split?.before === b.split?.before && a.split?.splitAck === b.split?.splitAck && a.split?.after === b.split?.after && (a.split?.top ?? null) === (b.split?.top ?? null));
 const validId = (v: unknown): v is string => typeof v === "string" && ID_RE.test(v);
 const isThenable = (v: unknown): v is PromiseLike<unknown> => v !== null && typeof v === "object" && typeof (v as { then?: unknown; }).then === "function";
@@ -820,6 +836,13 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             acct = validId(a) ? a : null;
         } catch { acct = null; }
         if (acct !== bookFor) {
+            // Another account (not the first look): nothing of the last one stays (its offers, summaries, jobs).
+            if (bookFor !== undefined) {
+                generation++;
+                states.clear();
+                failed.clear();
+                barSent.clear();
+            }
             bookFor = acct;
             ready = false;
             book = emptyDoneBook();
@@ -880,6 +903,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
 
     /** Read Discord for `channelId` and merge with what was kept. True when it changed. */
     function observe(channelId: string): boolean {
+        // An account switch clears the last account's state before Discord is read for the new one.
+        bookReady();
         let rs: ReadStateLike | null | undefined;
         try {
             rs = d.readState();
@@ -903,7 +928,9 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         failed.delete(channelId);
         const s = states.get(channelId);
         const prev = s?.kept ?? null;
-        let next = mergeUnread(prev, live, () => d.loadedIds(channelId));
+        let ackNow: string | null = null;
+        try { const v = rs.ackMessageId(channelId); ackNow = validId(v) ? v : null; } catch { ackNow = null; }
+        let next = mergeUnread(prev, live, () => d.loadedIds(channelId), ackNow);
         // An open panel keeps what it summarises, whatever Discord marks read.
         if (next === null && s?.panel) next = prev;
         const mark = markOf(channelId);
@@ -949,7 +976,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
     /** The kept state after `mark`: `prev` (kept for that mark) merged with Discord's look after it. Throws only what afterMark throws. */
     function afterKept(channelId: string, mark: string, live: Unread | null, prev: Unread | null): Unread | null {
         const loaded = () => d.loadedIds(channelId);
-        return mergeUnread(prev, afterMark(live, mark, loaded, live), loaded);
+        return mergeUnread(prev, afterMark(live, mark, loaded, live), loaded, liveAck(channelId));
     }
 
     /** What is new for the reader in `channelId`: Discord's (and kept) unread, after their mark. */

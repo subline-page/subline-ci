@@ -819,7 +819,7 @@ describe("THE OTHER WORST CASES", () => {
         expect(n.c.view(CH, "chatbutton")?.text).toBe("74");
     });
 
-    it("messages deleted after the mark: counted as in a channel never summarised (KEPT); a press sends only the ones that exist", async () => {
+    it("messages deleted after the mark: Discord's exact count is trusted (round 4), as in a channel never summarised; under 30 no offer", async () => {
         const { c, d, dp } = setup();
         await c.press(CH);
         open(c);
@@ -827,14 +827,16 @@ describe("THE OTHER WORST CASES", () => {
         d.arrive(35);
         expect(c.view(CH, "chatbutton")?.text).toBe("35");
         d.remove(10);
-        // Round 3: a summarised channel counts as a never-summarised one; there the same read point never counts fewer than kept (mergeUnread).
+        // 25 real ones left: under 30, no offer; a never-summarised channel shows the same.
+        expect(c.view(CH, "chatbutton")?.kind).toBe("reopen");
         const never = setup({ ackN: 79 });
         never.d.arrive(35);
         expect(never.c.view(CH, "chatbutton")?.text).toBe("35");
         never.d.remove(10);
-        expect(c.view(CH, "chatbutton")?.text).toBe(never.c.view(CH, "chatbutton")?.text);
+        expect(never.c.view(CH, "chatbutton")).toBeNull();
+        // A press now is a reopen of the summary: nothing new is sent.
         await c.press(CH); await Promise.resolve();
-        expect(JSON.parse(dp.send.mock.calls.at(-1)![0]).messages.length).toBe(25);
+        expect(dp.send).toHaveBeenCalledTimes(1);
         // Everything unread deleted before the press: nothing to read, no offer this visit.
         const e = setup({}, { fetchPage: vi.fn(async () => []) });
         await e.c.press(CH);
@@ -1545,7 +1547,7 @@ describe("THE 999+ BADGE (owner, 2026-12-18: a voice chat showed 999+; status.js
         expect(c2.view(CH, "chatbutton")).toBeNull();
     });
 
-    it("WC6 the Discord account changes mid-visit, the clock jumps a day back and forward: the count stays", () => {
+    it("WC6 the Discord account changes mid-visit, the clock jumps a day back and forward: the last account's kept count goes (round 4), never a runaway", () => {
         let acct: string | null = ME;
         const { d, dp, c } = setup({}, { account: vi.fn(() => acct) });
         d.ackAll();
@@ -1558,7 +1560,8 @@ describe("THE 999+ BADGE (owner, 2026-12-18: a voice chat showed 999+; status.js
         dp.clock.now = NOW - 86_400_000;
         for (let i = 0; i < 20; i++) c.view(CH, "chatbutton");
         dp.clock.now = NOW + 86_400_000 * 3;
-        expect(badge(c)).toBe("43");
+        // Every switch clears what was kept: only Discord's own 3 now (under 30, no offer).
+        expect(c.view(CH, "chatbutton")).toBeNull();
         expect(dp.diags.every(x => x.unread <= 43)).toBe(true);
     });
 
