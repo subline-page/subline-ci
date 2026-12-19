@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-    clearStore, dropDeferred, getTranslation, invalidateMessage, loadPersistedTranslations,
+    clearLanguage, clearStore, dropDeferred, getTranslation, invalidateMessage, loadPersistedTranslations,
     makeKey, persistenceSettled, PERSIST_KEY, setTranslation, subscribe
 } from "../store";
 import * as DataStore from "./stubs/api-datastore";
@@ -130,15 +130,38 @@ describe("store", () => {
     });
 
     it("evicts the least recently used entry past the cap", () => {
+        // Session markers: never kept on disk, so the 500-entry LRU is all there is.
         for (let i = 0; i < 500; i++) {
-            setTranslation(makeKey(String(i), "en"), { lang: "ja", text: String(i), via: "claude" });
+            setTranslation(makeKey(String(i), "en"), { deferred: true });
         }
         // Touch entry 0 so it is no longer least-recently-used.
         getTranslation(makeKey("0", "en"));
-        setTranslation(makeKey("500", "en"), { lang: "ja", text: "500", via: "claude" });
+        setTranslation(makeKey("500", "en"), { deferred: true });
 
         expect(getTranslation(makeKey("0", "en"))).toBeDefined();
         expect(getTranslation(makeKey("1", "en"))).toBeUndefined();
+    });
+
+    it("AUDIT 2026-12-18: a translation evicted from the 500-entry memory cache is still found while the 2,000 kept hold it", () => {
+        const first = makeKey("1000", "en");
+        setTranslation(first, { lang: "es", text: "hello", via: "relay" });
+        for (let i = 1; i <= 500; i++) setTranslation(makeKey(String(1000 + i), "en"), { skipped: true, via: "relay" });
+        // Found, so it is not asked (and billed) again.
+        expect(getTranslation(first)).toEqual({ lang: "es", text: "hello", via: "relay" });
+        // A marker set later still wins over the kept line, and removes it.
+        setTranslation(first, { deferred: true });
+        for (let i = 501; i <= 1000; i++) setTranslation(makeKey(String(1000 + i), "en"), { skipped: true, via: "relay" });
+        expect(getTranslation(first)).toBeUndefined();
+    });
+
+    it("AUDIT 2026-12-18: after a restart, every one of the 2,000 lines read back is found, not only the newest 500", async () => {
+        const rows: [string, unknown][] = [];
+        for (let i = 0; i < 2000; i++) rows.push([`m${i} en`, { lang: "es", text: `line ${i}`, via: "relay" }]);
+        await DataStore.set(PERSIST_KEY, rows);
+        await loadPersistedTranslations();
+        for (const i of [0, 1, 1499, 1500, 1999]) {
+            expect(getTranslation(`m${i} en`), `m${i}`).toEqual({ lang: "es", text: `line ${i}`, via: "relay" });
+        }
     });
 
     it("invalidates every entry for a message regardless of language", () => {
@@ -358,6 +381,42 @@ describe("store", () => {
         expect(keys).toContain(makeKey("1", "en"));
         expect(keys).toContain(makeKey("3", "en"));
         expect(keys).not.toContain(makeKey("2", "en"));
+    });
+
+    it("review of 21be6be: an edited message never gets its pre-edit line back from a failed write's rollback", async () => {
+        const old = makeKey("7", "en");
+        setTranslation(old, { lang: "es", text: "pre-edit", via: "relay" });
+        await persistenceSettled();
+        // The message is edited; the write of that removal fails.
+        const set = vi.spyOn(DataStore, "set").mockRejectedValueOnce(new Error("disk full"));
+        invalidateMessage("7");
+        await persistenceSettled();
+        set.mockRestore();
+        expect(getTranslation(old)).toBeUndefined();
+        // Pushed out of the 500 by later lines, and a later write that works: still never served, and gone from disk.
+        for (let i = 0; i < 501; i++) setTranslation(makeKey(String(1000 + i), "en"), { skipped: true, via: "relay" });
+        await persistenceSettled();
+        expect(getTranslation(old)).toBeUndefined();
+        const stored = await DataStore.get<[string, unknown][]>(PERSIST_KEY);
+        expect(stored!.some(([k]) => k === old)).toBe(false);
+        // A new line for it after the edit is served as usual.
+        setTranslation(old, { lang: "es", text: "post-edit", via: "relay" });
+        expect(getTranslation(old)).toEqual({ lang: "es", text: "post-edit", via: "relay" });
+    });
+
+    it("review of 21be6be: a cleared language and a marker over a line survive a failed write's rollback too", async () => {
+        const a = makeKey("8", "de"), b = makeKey("9", "en");
+        setTranslation(a, { lang: "es", text: "de line", via: "relay" });
+        setTranslation(b, { lang: "es", text: "en line", via: "relay" });
+        await persistenceSettled();
+        const set = vi.spyOn(DataStore, "set").mockRejectedValue(new Error("disk full"));
+        clearLanguage("de");
+        setTranslation(b, { deferred: true });
+        dropDeferred(b);
+        await persistenceSettled();
+        set.mockRestore();
+        expect(getTranslation(a)).toBeUndefined();
+        expect(getTranslation(b)).toBeUndefined();
     });
 
     it("notifies subscribers on write and stops after unsubscribe", () => {

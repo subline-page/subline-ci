@@ -762,13 +762,18 @@ describe("M1 a lock that gives up is retryable, and the release holds the lock f
     /** Runs "Tell the relay" as the runner does, with a fake patchFix.mjs and a fake curl (refuses the kinds in FAKE_REFUSE). */
     const report = (env: Record<string, string>) => {
         const b = bench({ "patchFix.mjs": `const a = process.argv; process.stdout.write(JSON.stringify({ kind: a[a.indexOf("--kind") + 1], reason: a[a.indexOf("--reason") + 1] }));` });
+        // A fake curl as the step calls it: -o (the answer), -w '%{http_code}' (printed). FAKE_REFUSE: HTTP 400
+        // for those kinds; FAKE_NET: not reached (000, exit 7); FAKE_5XX: HTTP 503.
         writeFileSync(join(b.d, "bin", "curl"), `#!/bin/bash
 cat > /dev/null
-while [ $# -gt 0 ]; do [ "$1" = --data-binary ] && f="\${2#@}"; shift; done
+o=/dev/null
+while [ $# -gt 0 ]; do case "$1" in --data-binary) f="\${2#@}";; -o) o="$2";; esac; shift; done
 body=$(cat "$f"); echo "$body" >> "\${0%/bin/curl}/posted.log"
 kind=$(printf '%s' "$body" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).kind))')
-case ",\${FAKE_REFUSE:-}," in *",$kind,"*) echo '{"ok":false,"error":"bad event"}'; exit 22;; esac
-echo '{"ok":true}'
+case ",\${FAKE_NET:-}," in *",$kind,"*) echo "curl: (7) Failed to connect" >&2; printf 000; exit 7;; esac
+case ",\${FAKE_5XX:-}," in *",$kind,"*) echo '{"ok":false}' > "$o"; printf 503; exit 0;; esac
+case ",\${FAKE_REFUSE:-}," in *",$kind,"*) echo '{"ok":false,"error":"bad event"}' > "$o"; printf 400; exit 0;; esac
+echo '{"ok":true}' > "$o"; printf 200
 `);
         chmodSync(join(b.d, "bin", "curl"), 0o755);
         const r = runStep(tell.run, b.d, { ...b.env, CANDIDATE: "live-0.2.17-123", WATCH_REPORT_SECRET: "s", OK: "false", TRACK: "patch", RELAY_FIX_URL: "http://relay.invalid/v1/watch/fix", DRILL: "false", ...env });
@@ -778,14 +783,57 @@ echo '{"ok":true}'
     };
     const STOP = "another publish run is still running after 30 minutes (release-publish.yml 7). Nothing was published; dispatch again.";
     it("the lock gave up: the relay is told publish-busy (the fix stays pending and is started again), never publish-failed", () => {
-        const r = report({ LOCK_OUTCOME: "failure", LOCK_WHY: STOP, FAILED: STOP });
+        const r = report({ LOCK_OUTCOME: "failure", LOCK_KIND: "busy", LOCK_WHY: STOP, FAILED: STOP });
         expect(r.status).toBe(0);
         expect(r.posted).toEqual([{ kind: "publish-busy", reason: STOP }]);
     });
     it("a relay from before publish-busy refuses it: publish-failed is sent instead, as before", () => {
-        const r = report({ LOCK_OUTCOME: "failure", LOCK_WHY: STOP, FAILED: STOP, FAKE_REFUSE: "publish-busy" });
+        const r = report({ LOCK_OUTCOME: "failure", LOCK_KIND: "busy", LOCK_WHY: STOP, FAILED: STOP, FAKE_REFUSE: "publish-busy" });
         expect(r.status).toBe(0);
         expect(r.posted.map(p => p.kind)).toEqual(["publish-busy", "publish-failed"]);
+    });
+    it("LOW b (review of 61e8444): the relay not reached, or a 5xx, is never a refusal: busy is not downgraded to failed, the step fails", () => {
+        const fakes: Record<string, string>[] = [{ FAKE_NET: "publish-busy" }, { FAKE_5XX: "publish-busy" }];
+        for (const fake of fakes) {
+            const r = report({ LOCK_OUTCOME: "failure", LOCK_KIND: "busy", LOCK_WHY: STOP, FAILED: STOP, ...fake });
+            expect(r.status, JSON.stringify(fake)).not.toBe(0);
+            expect(r.posted.map(p => p.kind), JSON.stringify(fake)).toEqual(["publish-busy"]);
+        }
+    });
+    it("LOW d (review of 61e8444): a broken lock (a crash, a missing env) is publish-failed with its reason, never publish-busy", () => {
+        const why = "The publish lock is broken: GITHUB_REPOSITORY, GITHUB_RUN_ID and GH_TOKEN are needed";
+        for (const kind of ["broken", ""]) {
+            const r = report({ LOCK_OUTCOME: "failure", LOCK_KIND: kind, LOCK_WHY: why, FAILED: why });
+            expect(r.status).toBe(0);
+            expect(r.posted).toEqual([{ kind: "publish-failed", reason: why }]);
+        }
+    });
+    it("LOW d: the lock step says busy only when publishLock printed 'lock: busy'; a STOP without it, or a crash, is broken", () => {
+        const lockStep = (pf.jobs.publish.steps as any[]).find(s => s.id === "lock");
+        const run = (script: string) => {
+            const b = bench({ "publishLock.mjs": script });
+            return runStep(lockStep.run, b.d, b.env);
+        };
+        const busy = run(`console.log("lock: STOP: ${STOP}"); console.log("lock: busy"); process.exit(1);`);
+        expect(busy.status).not.toBe(0);
+        expect(busy.outputs).toEqual({ kind: "busy", why: STOP });
+        const env = run(`console.log("lock: STOP: GITHUB_REPOSITORY, GITHUB_RUN_ID and GH_TOKEN are needed"); process.exit(1);`);
+        expect(env.outputs).toEqual({ kind: "broken", why: "The publish lock is broken: GITHUB_REPOSITORY, GITHUB_RUN_ID and GH_TOKEN are needed" });
+        const crash = run(`throw new Error("boom");`);
+        expect(crash.status).not.toBe(0);
+        expect(crash.outputs.kind).toBe("broken");
+        expect(crash.outputs.why).toContain("The publish lock is broken");
+        const go = run(`console.log("lock: go");`);
+        expect(go.status).toBe(0);
+        expect(go.outputs).toEqual({});
+    });
+    it("LOW d: acquire marks only a lock still held by another run as busy; runs it cannot read for the whole wait are broken", async () => {
+        const me: LockJob = { run: 2, job: 2, status: "in_progress", started_at: "2026-12-19T10:00:05Z", lock: { status: "in_progress", conclusion: null } };
+        const holder: LockJob = { run: 1, job: 1, status: "in_progress", started_at: "2026-12-19T09:00:00Z", lock: { status: "completed", conclusion: "success" } };
+        const go = (list: () => Promise<LockJob[]>) => { let t = 0; return acquire({ list, meRun: 2, maxMs: 10 * 60_000, sleep: async ms => { t += ms; }, now: () => t, log: () => {} }); };
+        expect(await go(async () => [holder, me])).toMatchObject({ ok: false, busy: true });
+        expect(await go(async () => { throw new Error("HTTP 500"); })).toMatchObject({ ok: false, busy: false });
+        expect(await go(async () => [holder])).toMatchObject({ ok: false, busy: false });
     });
     it("any other report the relay refuses still fails the step (the relay was not told)", () => {
         const r = report({ LOCK_OUTCOME: "success", FAILED: "publish-hotfix.sh stopped", FAKE_REFUSE: "publish-failed" });

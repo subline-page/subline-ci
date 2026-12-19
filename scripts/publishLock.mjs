@@ -39,6 +39,14 @@
  * the list, is retried with a growing pause (up to 5 min) until N minutes
  * (default 60) have passed. Prints one line per wait and "lock: go" (exit 0),
  * or "lock: STOP: ..." (exit 1). Never prints the token.
+ *
+ * BUSY OR BROKEN (review of 61e8444). A STOP because another publish run still
+ * held the lock after N minutes is BUSY: nothing is wrong, the relay starts the
+ * fix again later (publish-busy). It is followed by the line "lock: busy". Every
+ * other STOP is BROKEN and has no such line: the runs could not be read for N
+ * minutes, this run never showed up in the list, the environment is missing,
+ * or the script crashed. A broken lock never gets better by waiting, so the
+ * workflow reports it as publish-failed (one mail, no retry loop).
  */
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,8 +101,8 @@ export async function acquire({ list, meRun, maxMs = 60 * 60_000, everyMs = 60_0
         }
         const mins = Math.round(maxMs / 60_000);
         if (now() - start >= maxMs) {
-            return { ok: false, why: problem ? `${problem}, for ${mins} minutes. Nothing was published; dispatch again.`
-                : `another publish run is still running after ${mins} minutes (${waitingFor.map(label).join(", ")}). Nothing was published; dispatch again.` };
+            if (problem) return { ok: false, busy: false, why: `${problem}, for ${mins} minutes. Nothing was published; dispatch again.` };
+            return { ok: false, busy: true, why: `another publish run is still running after ${mins} minutes (${waitingFor.map(label).join(", ")}). Nothing was published; dispatch again.` };
         }
         await sleep(pause);
         if (problem) pause = Math.min(pause * 2, maxPauseMs);
@@ -130,6 +138,7 @@ async function main(argv) {
     };
     const r = await acquire({ list, meRun, maxMs });
     console.log(r.ok ? "lock: go" : `lock: STOP: ${r.why}`);
+    if (!r.ok && r.busy) console.log("lock: busy");
     return r.ok ? 0 : 1;
 }
 

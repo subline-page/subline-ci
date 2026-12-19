@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Entitlement, Level } from "../entitlement";
 import { accessFrom, type PlanAccess } from "../planAccess";
 import {
-    daysLeftUntil, emptyNotes, endedDue, lastDayDue, notesFrom, planView, updateTextFor, withNote
+    daysLeftUntil, emptyNotes, endedDue, lastDayDue, lastDayText, notesFrom, planView, updateTextFor, withNote
 } from "../planState";
 import { PLAN_COPY } from "../upgradeCopy";
 
@@ -123,6 +123,27 @@ describe("the two messages per period, each once (decision 12)", () => {
         expect(lastDayDue(view(ent({ ai: true, access: { ...lastDay, endsAt: NOW + 1.5 * DAY } }), "ai"), emptyNotes())).toBe(false);
         // Not for a subscription.
         expect(lastDayDue(view(ent({ ai: true, aiUntil: NOW + 3_600_000, access: access({ state: "subscribed" }) }), "ai"), emptyNotes())).toBe(false);
+    });
+
+    it("AUDIT 2026-12-18: a period that ends in 2 hours today is announced as ending today, never tomorrow", () => {
+        // Local 10:00, so the end (local 12:00) is the same calendar day in every time zone.
+        const now = new Date(2026, 11, 18, 10, 0).getTime();
+        const endsAt = now + 2 * 3_600_000;
+        const v = planView({
+            entitlement: ent({ ai: true, access: access({ state: "on", kind: "new", periodDays: 7, startedAt: endsAt - 7 * DAY, endsAt }) }),
+            level: "ai", now, linkNeeded: false, paymentPending: false
+        });
+        expect(v.state).toBe("period");
+        expect(lastDayDue(v, emptyNotes())).toBe(true);
+        expect(v.endsAt).toBe(endsAt);
+        const shown = lastDayText(v.endsAt!, now);
+        expect(shown).toMatch(/^Your AI translation ends today\. /);
+        expect(shown).not.toMatch(/tomorrow|\{when\}/);
+        // Local 22:00 with 20 hours left: the end is on the next calendar day, said as such.
+        const late = new Date(2026, 11, 18, 22, 0).getTime();
+        expect(lastDayText(late + 20 * 3_600_000, late)).toMatch(/^Your AI translation ends tomorrow\. /);
+        // Already past (a stale tick): never "tomorrow".
+        expect(lastDayText(late - 1, late)).toMatch(/ends today/);
     });
 
     it("the ended panel is due once per period; never for a young account, never while paying", () => {

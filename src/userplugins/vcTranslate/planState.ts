@@ -43,6 +43,8 @@ export interface PlanView {
     periodDays?: number;
     /** A running period only: whole days left, rounded up (1 on the last day). */
     daysLeft?: number;
+    /** A running period only: when it ends (ms), for the last-day notice's "today"/"tomorrow". */
+    endsAt?: number;
     /**
      * Which period this is (kind and start), for the once-a-period messages.
      * Absent when there is no period, or it has not started.
@@ -98,7 +100,7 @@ export function planView(input: PlanInputs): PlanView {
         if (a.endsAt !== undefined) {
             const daysLeft = daysLeftUntil(a.endsAt, input.now);
             const hover = daysLeft === 1 ? PLAN_COPY.oneDayLeft : fillDays(PLAN_COPY.daysLeft, daysLeft);
-            return { on, state: "period", hover, daysLeft, ...period, ...(periodId ? { periodId } : {}) };
+            return { on, state: "period", hover, daysLeft, endsAt: a.endsAt, ...period, ...(periodId ? { periodId } : {}) };
         }
         return { on, state: "subscribed", hover: PLAN_COPY.on };
     }
@@ -147,7 +149,17 @@ export function withNote(notes: PlanNotes, which: keyof PlanNotes, id: string): 
     return { ...notes, [which]: [...notes[which], id].slice(-NOTES_KEEP) };
 }
 
-/** "Your AI translation ends tomorrow.": a running period's last day, not shown before for it. */
+/**
+ * The last-day notice's text. The notice comes in the last 24 hours, so the end
+ * is today or tomorrow on the reader's own calendar: said as it is, never
+ * "tomorrow" for a period that ends later today (audit 2026-12-18).
+ */
+export function lastDayText(endsAt: number, now: number): string {
+    const sameDay = new Date(endsAt).toDateString() === new Date(now).toDateString();
+    return PLAN_COPY.lastDay.replace("{when}", sameDay || endsAt <= now ? "today" : "tomorrow");
+}
+
+/** The last-day notice: a running period's last day, not shown before for it. */
 export function lastDayDue(view: PlanView, notes: PlanNotes): boolean {
     return view.state === "period" && view.daysLeft === 1 && view.periodId !== undefined && !notes.lastDay.includes(view.periodId);
 }

@@ -107,7 +107,7 @@ describe("the Windows test round's wording", () => {
         expect(PLAN_COPY.off).toBe("Translation is off · Subscribe to turn it on");
         expect(PLAN_COPY.pending).toBe("Payment on its way");
         // Decision 12.
-        expect(PLAN_COPY.lastDay).toBe("Your AI translation ends tomorrow. Keep it for $1.99 a month, $9.99 a year, or $19.99 once.");
+        expect(PLAN_COPY.lastDay).toBe("Your AI translation ends {when}. Keep it for $1.99 a month, $9.99 a year, or $19.99 once.");
         expect(PLAN_COPY.subscribe).toBe("Subscribe");
         expect(PLAN_COPY.later).toBe("Later");
         expect(`${PLAN_COPY.endedTitle.replace("{n}", "3")} ${PLAN_COPY.endedBody}`)
@@ -200,7 +200,7 @@ describe("the Windows test round's wording", () => {
         expect(PLAN_COPY.lastDay).toContain(`${annual} a year`);
         expect(PLAN_COPY.lastDay).toContain(`${once} once`);
         // Still one short notice: the first sentence is unchanged, and no fourth price.
-        expect(PLAN_COPY.lastDay.startsWith("Your AI translation ends tomorrow. ")).toBe(true);
+        expect(PLAN_COPY.lastDay.startsWith("Your AI translation ends {when}. ")).toBe(true);
         expect(PLAN_COPY.lastDay.match(/\$/g)).toHaveLength(3);
     });
 

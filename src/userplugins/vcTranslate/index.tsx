@@ -92,7 +92,7 @@ import {
     ACCOUNT_COPY, ADDON_RELOAD_COPY, CHROME_REVIEWS_URL, FALLBACK_COPY, LINK_COPY, MESSAGE_SWAP_COPY, MOVE_COPY, PLAN_COPY, REVIEW_COPY, SEND_IN_COPY, SHARE_COPY, SUPPORT_EMAIL,
     UPGRADE_COPY, WHATS_NEW_URL
 } from "./upgradeCopy";
-import { emptyNotes, endedDue, lastDayDue, notesFrom, type PlanNotes, planView, type PlanView, updateTextFor, withNote } from "./planState";
+import { emptyNotes, endedDue, lastDayDue, lastDayText, notesFrom, type PlanNotes, planView, type PlanView, updateTextFor, withNote } from "./planState";
 import { accessFrom, NEW_DAYS_FALLBACK } from "./planAccess";
 import {
     closePanel, type CodeSubmitResult, openCodeEntry, openEndedPanel, openPlanPanel, openUpdatePanel
@@ -3344,14 +3344,15 @@ function listenForTyping(on: boolean): void {
     } catch { /* no typing guard: the windows still come only at a switch or the start */ }
 }
 
-/** "Your AI translation ends tomorrow." with Subscribe, and "Later" inline (a notice has one button). */
-function showLastDayNotice(): void {
+/** "Your AI translation ends today/tomorrow." with Subscribe, and "Later" inline (a notice has one button). */
+function showLastDayNotice(endsAt: number): void {
+    const text = lastDayText(endsAt, Date.now());
     noteWindowShown();
     sendEvent("last_day_shown");
     const later = () => { sendEvent("last_day_later"); takeNotice("plan"); };
     const display = (
         <span>
-            {PLAN_COPY.lastDay}{" "}
+            {text}{" "}
             <a
                 role="button"
                 onClick={later}
@@ -3361,7 +3362,7 @@ function showLastDayNotice(): void {
             </a>
         </span>
     );
-    putNotice("plan", PLAN_COPY.lastDay, PLAN_COPY.subscribe, () => {
+    putNotice("plan", text, PLAN_COPY.subscribe, () => {
         sendEvent("last_day_subscribe");
         takeNotice("plan");
         openUpgradeForLevel();
@@ -3405,7 +3406,7 @@ function checkPlanMessages(trigger: "start" | "switch" | "change"): void {
         if (view.state !== "period") takeNotice("plan");
         if (lastDayDue(view, planNotes)) {
             notePlan("lastDay", view.periodId!);
-            showLastDayNotice();
+            showLastDayNotice(view.endsAt ?? Date.now());
         }
         if (typingNow()) return;
         if (maybeShowUpdatePanel()) return;

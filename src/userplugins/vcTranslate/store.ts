@@ -72,8 +72,8 @@ const MAX_PERSISTED = 2000;
  *
  * Deliberately a SEPARATE map from `cache`, not a view of it. `cache` is the
  * LRU the renderer reads and is capped at 500; this one is capped at
- * MAX_PERSISTED and is only ever read to serialise. Eviction from one does not
- * evict from the other.
+ * MAX_PERSISTED, serialised to disk, and read by getTranslation on an LRU miss.
+ * Eviction from one does not evict from the other.
  */
 const persisted = new Map<string, StoredTranslation>();
 
@@ -95,6 +95,20 @@ export function isFromDisk(entry: unknown): boolean {
  * something is persisted when it is not).
  */
 let lastWritten: [string, StoredTranslation][] = [];
+
+/**
+ * Keys taken out of `persisted` on purpose since the last good write (an
+ * edited message, a language cleared, a marker over a line). A failed write's
+ * rollback never puts them back, and a late load never adds them: else an
+ * edited message would show its pre-edit translation from the persisted map
+ * (review of 21be6be). Eviction by the cap is not a removal of this kind.
+ */
+const revoked = new Set<string>();
+
+function revoke(key: string): boolean {
+    revoked.add(key);
+    return persisted.delete(key);
+}
 
 /**
  * Writes are serialised through this chain and coalesced via `dirty`, so the
@@ -157,13 +171,17 @@ async function flushOnce(): Promise<void> {
     try {
         await DataStore.set(PERSIST_KEY, snapshot);
         lastWritten = snapshot;
+        // Disk no longer holds a revoked key unless it was revoked during this
+        // write (still in the snapshot): only those stay revoked.
+        const written = new Set(snapshot.map(([key]) => key));
+        for (const key of [...revoked]) if (!written.has(key)) revoked.delete(key);
     } catch (err) {
         // Roll the mirror back to what disk actually holds. Note this does NOT
         // touch `cache`: the reader keeps the translation for this session, it
         // just stops being something we claim is saved. Same direction as
         // channels.ts — never let memory outrun the disk.
         persisted.clear();
-        for (const [k, v] of lastWritten) persisted.set(k, v);
+        for (const [k, v] of lastWritten) if (!revoked.has(k)) persisted.set(k, v);
         dirty = false;
         logger.warn("Couldn't persist translations; keeping them for this session only.", err);
     }
@@ -218,6 +236,7 @@ export async function loadPersistedTranslations(): Promise<void> {
 
     // Insertion order is oldest-first, so the tail is the newest.
     for (const [key, value] of valid.slice(-MAX_PERSISTED)) {
+        if (revoked.has(key)) continue;
         if (!persisted.has(key)) persisted.set(key, value);
         if (!cache.has(key)) {
             cache.set(key, value);
@@ -259,8 +278,18 @@ export function makeKey(messageId: string, lang: string): string {
 }
 
 export function getTranslation(key: string): StoredTranslation | undefined {
-    const hit = cache.get(key);
-    if (hit === undefined) return undefined;
+    let hit = cache.get(key);
+    if (hit === undefined) {
+        // Out of the 500-entry working set but still among the 2,000 kept on
+        // disk: found, and back in the working set. Without this the message
+        // is asked (and billed) again (audit 2026-12-18). Markers are never in
+        // `persisted`, so this only ever returns a real line or a skip.
+        hit = persisted.get(key);
+        if (hit === undefined) return undefined;
+        cache.set(key, hit);
+        trim(cache, MAX_ENTRIES);
+        return hit;
+    }
     // Refresh recency.
     cache.delete(key);
     cache.set(key, hit);
@@ -280,9 +309,10 @@ export function setTranslation(key: string, value: StoredTranslation): void {
     // adding one: a marker must also STOP a stale disk entry from
     // resurrecting over what the reader last saw.
     if ("failed" in value || "deferred" in value) {
-        if (persisted.delete(key)) schedulePersist();
+        if (revoke(key)) schedulePersist();
     } else {
         // Same recency-refresh + eviction as the LRU above, on its own cap.
+        revoked.delete(key);
         persisted.delete(key);
         persisted.set(key, value);
         trim(persisted, MAX_PERSISTED);
@@ -318,7 +348,7 @@ export function invalidateMessage(messageId: string): void {
     let removedFromDisk = false;
     for (const key of [...persisted.keys()]) {
         if (key.startsWith(prefix)) {
-            persisted.delete(key);
+            revoke(key);
             removedFromDisk = true;
         }
     }
@@ -340,7 +370,7 @@ export function clearLanguage(lang: string): void {
     let removedFromDisk = false;
     for (const key of [...persisted.keys()]) {
         if (key.endsWith(suffix)) {
-            persisted.delete(key);
+            revoke(key);
             removedFromDisk = true;
         }
     }
@@ -363,6 +393,7 @@ export function clearStore(): void {
     cache.clear();
     listeners.clear();
     persisted.clear();
+    revoked.clear();
     lastWritten = [];
     dirty = false;
     writeChain = Promise.resolve();

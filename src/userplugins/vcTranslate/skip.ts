@@ -105,7 +105,7 @@ export function collapseElongationToPair(s: string): string {
  * words, and the alternatives are anchored so this only ever matches a whole
  * message, never a laughing fragment inside a real sentence.
  */
-const LAUGHTER = /^(?:[jha]{4,}|k{3,}|w{3,}|(?:x+d+)+|(?:lo)+l|(?:rs){2,}|5{3,}|[ㄱㅎ]{2,})$/i;
+const LAUGHTER = /^(?:[jha]{4,}|k{3,}|w{3,}|(?:x+d+)+|(?:lo)+l|(?:rs){2,}|5{3,}|[ㅋㅎ]{2,})$/i;
 
 /**
  * A message whose every whitespace-separated token is the same word, as that

@@ -106,6 +106,15 @@ describe("shouldSkip — repetition and laughter noise", () => {
         }
     });
 
+    it("AUDIT 2026-12-18: Korean laughter is ㅋ (kieuk), not ㄱ (giyeok, as in ㄱㄱ \"let's go\")", () => {
+        expect(shouldSkip("ㅎㅎㅎ", false, "en")).toBe(true);
+        expect(shouldSkip("ㅋㅋㅋ", false, "en")).toBe(true);
+        expect(shouldSkip("ㅋㅋ", false, "en")).toBe(true);
+        // Not laughter: ㄱㄱ is a word, and a sentence with laughter in it is still read.
+        expect(shouldSkip("ㄱㄱ", false, "en")).toBe(false);
+        expect(shouldSkip("ㅋㅋㅋ 진짜", false, "en")).toBe(false);
+    });
+
     it("does NOT skip real messages that merely repeat a word", () => {
         // Two DIFFERENT tokens, so the repeated-token rule must not fire.
         expect(shouldSkip("no no puedo", false, "en")).toBe(false);

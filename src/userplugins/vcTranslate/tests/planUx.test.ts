@@ -504,10 +504,12 @@ describe("the ended panel, once per period (decision 12)", () => {
 
 // ---------------------------------------------------------------------------
 describe("the last-day notice, once per period (decision 12)", () => {
-    it("on the last day: \"Your AI translation ends tomorrow.\" with Subscribe and Later, once", async () => {
+    it("on the last day: \"Your AI translation ends today/tomorrow.\" with Subscribe and Later, once", async () => {
         await startWith(s029(running(20 * HOUR)), null);
         expect(lastDayNotices()).toHaveLength(1);
-        expect(text(lastDayNotices()[0]!.message)).toBe("Your AI translation ends tomorrow. Keep it for $1.99 a month, $9.99 a year, or $19.99 once. Later");
+        // The reader's own calendar day decides the word (audit 2026-12-18).
+        const when = new Date(Date.now() + 20 * HOUR).toDateString() === new Date().toDateString() ? "today" : "tomorrow";
+        expect(text(lastDayNotices()[0]!.message)).toBe(`Your AI translation ends ${when}. Keep it for $1.99 a month, $9.99 a year, or $19.99 once. Later`);
         // Later takes it down.
         const later = flat(lastDayNotices()[0]!.message).find(n => typeof n?.props?.onClick === "function" && text(n) === "Later");
         later.props.onClick();

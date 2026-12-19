@@ -121,7 +121,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          node scripts/publishLock.mjs --max-minutes 30 2>&1 | tee lock.log || { echo "why=$(grep '^lock: STOP:' lock.log | tail -n 1 | sed 's/^lock: STOP: //' | cut -c1-400)" >> "$GITHUB_OUTPUT"; exit 1; }
+          # kind=busy only when the lock says "lock: busy" (another publish held it: retryable).
+          # Anything else (a crash, a missing env, runs unreadable) is broken: reported as publish-failed.
+          node scripts/publishLock.mjs --max-minutes 30 2>&1 | tee lock.log || {
+            why="$(grep '^lock: STOP:' lock.log | tail -n 1 | sed 's/^lock: STOP: //' | cut -c1-400)" || why=""
+            if grep -qx 'lock: busy' lock.log; then echo "kind=busy" >> "$GITHUB_OUTPUT"
+            else echo "kind=broken" >> "$GITHUB_OUTPUT"; why="The publish lock is broken: ${why:-it stopped without a reason (see the run log)}"; fi
+            echo "why=$why" >> "$GITHUB_OUTPUT"; exit 1; }
 
       - name: The draft
         id: draft
@@ -367,6 +373,7 @@ jobs:
           # The lock gave up (another publish held it): retryable, never "failed" (relay publish-busy).
           LOCK_OUTCOME: ${{ steps.lock.outcome }}
           LOCK_WHY: ${{ steps.lock.outputs.why }}
+          LOCK_KIND: ${{ steps.lock.outputs.kind }}
           FAILED: ${{ steps.lock.outputs.why || steps.draft.outputs.why || steps.release_gate.outputs.why || steps.publish.outputs.why || 'The publish run stopped. See the run log.' }}
         run: |
           printf '%s' "$CANDIDATE" | grep -Eq '^(live|drill)-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' || { echo "Not a candidate id: nothing published, nothing mailed." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
@@ -379,7 +386,8 @@ jobs:
           elif [ "$OK" = true ]; then
             kind=published
             reason="Update feed: Subline $VERSION is live (build $BUILD). Installed apps update by themselves. | GitHub release v$VERSION: the mod, its feed file and the add-on zip subline-chromium-$VERSION.zip. | ${CWS_LINE:-Chrome Web Store: no result.} | Site downloads: the disk images and the Windows installer are still the v$BASE_VERSION files. New downloads still carry the old mod until the next full release."
-          elif [ "$LOCK_OUTCOME" = failure ]; then kind=publish-busy; reason="${LOCK_WHY:-another publish run held the publish lock}"
+          elif [ "$LOCK_OUTCOME" = failure ] && [ "$LOCK_KIND" = busy ]; then kind=publish-busy; reason="${LOCK_WHY:-another publish run held the publish lock}"
+          elif [ "$LOCK_OUTCOME" = failure ]; then kind=publish-failed; reason="${LOCK_WHY:-The publish lock is broken: it stopped without a reason (see the run log)}"
           elif [ -n "$STALE" ]; then kind=stale; reason="$STALE"
           else kind=publish-failed; reason="$FAILED"; fi
           if [ "$kind" = published ] && [ "$DRILL" = true ]; then
@@ -387,10 +395,17 @@ jobs:
           fi
           echo "Result: $kind. ${reason//|/;}" >> "$GITHUB_STEP_SUMMARY"
           node scripts/patchFix.mjs event --kind "$kind" --reason "$reason" "${args[@]}" > event.json
-          post() { printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"; }
+          # post: true on HTTP 2xx. $code holds the relay's HTTP status, 000 when it was not reached.
+          post() {
+            code=$(printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json -o relay-answer.txt -w '%{http_code}' "$RELAY_FIX_URL") || true
+            case "$code" in [0-9][0-9][0-9]) ;; *) code=000;; esac
+            echo "relay: HTTP $code $(head -c 300 relay-answer.txt 2>/dev/null)"
+            case "$code" in 2??) return 0;; *) return 1;; esac
+          }
           if post; then :
-          elif [ "$kind" = publish-busy ]; then
-            # A relay from before publish-busy refuses it: tell it publish-failed, as before.
+          elif [ "$kind" = publish-busy ] && [ "$code" = 400 ]; then
+            # Only a relay from before publish-busy refuses the kind (HTTP 400): tell it publish-failed, as before.
+            # A network failure (000) or a 5xx is NOT a refusal: the step fails and nothing is downgraded.
             node scripts/patchFix.mjs event --kind publish-failed --reason "$reason" "${args[@]}" > event.json
-            post
+            post || exit 1
           else exit 1; fi

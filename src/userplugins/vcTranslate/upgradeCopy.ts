@@ -173,8 +173,9 @@ export const PLAN_COPY = {
     /**
      * The last-day notice, once per period (decision 12). Its button, and the
      * inline "Later". The prices ride in the same notice: no second message.
+     * {when}: "today" or "tomorrow", by the reader's calendar day (planState lastDayText).
      */
-    lastDay: `Your AI translation ends tomorrow. Keep it for ${formatUsd(AI_MONTHLY_CENTS)} a month, ${formatUsd(AI_ANNUAL_CENTS)} a year, or ${formatUsd(AI_LIFETIME_CENTS)} once.`,
+    lastDay: `Your AI translation ends {when}. Keep it for ${formatUsd(AI_MONTHLY_CENTS)} a month, ${formatUsd(AI_ANNUAL_CENTS)} a year, or ${formatUsd(AI_LIFETIME_CENTS)} once.`,
     subscribe: "Subscribe",
     later: "Later",
     /** The ended panel, once per period. {n}: 7, or 30 for a promo. */
