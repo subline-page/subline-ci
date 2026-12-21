@@ -17,6 +17,14 @@
 # The code under test is the LIVE code: the dev repo's tag of the version the
 # update feed serves (scripts/patchCheckReport.mjs liveLine). The check's own
 # scripts: input harness_ref (by hand), else main.
+#
+# ORDER OF A CHANGE (the dev scripts on main and these workflows must match):
+#   1. deploy the relay (relay/src/fixes.ts: update-blind-*) and copy
+#      ci/public/workflows to the CI repo (sync-subline-ci.sh), either order;
+#   2. only then merge into the dev repo's main.
+# Guards: discordHostWatch.mjs refuses to start checks when this repo's
+# first-start workflow is older than it; the first-start workflow refuses
+# check scripts older than it (its build job).
 name: Discord host watch
 
 on:
@@ -78,8 +86,8 @@ jobs:
           DRY: ${{ inputs.dry_run }}
         run: |
           if [ "$DRY" = true ]; then node .github/scripts/discordHostWatch.mjs --dry-run; else node .github/scripts/discordHostWatch.mjs; fi
-      - name: Tell the relay about hosts given up on and manifests that could not be read
-        if: inputs.dry_run != 'true'
+      - name: Tell the relay about hosts given up on
+        if: always() && inputs.dry_run != 'true'
         env:
           WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
           EVENTS: ${{ runner.temp }}/gave-up.jsonl
