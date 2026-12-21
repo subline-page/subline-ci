@@ -18,13 +18,16 @@
 # update feed serves (scripts/patchCheckReport.mjs liveLine). The check's own
 # scripts: input harness_ref (by hand), else main.
 #
-# ORDER OF A CHANGE (the dev scripts on main and these workflows must match):
-#   1. deploy the relay (relay/src/fixes.ts: update-blind-*) and copy
-#      ci/public/workflows to the CI repo (sync-subline-ci.sh), either order;
-#   2. only then merge into the dev repo's main.
-# Guards: discordHostWatch.mjs refuses to start checks when this repo's
-# first-start workflow is older than it; the first-start workflow refuses
-# check scripts older than it (its build job).
+# ORDER OF A CHANGE (docs/RELEASING.md; the relay, these workflows and the dev
+# scripts must speak the same format):
+#   1. Deploy the relay (`update-blind-*` events, and `update-unsure-*` as page rows only).
+#   2. Merge into dev `main`.
+#   3. Run `sync-subline-ci.sh` (at the repo root) right away.
+#   4. Dispatch one dry run of the host watch and check that it plans every host.
+# Between steps 2 and 3 discordHostWatch.mjs sees an older first-start
+# workflow here, refuses to dispatch and fails its step (visible, no check, no
+# false mail). The first-start workflow's build job refuses check scripts below
+# HARNESS_FORMAT 2.
 name: Discord host watch
 
 on:

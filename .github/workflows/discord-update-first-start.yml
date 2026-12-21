@@ -196,6 +196,7 @@ jobs:
         run: |
           O="$RUNNER_TEMP/out"; mkdir -p "$O"
           # The watch key is <channel>-<os>-<host>+<Subline version>: the host this run is for.
+          # KEEP THIS LINE AS IT IS: discordHostWatch.mjs refuses to dispatch unless this file contains it (its order guard); renamed, the watch goes blind.
           H="${KEY%%+*}"; NEW="${H##*-}"; [ -n "$KEY" ] || NEW=""
           GUARD=off; [ "$CASE" = cold ] && GUARD=on
           node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --case "$CASE" --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --base "$BASE" --guard "$GUARD" ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
@@ -238,6 +239,7 @@ jobs:
         run: |
           O="$RUNNER_TEMP/out"; mkdir -p "$O"
           # The watch key is <channel>-<os>-<host>+<Subline version>: the host this run is for.
+          # KEEP THIS LINE AS IT IS: discordHostWatch.mjs refuses to dispatch unless this file contains it (its order guard); renamed, the watch goes blind.
           H="${KEY%%+*}"; NEW="${H##*-}"; [ -n "$KEY" ] || NEW=""
           GUARD=off; [ "$CASE" = cold ] && GUARD=on
           node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --case "$CASE" --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --guard "$GUARD" ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
