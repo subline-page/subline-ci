@@ -100,6 +100,78 @@ export function mountSummarySpark(channelId: unknown): () => void {
     }
 }
 
+/* ----------------------------------------------------- read by hand -- */
+
+/** A message must stay on screen this long to count as seen (a frame of layout or a fling past it is not reading). */
+export const SUMMARY_SIGHT_DWELL_MS = 600;
+
+let sightObserver: IntersectionObserver | null = null;
+const sightOf = new WeakMap<Element, { channelId: string; messageId: string; timer: ReturnType<typeof setTimeout> | null; }>();
+
+/** One observer for every message's mark (chatSummary.ts rule 3), made on first use; null where there is none. */
+function sightObserverNow(): IntersectionObserver | null {
+    if (sightObserver !== null) return sightObserver;
+    if (typeof IntersectionObserver !== "function") return null;
+    sightObserver = new IntersectionObserver(entries => {
+        for (const e of entries) {
+            const s = sightOf.get(e.target);
+            if (!s) continue;
+            if (s.timer !== null) { clearTimeout(s.timer); s.timer = null; }
+            if (!e.isIntersecting) continue;
+            s.timer = setTimeout(() => {
+                s.timer = null;
+                try { controller?.sighted(s.channelId, s.messageId); } catch (err) { log(`the summary could not note a message on screen: ${why(err)}`); }
+            }, SUMMARY_SIGHT_DWELL_MS);
+        }
+    });
+    return sightObserver;
+}
+
+/**
+ * RULE 3 (chatSummary.ts): an empty, zero-height mark under each message
+ * (a message accessory). When it stays on screen SUMMARY_SIGHT_DWELL_MS, the
+ * controller hears which message the reader saw. It decides: only the first
+ * missed message (or the read point's, right above it) counts, and only in a
+ * visit where the chat was away from its newest once (controller.leftBottom),
+ * so a chat that opens with every missed message in view is not read by
+ * itself. Takes no room, reads nothing of the
+ * message but its id and channel.
+ */
+export function SummarySight({ message }: { message: { id?: unknown; channel_id?: unknown; } | null | undefined; }) {
+    const channelId = message?.channel_id, messageId = message?.id;
+    const ok = typeof channelId === "string" && typeof messageId === "string" && controller !== null;
+    const ref = React.useRef<HTMLSpanElement | null>(null);
+    React.useEffect(() => {
+        const el = ref.current;
+        if (!ok || el === null) return;
+        let o: IntersectionObserver | null = null;
+        try {
+            o = sightObserverNow();
+            if (o === null) return;
+            sightOf.set(el, { channelId: channelId as string, messageId: messageId as string, timer: null });
+            o.observe(el);
+        } catch (e) {
+            log(`the summary could not watch a message: ${why(e)}`);
+            return;
+        }
+        return () => {
+            try {
+                const s = sightOf.get(el);
+                if (s?.timer != null) clearTimeout(s.timer);
+                sightOf.delete(el);
+                o?.unobserve(el);
+            } catch { /* gone with the message */ }
+        };
+    }, [ok, channelId, messageId]);
+    return ok ? <span ref={ref} data-subline-sight="" aria-hidden="true" style={{ display: "block", height: 0, overflow: "hidden" }} /> : null;
+}
+
+/** Forget the shared observer (the plugin stopped). */
+export function resetSummarySight(): void {
+    try { sightObserver?.disconnect(); } catch { /* nothing to stop */ }
+    sightObserver = null;
+}
+
 /** Whether the ✦ button carries the summary for this channel now (Discord's blue bar does not). Never throws. */
 export function summaryChipShown(channelId: unknown): boolean {
     try {

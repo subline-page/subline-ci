@@ -373,6 +373,27 @@ export async function getVersionSwitch(app: string, fetchImpl: typeof fetch = fe
 
 export const RELAY_PATCH_HEALTH_URL = "https://relay.subline.page/v1/patch-health";
 
+/** POST /v1/cause: the cause report and decision log (causeReport.ts, relay causeChain.ts). A compiled constant, like RELAY_URL. */
+export const RELAY_CAUSE_URL = "https://relay.subline.page/v1/cause";
+
+/**
+ * Send one cause report for this install. "ok" when the relay took it,
+ * "rejected" on a 400 (its shape), "later" on anything else (429, 5xx, the
+ * network). Never throws, never rejects.
+ */
+export async function postCause(install: string, reportJson: string, fetchImpl: typeof fetch = fetch, timeoutMs: number = PATCH_HEALTH_TIMEOUT_MS): Promise<"ok" | "rejected" | "later"> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const res = await fetchImpl(RELAY_CAUSE_URL, { method: "POST", headers: relayHeaders(install, install, true), body: reportJson, signal: controller.signal });
+        return res.ok ? "ok" : res.status === 400 ? "rejected" : "later";
+    } catch {
+        return "later";
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 /** A patch report is diagnostics: it never waits long. */
 export const PATCH_HEALTH_TIMEOUT_MS = 10_000;
 

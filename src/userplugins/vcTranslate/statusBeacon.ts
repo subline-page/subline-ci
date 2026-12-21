@@ -35,6 +35,7 @@ import {
     BEACON_FORMAT, BUILD_ID, PLUGIN_VERSION, tierForEngine,
     type BeaconErrorCode, type BeaconTier, sanitizeSummaryDiag, type StatusBeacon, type SummaryDiag
 } from "./statusShape";
+import { count, type DecisionFields, track } from "./decisionLog";
 import type { EngineId } from "./types";
 import { clearRecentErrors, noteRecentError } from "./recentErrors";
 import { isDesktop, transport } from "./transport";
@@ -219,6 +220,8 @@ export function recordPluginLoaded(): void {
 export function recordTranslation(engine: EngineId): void {
     const tier = tierForEngine(engine);
     counts[tier] += 1;
+    // The decision log counts it too (decisionLog.ts): one "counts" event per report.
+    count(`translate.${tier}`);
     lastEngine = engine;
     lastTranslationAt = nowIso();
     scheduleWrite();
@@ -253,6 +256,8 @@ export function recordRendered(): void {
  */
 export function recordError(code: BeaconErrorCode, status?: number): void {
     lastError = { code, at: nowIso(), ...(status === undefined ? {} : { status }) };
+    // Every error into the decision log, which reports it within a minute (causeReport.ts).
+    track("error", { code, status: status ?? null });
     // The feedback box's list (recentErrors.ts): codes only, like this.
     noteRecentError(lastError);
     // Its time only, for the review request's quiet day (usageDays.ts).
@@ -270,6 +275,10 @@ export function recordSummary(diag: SummaryDiag): void {
     try {
         const clean = sanitizeSummaryDiag({ ...diag, at: nowIso() });
         if (clean === null) return;
+        // A CHANGE of what the summary saw or did goes to the decision log (the time aside).
+        const { at: _at, ...now } = clean;
+        const { at: _was, ...was } = summary ?? ({} as Partial<SummaryDiag>);
+        if (JSON.stringify(now) !== JSON.stringify(was)) track("summary.state", now as unknown as DecisionFields);
         summary = clean;
         scheduleWrite();
     } catch { /* diagnostics must never become the failure */ }

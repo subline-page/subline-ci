@@ -55,8 +55,11 @@ import { languageLabel } from "./langLabel";
 import settings, { RELAY_ENGINE } from "./settings";
 import { onSettingsChanged } from "./settingsBridge";
 import { toast, type ToastKind } from "./toast";
-import { channelKind, createSummaryController, isPaidState, type RawMessage, SUMMARY_PAGE, type SummaryController } from "./chatSummary";
-import { mountSummarySpark, setSummaryUi, SummaryBlueBar, SummaryChip, SummaryPanelHost, SummaryPopout, subscribeSummary, summaryChipShown, summaryPopoutShown } from "./summaryUi";
+import { channelKind, createSummaryController, isPaidState, type RawMessage, SUMMARY_PAGE, type SummaryController, type SummaryDecision, summaryDecisionEntry } from "./chatSummary";
+import {
+    mountSummarySpark, resetSummarySight, setSummaryUi, SummaryBlueBar, SummaryChip, SummaryPanelHost, SummaryPopout, SummarySight, subscribeSummary, summaryChipShown,
+    summaryPopoutShown
+} from "./summaryUi";
 import { shouldSkip } from "./skip";
 import {
     connectInstallIdSetting, EARLY_CHECK_MS, earlyCheckSince, endEarlyCheck, forgetInstallId, installIdOnce, knownInstallId, loadLocalTasteCount,
@@ -112,6 +115,8 @@ import { SURFACE_PATCHES } from "./surfaces/patches";
 import { guard, guardCatchesSoFar, guardHook, type HandlerId, isFeatureOff, setGuardCatchSink } from "./surfaces/guard";
 import { type FeatureId, offListFrom } from "./surfaces/features";
 import { createGuardHealth, GUARD_STORE_KEY, type GuardHealth } from "./guardHealth";
+import { CAUSE_STORE_KEY, type CauseReporter, createCauseReporter } from "./causeReport";
+import { count, DECISION_STORE_KEY, flushDecisions, startDecisionLog, track } from "./decisionLog";
 import { SurfaceService, type SurfaceOutcome, type SurfaceSendOptions } from "./surfaces/service";
 import {
     BioInPlace, currentSurfaceService, DecodedStatus, resetInPlaceFlips, safe, setSurfaceRtl, setSurfaceService, StatusBubbleText, SurfaceLines, tightTranslation, TightSwap,
@@ -177,6 +182,50 @@ function startPatchHealth(): void {
 }
 /** Crash-guard catches, reported to the relay by handler name (guardHealth.ts). */
 let guardHealth: GuardHealth | null = null;
+
+/** The cause report and decision log to the relay (causeReport.ts, decisionLog.ts). */
+let causeReporter: CauseReporter | null = null;
+
+/**
+ * Start the decision log (every decision, kept small on this computer) and
+ * its report to the relay: at start, daily, and within a minute of an error.
+ * Never throws: diagnostics never stop Subline.
+ */
+function startCauseReport(): void {
+    try {
+        causeReporter?.stop();
+        causeReporter = createCauseReporter({
+            now: () => Date.now(),
+            pluginVersion: PLUGIN_VERSION,
+            buildId: BUILD_ID,
+            channel: () => (globalThis as any).GLOBAL_ENV?.RELEASE_CHANNEL,
+            os: () => "other",
+            readSources: () => transport.readCauseSources(),
+            pluginFacts: () => ({ activated: activated(), aiOn: aiOn(), level: String(entitlementLevel() ?? "none") }),
+            send: async json => transport.relayCause(tasteBearer(await installIdOnce()), json),
+            load: () => DataStore.get(CAUSE_STORE_KEY),
+            save: value => DataStore.set(CAUSE_STORE_KEY, value),
+            setTimeout: (fn, ms) => setTimeout(fn, ms),
+            clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+            setInterval: (fn, ms) => setInterval(fn, ms),
+            clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>),
+            log: (message, detail) => logger.warn(message, detail)
+        });
+        const reporter = causeReporter;
+        void startDecisionLog({
+            now: () => Date.now(),
+            load: () => DataStore.get(DECISION_STORE_KEY),
+            save: value => DataStore.set(DECISION_STORE_KEY, value),
+            setTimeout: (fn, ms) => setTimeout(fn, ms),
+            clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+            onError: () => reporter.noteError()
+        });
+        track("plugin.start", { desktop: isDesktop() });
+        reporter.start();
+    } catch (e) {
+        logger.warn("cause report did not start", String((e as Error)?.message ?? e).slice(0, 200));
+    }
+}
 
 /**
  * Wire the crash guards (surfaces/guard.tsx) to the relay report. The error
@@ -1976,7 +2025,8 @@ function showDeviceLimitNotice(force = false): void {
  */
 function showAppNotice(kind: AppNoticeKind = "old"): void {
     const copy = kind === "dock" ? APP_DOCK_NOTICE_COPY : APP_NOTICE_COPY;
-    const later = () => takeNotice("appUpdate");
+    track("notice.app", { act: "shown", kind });
+    const later = () => { track("notice.app", { act: "later", kind }); takeNotice("appUpdate"); };
     const display = (
         <span>
             {copy.text}{" "}
@@ -1990,6 +2040,7 @@ function showAppNotice(kind: AppNoticeKind = "old"): void {
         </span>
     );
     putNotice("appUpdate", copy.text, copy.button, () => {
+        track("notice.app", { act: "download", kind });
         (globalThis as any).VencordNative?.native?.openExternal?.(APP_DOWNLOAD_URL);
         takeNotice("appUpdate");
     }, false, display);
@@ -2003,12 +2054,15 @@ function showAppNotice(kind: AppNoticeKind = "old"): void {
  */
 function showUpdateNotice(version: string | null): void {
     const url = releaseNotesUrl(version);
+    // Shown; a restart or the notes link are logged when clicked. Shown with no click this session = ignored.
+    track("notice.update", { act: "shown", version: version ?? null });
     const display = url === null ? UPDATE_NOTICE_COPY.text : (
         <span>
             {UPDATE_NOTICE_COPY.text}{" "}
             <a
                 role="button"
                 onClick={() => {
+                    track("notice.update", { act: "notes", version: version ?? null });
                     if (isReleaseNotesUrl(url)) (globalThis as any).VencordNative?.native?.openExternal?.(url);
                 }}
                 style={{ marginLeft: 6, textDecoration: "underline", cursor: "pointer", color: "inherit" }}
@@ -2019,7 +2073,11 @@ function showUpdateNotice(version: string | null): void {
     );
     // A Subline notice like the others: no ask this session, none for 7 days (usageDays.ts).
     noteWindowShown();
-    showLooseNotice(display, UPDATE_NOTICE_COPY.button, () => relaunch());
+    showLooseNotice(display, UPDATE_NOTICE_COPY.button, () => {
+        track("notice.update", { act: "restart", version: version ?? null });
+        // Written before Discord goes down (at most half a second), so the click is never lost.
+        void flushDecisions(500).finally(() => relaunch());
+    });
 }
 
 /**
@@ -4738,6 +4796,7 @@ function enqueue(pending: PendingMessage, isOwn: boolean, allowQuality = true, r
     if (allowQuality && recordContext) qualityBatcher?.recordContext(pending);
 
     if (skipReason !== null) {
+        count(`skip.${skipReason}`);
         // Guarded, not just quiet: with the setting off this must cost
         // nothing beyond the one boolean read below — no template string is
         // built. See settings.ts's debugLogging for what this is for and why
@@ -7524,6 +7583,9 @@ const SafeSummaryBlueBar = safe("summary button (new messages bar)", SummaryBlue
 const SafeSummaryChip = safe("summary button (message box)", SummaryChip, m => logger.warn(m));
 const SafeSummaryPanelHost = safe("summary panel (top of the chat)", SummaryPanelHost, m => logger.warn(m));
 const SafeSummaryPopout = safe("summary panel (above the message box)", SummaryPopout, m => logger.warn(m));
+const SafeSummarySight = safe("summary mark under a message", SummarySight, m => logger.warn(m));
+/** The empty mark under each message that tells the summary which messages the reader saw (chatSummary.ts rule 3). */
+export const SUMMARY_SIGHT_ACCESSORY_ID = "SublineSummarySight";
 
 /** The new messages bar patch's find (surfaces/patches.ts): whether it is in this Discord. */
 export const SUMMARY_BAR_FIND = "NewMessagesBarJumpToNewMessages_";
@@ -7565,6 +7627,75 @@ function summaryOnMessage(payload: any): void {
 }
 
 /**
+ * One of Discord's automatic acks (ReadStateStore acks in its handler or at the
+ * change emit after it): a move of the read point it makes is kept even in a
+ * chat not open here (a voice join, a side panel or inline view). Every other
+ * event's move in a chat not open here is a read (chatSummary.ts refresh).
+ */
+function summaryOnAutoAck(payload: any): void {
+    try {
+        const ch = summaryChannelOf(payload);
+        if (ch !== null) summaryController?.refresh(ch, "auto");
+    } catch { /* never in Discord's way */ }
+}
+
+/**
+ * The chat scrolled (UPDATE_CHANNEL_DIMENSIONS { channelId, scrollTop,
+ * scrollHeight, offsetHeight }): Discord's automatic ack, and when the chat
+ * is away from its newest message (Discord's DimensionStore.isAtBottom is
+ * scrollTop === scrollHeight - offsetHeight) rule 3's scroll.
+ */
+function summaryOnDimensions(payload: any): void {
+    summaryOnAutoAck(payload);
+    try {
+        const ch = summaryChannelOf(payload);
+        const top = payload?.scrollTop, height = payload?.scrollHeight, view = payload?.offsetHeight;
+        if (ch === null || typeof top !== "number" || typeof height !== "number" || typeof view !== "number") return;
+        if (height - view - top > 1) summaryController?.leftBottom(ch);
+    } catch { /* never in Discord's way */ }
+}
+
+/**
+ * A Flux interceptor: Discord's dispatcher runs it BEFORE every store handler
+ * of an action (web bundle 2026-12-21, _dispatch). For the two actions whose
+ * ReadStateStore handler can ack a chat before any subscriber hears it
+ * (CHANNEL_SELECT: forum, media and app channels; VOICE_CHANNEL_SELECT: the
+ * voice chat), the controller looks once now (rule 1's worst case). Always
+ * returns false (true would cancel Discord's action) and never throws.
+ */
+export function summaryInterceptor(action: any): false {
+    try {
+        const type = action?.type;
+        if (type !== "CHANNEL_SELECT" && type !== "VOICE_CHANNEL_SELECT") return false;
+        const ch = action.channelId;
+        if (typeof ch === "string") summaryController?.beforeDiscord(ch, type === "CHANNEL_SELECT");
+    } catch { /* never in Discord's way */ }
+    return false;
+}
+
+/** Adds summaryInterceptor to Discord's dispatcher once. False when the dispatcher has no interceptors (the open's type rule stands in). */
+export function addSummaryInterceptor(): boolean {
+    try {
+        const fd = FluxDispatcher as any;
+        if (typeof fd?.addInterceptor !== "function") return false;
+        if (Array.isArray(fd._interceptors) && fd._interceptors.includes(summaryInterceptor)) return true;
+        fd.addInterceptor(summaryInterceptor);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/** Takes summaryInterceptor out (Discord has no removeInterceptor: its list). Left in, it does nothing once the controller is gone. */
+export function removeSummaryInterceptor(): void {
+    try {
+        const list = (FluxDispatcher as any)?._interceptors;
+        if (!Array.isArray(list)) return;
+        for (let i = list.indexOf(summaryInterceptor); i >= 0; i = list.indexOf(summaryInterceptor)) list.splice(i, 1);
+    } catch { /* nothing to take out */ }
+}
+
+/**
  * Mark As Read drops the summary and its panel; any other ack is read again. Mark As
  * Read is a manual ack of everything (Discord's bar button, the channel menu,
  * Escape: no messageId). A manual ack WITH a messageId is a single message
@@ -7579,8 +7710,68 @@ function summaryOnAck(payload: any): void {
         const ch = summaryChannelOf(payload);
         if (ch === null) return;
         if (summaryAckIsMarkAsRead(payload)) summaryController?.markedRead(ch);
-        else summaryController?.refresh(ch);
+        // Any other ack of a chat not open here is a read (the controller treats it as automatic in the open chat).
+        else summaryController?.refresh(ch, "elsewhere");
     } catch { /* never in Discord's way */ }
+}
+
+/**
+ * Another session acked a chat (MESSAGE_ACK; payload { channelId, messageId,
+ * manual, newMentionCount, version }, web bundle 2026-12-18): in a chat not
+ * open here that is a read (the missed count starts again from Discord's);
+ * in the open chat, Discord's automatic ack (chatSummary.ts rule 2).
+ */
+function summaryOnMessageAck(payload: any): void {
+    try {
+        const ch = summaryChannelOf(payload);
+        if (ch !== null) summaryController?.refresh(ch, "elsewhere");
+    } catch { /* never in Discord's way */ }
+}
+
+/** Messages deleted (MESSAGE_DELETE { id, channelId }, MESSAGE_DELETE_BULK { ids, channelId }). */
+function summaryOnMessageDelete(payload: any): void {
+    try {
+        const ch = summaryChannelOf(payload);
+        if (ch === null) return;
+        const ids = Array.isArray(payload?.ids) ? payload.ids : typeof payload?.id === "string" ? [payload.id] : [];
+        summaryController?.deleted(ch, ids);
+    } catch { /* never in Discord's way */ }
+}
+
+/** "Mark server read" and the like (BULK_ACK, { channels: [{ channelId, messageId, readStateType }] }): explicit reads. */
+function summaryOnBulkAck(payload: any): void {
+    try {
+        const list: unknown = payload?.channels;
+        if (!Array.isArray(list)) return;
+        for (const c of list) {
+            const ch = (c as any)?.channelId;
+            if (typeof ch === "string") summaryController?.markedRead(ch);
+        }
+    } catch { /* never in Discord's way */ }
+}
+
+/**
+ * The summary's decisions (chatSummary.ts SummaryDecision: counts and closed
+ * words, never message text, names or ids) go to the decision log
+ * (decisionLog.ts), which reports them to the relay. An "offer" carries its
+ * diag flattened (the log keeps primitives only).
+ */
+export function onSummaryDecision(rec: SummaryDecision): void {
+    try {
+        summaryDecisionSink?.(rec);
+    } catch { /* never in Discord's way */ }
+}
+/** The decision log entry for one summary decision (chatSummary.ts summaryDecisionEntry). */
+export function trackSummaryDecision(rec: SummaryDecision): void {
+    // An offer's diag is already logged as "summary.state" (statusBeacon recordSummary): not twice.
+    if (rec.event === "offer") return;
+    const e = summaryDecisionEntry(rec);
+    track(e.kind, e.fields);
+}
+let summaryDecisionSink: ((rec: SummaryDecision) => void) | null = trackSummaryDecision;
+/** The pipeline plugs its recorder in here (null: none). */
+export function setSummaryDecisionSink(fn: ((rec: SummaryDecision) => void) | null): void {
+    summaryDecisionSink = fn;
 }
 
 /** A channel or thread deleted (or no longer there for the reader): its summary state and mark go. */
@@ -7603,12 +7794,21 @@ const SUMMARY_EVENTS: Array<[string, (payload: any) => void]> = [
     ["MESSAGE_CREATE", summaryOnMessage],
     ["LOAD_MESSAGES_SUCCESS", summaryOnMessage],
     ["CHANNEL_ACK", summaryOnAck],
-    // Another device read (or marked unread) the chat: Discord moves its count in its own MESSAGE_ACK handler
-    // (payload { channelId, messageId, manual, newMentionCount, version }, web bundle 2026-12-18); the offer follows it.
-    ["MESSAGE_ACK", summaryOnMessage],
-    // Discord's count goes down with deleted unread messages: the offer follows it at once.
-    ["MESSAGE_DELETE", summaryOnMessage],
-    ["MESSAGE_DELETE_BULK", summaryOnMessage],
+    ["BULK_ACK", summaryOnBulkAck],
+    // Another device read (or marked unread) the chat: Discord moves its count in its own MESSAGE_ACK handler.
+    ["MESSAGE_ACK", summaryOnMessageAck],
+    // Discord's automatic acks (ReadStateStore handlers, web bundle 2026-12-21): heard in the same dispatch, after the
+    // store's handler, so the count before the ack is still the controller's last look (chatSummary.ts rule 2).
+    ["UPDATE_CHANNEL_DIMENSIONS", summaryOnDimensions],
+    ["TRY_ACK", summaryOnAutoAck],
+    ["ENABLE_AUTOMATIC_ACK", summaryOnAutoAck],
+    ["REGISTER_VISIBLE_INLINE_CHANNEL", summaryOnAutoAck],
+    ["VOICE_CHANNEL_SELECT", summaryOnAutoAck],
+    // A thread opened in the side panel: its count before Discord's ack (which runs at the change emit, later).
+    ["SIDEBAR_VIEW_CHANNEL", summaryOnAutoAck],
+    // Discord's count goes down with deleted unread messages, and a kept count with deleted kept ones: the offer follows at once.
+    ["MESSAGE_DELETE", summaryOnMessageDelete],
+    ["MESSAGE_DELETE_BULK", summaryOnMessageDelete],
     ["WINDOW_FOCUS", summaryOnFocus],
     ["CHANNEL_DELETE", summaryOnDelete],
     ["THREAD_DELETE", summaryOnDelete]
@@ -7660,6 +7860,9 @@ function makeSummaryController(): SummaryController {
         patchApplied: summaryPatchApplied,
         defer: fn => { setTimeout(fn, 0); },
         diag: recordSummary,
+        decision: onSummaryDecision,
+        loadedFromStart: channelId => (MessageStore.getMessages(channelId) as any)?.hasMoreBefore === false,
+        later: (fn, ms) => setTimeout(fn, ms),
         fetchPage: async (channelId, before) => {
             const res: any = await RestAPI.get({ url: `/channels/${channelId}/messages`, query: { limit: SUMMARY_PAGE, ...(before ? { before } : {}) } });
             // Not a list is an error (a retry), never "the channel starts here".
@@ -7673,9 +7876,14 @@ function makeSummaryController(): SummaryController {
         off: () => isFeatureOff("chat-summary"),
         send: async json => {
             const { credential, install } = await relayCredentials();
-            return transport.relaySummary(credential, install, json);
+            let msgs: number | null = null;
+            try { const b = JSON.parse(json); msgs = Array.isArray(b?.messages) ? b.messages.length : null; } catch { /* unknown */ }
+            track("summary.request", { msgs });
+            const r = await transport.relaySummary(credential, install, json);
+            track("summary.result", r.ok ? { ok: true, covered: r.covered ?? null, left: r.left ?? null } : { ok: false, error: r.error, status: r.status ?? null });
+            return r;
         },
-        event: name => sendEvent(name),
+        event: name => { track("summary.event", { name }); sendEvent(name); },
         openPlan: openUpgradeForLevel,
         log: why => logger.warn(`[summary] ${why}`)
     });
@@ -8629,6 +8837,8 @@ export default definePlugin({
         summaryController = makeSummaryController();
         setSummaryUi({ controller: summaryController, log: why => logger.warn(`[summary] ${why}`) });
         for (const [ev, fn] of SUMMARY_EVENTS) FluxDispatcher.subscribe(ev, fn);
+        if (!addSummaryInterceptor()) logger.warn("[summary] Discord's dispatcher has no interceptors: a voice join's ack of a chat not looked at before is not kept");
+        addMessageAccessory(SUMMARY_SIGHT_ACCESSORY_ID, props => <SafeSummarySight message={props.message} />);
         try {
             const open = SelectedChannelStore.getChannelId();
             if (open) summaryController.onChannelSelect(open);
@@ -8670,12 +8880,17 @@ export default definePlugin({
             clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>)
         });
         updateWatch.start();
+        // THE DECISION LOG and its report to the relay (decisionLog.ts, causeReport.ts).
+        startCauseReport();
         // ASK FOR A NEW BUILD (helperKick.ts): the helper's own feed check can
         // be hours away, and the feed never replaces the helper. First ask a
         // minute after start (never in Discord's busy first seconds).
+        let lastAsk: string | null = null;
         const askForUpdate = () => {
             try {
                 void transport.askHelperForUpdate(BUILD_ID, PLUGIN_VERSION).then(result => {
+                    // Every change of the answer into the decision log (not each 5-minute repeat).
+                    if (result !== lastAsk) { lastAsk = result; track("helper.kick", { result }); }
                     if (result === "kick") logger.info("a newer Subline build is out; asked the background helper to install it now");
                 }).catch(() => { });
             } catch {
@@ -8841,7 +9056,10 @@ export default definePlugin({
 
     stop() {
         removeMessageAccessory(SURFACE_ACCESSORY_ID);
+        removeMessageAccessory(SUMMARY_SIGHT_ACCESSORY_ID);
+        resetSummarySight();
         for (const [ev, fn] of SUMMARY_EVENTS) FluxDispatcher.unsubscribe(ev, fn);
+        removeSummaryInterceptor();
         summaryController?.reset();
         summaryBarPatch = null;
         summaryBarAskedAt = 0;
@@ -8894,6 +9112,9 @@ export default definePlugin({
         updateAskTimer = null;
         patchHealthWatch?.stop();
         patchHealthWatch = null;
+        causeReporter?.stop();
+        causeReporter = null;
+        void flushDecisions(500);
         setGuardCatchSink(null);
         guardHealth?.stop();
         guardHealth = null;

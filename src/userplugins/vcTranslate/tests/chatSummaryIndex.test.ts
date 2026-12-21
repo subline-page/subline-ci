@@ -13,21 +13,21 @@ const native = vi.hoisted(() => {
     return { translateBatch, readStagedBuildId, relayStatus, relaySummary, relayEvent };
 });
 
-import plugin, { loadedMessageIds, SUMMARY_BAR_FIND, SUMMARY_DONE_KEY_PREFIX, summaryAckIsMarkAsRead } from "../index";
-import { SUMMARY_COPY } from "../chatSummary";
+import plugin, { loadedMessageIds, setSummaryDecisionSink, SUMMARY_BAR_FIND, SUMMARY_DONE_KEY_PREFIX, SUMMARY_SIGHT_ACCESSORY_ID, summaryAckIsMarkAsRead } from "../index";
+import { SUMMARY_COPY, type SummaryDecision } from "../chatSummary";
 import { __resetEntitlement } from "../entitlement";
 import { __resetEventsForTests } from "../events";
 import settings from "../settings";
 import { __beaconSnapshot } from "../statusBeacon";
 import { clearStore } from "../store";
 import { SURFACE_PATCHES } from "../surfaces/patches";
-import { subscribeSummary } from "../summaryUi";
+import { SUMMARY_SIGHT_DWELL_MS, subscribeSummary } from "../summaryUi";
 import { __resetTaste } from "../taste";
 import * as DataStore from "./stubs/api-datastore";
 import { accessories } from "./stubs/api-messageaccessories";
 import { __resetSettings } from "./stubs/api-settings";
 import {
-    __resetWebpackCommon, __stubReadStateThrows, __stubRest, __stubSetChannel, __stubSetCurrentUser, __stubSetSelectedChannel, FluxDispatcher, openedModals, restCalls, stubMessages, stubReadStates
+    __resetWebpackCommon, __stubReadStateThrows, __stubRest, __stubSetChannel, __stubSetCurrentUser, __stubSetSelectedChannel, __stubStoreHandler, FluxDispatcher, React as StubReact, openedModals, restCalls, stubMessages, stubReadStates
 } from "./stubs/webpack-common";
 
 /**
@@ -315,20 +315,137 @@ describe("the chat summary in the plugin", () => {
         expect(summaryButtons(spark())).toHaveLength(0);
     });
 
-    it("another device reads the chat (MESSAGE_ACK, Discord's payload { channelId, messageId, manual, newMentionCount, version }): the offer follows at once", async () => {
+    it("another device reads the chat (MESSAGE_ACK, Discord's payload { channelId, messageId, manual, newMentionCount, version }) while it is not open here: a read, nothing offered on return; in the open chat it is Discord's ack (2026-12-21)", async () => {
         await startWith(status("subscribed"));
         FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
         await flush();
         expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
-        const redraw = vi.fn();
-        const unsub = subscribeSummary(redraw);
+        // The open chat: maybe Discord's own ack echoed back; the missed 40 stay.
         stubReadStates.set(CH, { ack: id(59), count: 0, unread: false });
         FluxDispatcher.dispatch("MESSAGE_ACK", { channelId: CH, messageId: id(59), manual: false, newMentionCount: 0, version: 7 });
-        expect(redraw).toHaveBeenCalled();
+        expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
+        // Left without reading; 40 more come; another device reads them all: back, nothing.
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: "777", guildId: GUILD });
+        stubReadStates.set(CH, { ack: id(59), count: 40, unread: true });
+        FluxDispatcher.dispatch("MESSAGE_CREATE", { channelId: CH, message: { id: id(99), channel_id: CH } });
+        stubReadStates.set(CH, { ack: id(99), count: 0, unread: false });
+        const redraw = vi.fn();
+        const unsub = subscribeSummary(redraw);
+        FluxDispatcher.dispatch("MESSAGE_ACK", { channelId: CH, messageId: id(99), manual: false, newMentionCount: 0, version: 8 });
         unsub();
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
         expect(summaryButtons(spark())).toHaveLength(0);
         plugin.stop!();
         FluxDispatcher.dispatch("MESSAGE_ACK", { channelId: CH, messageId: id(59) }); // after stop: nothing breaks
+    });
+
+    it("a chat not open here (review): a voice join's ack (VOICE_CHANNEL_SELECT) is kept; a read point moved unheard (a reconnect) and then seen by a new message is a read, nothing offered", async () => {
+        await startWith(status("subscribed"));
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: "777", guildId: GUILD });
+        // Nothing heard for the voice chat this session (40 unread from before the start). Discord's VOICE_CHANNEL_SELECT
+        // handler acks it before any subscriber: Subline's interceptor looked first.
+        __stubStoreHandler((ev, p) => { if (ev === "VOICE_CHANNEL_SELECT" && p?.channelId === CH) stubReadStates.set(CH, { ack: id(59), count: 0, unread: false }); });
+        FluxDispatcher.dispatch("VOICE_CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+        __stubStoreHandler(null);
+        expect(stubReadStates.get(CH)).toMatchObject({ count: 0 });
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+        expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
+        // Left unread; the laptop sleeps; the phone reads it; a full reconnect moves Discord's read point (not heard).
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: "777", guildId: GUILD });
+        stubReadStates.set(CH, { ack: id(99), count: 1, unread: true });
+        FluxDispatcher.dispatch("MESSAGE_CREATE", { channelId: CH, message: { id: id(100), channel_id: CH } });
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+        expect(summaryButtons(spark())).toHaveLength(0);
+    });
+
+    it("read by hand through the plugin (review): the mark under the read point's message stays on screen, Discord at the newest: the offer stays until the chat is away from its newest (UPDATE_CHANNEL_DIMENSIONS, Discord's isAtBottom), then goes", async () => {
+        await startWith(status("subscribed"));
+        const seen: SummaryDecision[] = [];
+        setSummaryDecisionSink(r => { seen.push(JSON.parse(JSON.stringify(r))); });
+        vi.useFakeTimers();
+        try {
+            FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+            stubReadStates.set(CH, { ack: id(59), count: 0, unread: false });
+            FluxDispatcher.dispatch("TRY_ACK", { channelId: CH }); // Discord at the newest
+            expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
+            let cb!: (entries: Array<{ target: unknown; isIntersecting: boolean; }>) => void;
+            vi.stubGlobal("IntersectionObserver", class { constructor(f: typeof cb) { cb = f; } observe() { } unobserve() { } disconnect() { } });
+            const el = { tag: "span" };
+            const effects: Array<() => unknown> = [];
+            vi.spyOn(StubReact, "useRef").mockReturnValue({ current: el } as any);
+            vi.spyOn(StubReact, "useEffect").mockImplementation(((fn: () => unknown) => { effects.push(fn); }) as any);
+            const acc = accessories.get(SUMMARY_SIGHT_ACCESSORY_ID)!.render as (p: any) => any;
+            const node = acc({ message: { id: id(19), channel_id: CH } }); // the reader's read point: right above the first missed
+            node.type(node.props);
+            effects[0]!();
+            cb([{ target: el, isIntersecting: true }]);
+            vi.advanceTimersByTime(SUMMARY_SIGHT_DWELL_MS);
+            expect(seen.some(r => r.event === "first-seen")).toBe(true);
+            expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false)); // all in view, never moved
+            FluxDispatcher.dispatch("UPDATE_CHANNEL_DIMENSIONS", { channelId: CH, timestamp: 1, scrollTop: 900, scrollHeight: 1500, offsetHeight: 600 });
+            expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false)); // at the bottom (900 === 1500 - 600)
+            FluxDispatcher.dispatch("UPDATE_CHANNEL_DIMENSIONS", { channelId: CH, timestamp: 2, scrollTop: 700, scrollHeight: 1500, offsetHeight: 600 });
+            expect(summaryButtons(spark())).toHaveLength(0);
+            expect(seen.at(-1)).toMatchObject({ event: "offer", diag: { reason: "no-unread" } });
+        } finally {
+            vi.unstubAllGlobals();
+            vi.useRealTimers();
+            setSummaryDecisionSink(null);
+        }
+    });
+
+    it("the Flux interceptor (review): added at start, before every store; always false (never cancels Discord's action); taken out at stop", async () => {
+        await startWith(status("subscribed"));
+        const list = (FluxDispatcher as any)._interceptors as Array<(a: any) => unknown>;
+        expect(list).toHaveLength(1);
+        for (const a of [{ type: "CHANNEL_SELECT", channelId: CH }, { type: "VOICE_CHANNEL_SELECT", channelId: null }, { type: "MESSAGE_CREATE" }, null, undefined, { type: "CHANNEL_SELECT", channelId: 5 }]) {
+            expect(list[0]!(a)).toBe(false);
+        }
+        plugin.stop!();
+        expect(list).toHaveLength(0);
+        expect(() => FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH })).not.toThrow();
+    });
+
+it("THE FIELD DEFECT (0.2.18, 2026-12-21): 40 unread, opened, Discord acks at once (TRY_ACK / scroll / focus): the offer STAYS on ✦ with the missed count; Mark server read (BULK_ACK): gone", async () => {
+        await startWith(status("subscribed"));
+        const seen: SummaryDecision[] = [];
+        setSummaryDecisionSink(r => { seen.push(JSON.parse(JSON.stringify(r))); });
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+        expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
+        for (const ev of ["TRY_ACK", "UPDATE_CHANNEL_DIMENSIONS", "ENABLE_AUTOMATIC_ACK", "WINDOW_FOCUS"]) {
+            stubReadStates.set(CH, { ack: id(59), count: 0, unread: false });
+            FluxDispatcher.dispatch(ev, { channelId: CH, windowId: "main", scrollTop: 0, scrollHeight: 10, offsetHeight: 10 });
+            const b = summaryButtons(spark())[0];
+            expect(text(b)).toContain(SUMMARY_COPY.chip(40, false));
+            expect(b.props.title).toBe("✦ Summarize 40 missed messages");
+        }
+        expect(seen.find(r => r.event === "snapshot")).toEqual({ event: "snapshot", kind: "text", count: 40, estimated: false, source: "discord", ackedBefore: false });
+        expect(seen.find(r => r.event === "ack-kept")).toMatchObject({ kept: 40, added: 40 });
+        const all = JSON.stringify(seen);
+        for (const leak of [CH, GUILD, ME, id(19), id(59), "\"tom\"", "\"m4\""]) expect(all).not.toContain(leak);
+        FluxDispatcher.dispatch("BULK_ACK", { channels: [{ channelId: CH, messageId: id(59), readStateType: 0 }], context: "APP" });
+        expect(summaryButtons(spark())).toHaveLength(0);
+        expect(seen.at(-1)).toMatchObject({ event: "offer", diag: { unread: 0, reason: "no-unread" } });
+        setSummaryDecisionSink(null);
+    });
+
+    it("the read-by-hand mark under each message, Discord's ack events and the side panel's open are heard from start, not after stop; deleted kept messages lower the count", async () => {
+        await startWith(status("subscribed"));
+        expect(accessories.has(SUMMARY_SIGHT_ACCESSORY_ID)).toBe(true);
+        for (const ev of ["UPDATE_CHANNEL_DIMENSIONS", "TRY_ACK", "ENABLE_AUTOMATIC_ACK", "REGISTER_VISIBLE_INLINE_CHANNEL", "VOICE_CHANNEL_SELECT", "SIDEBAR_VIEW_CHANNEL", "BULK_ACK", "MESSAGE_ACK"]) {
+            expect(FluxDispatcher.isSubscribed(ev), ev).toBe(true);
+        }
+        FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
+        stubReadStates.set(CH, { ack: id(59), count: 0, unread: false });
+        FluxDispatcher.dispatch("TRY_ACK", { channelId: CH });
+        expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
+        // 15 of the missed deleted (#20-#34): 25 left, under 30.
+        FluxDispatcher.dispatch("MESSAGE_DELETE_BULK", { channelId: CH, ids: Array.from({ length: 15 }, (_, i) => id(20 + i)) });
+        expect(summaryButtons(spark())).toHaveLength(0);
+        plugin.stop!();
+        expect(accessories.has(SUMMARY_SIGHT_ACCESSORY_ID)).toBe(false);
+        for (const ev of ["UPDATE_CHANNEL_DIMENSIONS", "SIDEBAR_VIEW_CHANNEL", "BULK_ACK"]) expect(FluxDispatcher.isSubscribed(ev), ev).toBe(false);
+        FluxDispatcher.dispatch("BULK_ACK", { channels: "junk" }); // after stop: nothing breaks
     });
 
     it("ROW 17: ✦ hidden by the reader (Vencord's right-click hide) and no host at the top: no offer in the bar either", async () => {
@@ -357,14 +474,13 @@ describe("the chat summary in the plugin", () => {
         expect(text(summaryButtons(blueBar())[0])).toContain(SUMMARY_COPY.barShort);
     });
 
-    it("(c) Discord marks it read after opening: the offer goes with Discord's bar; an Undo (the read mark moves back) brings both back (2026-12-19)", async () => {
+    it("(c) Discord acks the chat after opening (an ack that is not Mark As Read): the offer STAYS on ✦ (2026-12-21); an Undo moves the read point back: Discord's 40; Mark As Read: gone", async () => {
         await startWith(status("subscribed"));
         FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
         expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
         stubReadStates.set(CH, { ack: id(59), count: 0, unread: false });
         FluxDispatcher.dispatch("CHANNEL_ACK", { channelId: CH });
-        expect(summaryButtons(spark())).toHaveLength(0);
-        expect(summaryButtons(blueBar())).toHaveLength(0);
+        expect(text(summaryButtons(spark())[0])).toContain(SUMMARY_COPY.chip(40, false));
         // Undo (a manual ack WITH a message id): Discord counts the 40 again, its bar is back, so is the offer.
         stubReadStates.set(CH, { ack: id(19), count: 40, unread: true });
         FluxDispatcher.dispatch("CHANNEL_ACK", { channelId: CH, messageId: id(19), location: { object: "Undo Mark As Read", objectType: "ack_manual" } });
@@ -390,7 +506,7 @@ describe("the chat summary in the plugin", () => {
         FluxDispatcher.dispatch("CHANNEL_SELECT", { channelId: CH, guildId: GUILD });
         // A badge on ✦ says the number; its tooltip says the words.
         expect(text(summaryButtons(spark())[0])).toContain("175+");
-        expect(summaryButtons(spark())[0].props.title).toBe("✦ Summarize 175+ new messages");
+        expect(summaryButtons(spark())[0].props.title).toBe("✦ Summarize 175+ missed messages");
     });
 
     it("a 7-day period (no paid plan): the plan text instead", async () => {

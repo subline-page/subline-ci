@@ -58,6 +58,10 @@ function mutableBindings(): string[] {
  * replaces.
  */
 const DELIBERATELY_KEPT: Record<string, string> = {
+    summaryDecisionSink:
+        "The reporting pipeline's recorder for the summary's decisions (setSummaryDecisionSink), "
+        + "plugged in by that pipeline when it is wired, not by start(). Clearing it in stop() would leave "
+        + "the next session's offer decisions unrecorded until the pipeline wired it again.",
     panelListeners:
         "The ✦ buttons' own redraw subscriptions (Send in's panel). Each button removes its own when "
         + "it unmounts (its useEffect cleanup); clearing them in stop() would leave a button still on "

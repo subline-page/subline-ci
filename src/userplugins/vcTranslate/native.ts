@@ -1,9 +1,11 @@
 import type { IpcMainInvokeEvent } from "electron";
 
+import { type CauseSources, readCauseSourcesSync } from "./causeSources";
+
 import { type AppSignals, cachedAppVersionReader, readAppSignalsSync } from "./appSignals";
 import {
     type FeedbackPostResult, fetchRelayChannels, fetchRelayCheckout, fetchRelayLink, fetchRelayLinkPoll, fetchRelayMoveFinish, fetchRelayMoveStart, fetchRelayPrefs, fetchRelayRedeem, fetchRelayStatus,
-    isFunnelEvent, MOVE_TICKET_RE, getVersionSwitch, postEvent, postFeedback, postPatchHealth, type RelayChannelsResult, type RelayPrefsResult, type RelayStatus, fetchRelaySummary, type RelaySummaryResult, SUMMARY_MAX_JSON, setRelayAppSource, setRelayOsSource, osLabel, type StatusOptions, translateWithRelayDetailed,
+    isFunnelEvent, MOVE_TICKET_RE, getVersionSwitch, postCause, postEvent, postFeedback, postPatchHealth, type RelayChannelsResult, type RelayPrefsResult, type RelayStatus, fetchRelaySummary, type RelaySummaryResult, SUMMARY_MAX_JSON, setRelayAppSource, setRelayOsSource, osLabel, type StatusOptions, translateWithRelayDetailed,
     SEND_IN_FETCH_TIMEOUT_MS
 } from "./engines/relay";
 import { HttpError } from "./httpError";
@@ -691,6 +693,23 @@ export async function askHelperForUpdate(_: IpcMainInvokeEvent, buildId: unknown
 export async function relayPatchHealth(_: IpcMainInvokeEvent, install: string, json: string): Promise<boolean | "rejected"> {
     if (typeof install !== "string" || typeof json !== "string" || json.length > 8_192) return false;
     return postPatchHealth(install, json, fetch);
+}
+
+/**
+ * Send a cause report (causeReport.ts) for this install. Here for the reason
+ * relayStatus is. Never throws: "ok", "rejected" (400) or "later".
+ */
+export async function relayCause(_: IpcMainInvokeEvent, install: string, json: string): Promise<"ok" | "rejected" | "later"> {
+    if (typeof install !== "string" || typeof json !== "string" || json.length > 16_384) return "rejected";
+    return postCause(install, json, fetch);
+}
+
+/**
+ * The local cause records (causeSources.ts), cleaned to codes and counts.
+ * Main process only, like readAppSignals. Never throws.
+ */
+export async function readCauseSources(_: IpcMainInvokeEvent): Promise<CauseSources> {
+    return readCauseSourcesSync();
 }
 
 /**

@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-    afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, messageText,
-    nextUtcMidnight, parseDoneBook, type RawMessage, serializeDoneBook, SUMMARY_COPY, SUMMARY_DONE_CAP, SUMMARY_LIMIT_MAX_MS, SUMMARY_MAX_MESSAGES,
-    SUMMARY_MIN_UNREAD, SUMMARY_PAGE, SUMMARY_SEND_BYTES, summaryBody, type SummaryDeps, type SummaryDiag, type Unread,
+    advanceMissed, afterMark, channelKind, collectUnread, compareIds, createSummaryController, emptyDoneBook, isPaidState, jumpPath, liveUnread, type LookKind, messageText,
+    missedUnread, nextUtcMidnight, parseDoneBook, type RawMessage, reachesFirstMissed, serializeDoneBook, SUMMARY_COPY, SUMMARY_DONE_CAP, SUMMARY_LIMIT_MAX_MS, SUMMARY_MAX_MESSAGES, SUMMARY_MISSED_SAVE_MS,
+    SUMMARY_MIN_UNREAD, SUMMARY_PAGE, SUMMARY_SEND_BYTES, summaryBody, type SummaryDecision, type SummaryDeps, type SummaryDiag, type Unread,
     MIDDLE_MARK, SUMMARY_SEND_CHARS, SUMMARY_SEND_TEXT, summaryCovers
 } from "../chatSummary";
 import { leastCpuMs } from "./cpu";
@@ -14,10 +14,10 @@ import { type ChatSummary, fetchRelaySummary, FUNNEL_EVENTS, RELAY_SUMMARY_URL, 
 import { sanitizeBeacon, sanitizeSummaryDiag, SUMMARY_DIAG_REASONS, SUMMARY_DIAG_SOURCES } from "../statusShape";
 import { FEATURE_IDS } from "../surfaces/features";
 import {
-    jumpTo, mountSummarySpark, panelMaxHeight, setSummaryUi, SUMMARY_CSS, SummaryBlueBar, SummaryChip, summaryChipShown, SummaryPanelHost, SummaryPopout,
-    summaryPopoutShown, topUnderBar
+    jumpTo, mountSummarySpark, panelMaxHeight, resetSummarySight, setSummaryUi, SUMMARY_CSS, SUMMARY_SIGHT_DWELL_MS, SummaryBlueBar, SummaryChip, summaryChipShown, SummaryPanelHost, SummaryPopout,
+    summaryPopoutShown, SummarySight, topUnderBar
 } from "../summaryUi";
-import { __resetWebpackCommon, navigations, openedModals } from "./stubs/webpack-common";
+import { __resetWebpackCommon, navigations, openedModals, React as StubReact } from "./stubs/webpack-common";
 
 /**
  * CHAT SUMMARY (0.2.15), the plugin's half: when the offer shows and where,
@@ -130,6 +130,22 @@ function slowSend() {
     return { send, answer: (v: any) => answer(v) };
 }
 const sentIds = (dp: { send: { mock: { calls: any[][]; }; }; }, call = 0) => JSON.parse(dp.send.mock.calls[call]![0]).messages.map((m: any) => m.id) as string[];
+/**
+ * The reader reads the missed messages by hand (rule 3, 2026-12-21): Discord's
+ * read point reaches the newest (its automatic ack) and a message at or before
+ * the first missed one comes on screen (the oldest message is always before it).
+ */
+/** The reader scrolls up (Discord loads older messages as he goes, back to his read point), each message on screen in turn, newest first. */
+function scrollUp(c: ReturnType<typeof createSummaryController>, d: ReturnType<typeof discord>, ch = CH) {
+    d.state.window = d.all.length;
+    c.leftBottom(ch);
+    for (const m of [...d.loadedNow()].reverse()) c.sighted(ch, m);
+}
+function readByHand(t: { c: ReturnType<typeof createSummaryController>; d: ReturnType<typeof discord>; }, ch = CH) {
+    t.d.ackAll();
+    t.c.refresh(ch);
+    scrollUp(t.c, t.d, ch);
+}
 
 beforeEach(() => { __resetWebpackCommon(); });
 afterEach(() => { setSummaryUi(null); vi.restoreAllMocks(); });
@@ -219,7 +235,7 @@ describe("THE APPROVED ROWS", () => {
     it("ROW 2: 30+ new and Discord's blue bar on screen: \"✦ Summarize\" inside the bar, nothing on ✦", () => {
         const { c, dp } = setup({ total: 70, ackN: 39 });
         c.mount(CH, "bluebar");
-        expect(c.view(CH, "bluebar")).toEqual({ kind: "offer", text: "✦ Summarize", title: "✦ Summarize 30 new messages" });
+        expect(c.view(CH, "bluebar")).toEqual({ kind: "offer", text: "✦ Summarize", title: "✦ Summarize 30 missed messages" });
         expect(c.view(CH, "chatbutton")).toBeNull();
         expect(lastDiag(dp)).toMatchObject({ placed: "bluebar", reason: "shown", unread: 30 });
     });
@@ -227,7 +243,7 @@ describe("THE APPROVED ROWS", () => {
     it("ROW 3: 30+ new and no blue bar: a number badge on ✦ (45, 45+), the full words as its tooltip", () => {
         const { c, dp } = setup({ total: 85, ackN: 39 });
         c.mount(CH, "chatbutton");
-        expect(c.view(CH, "chatbutton")).toEqual({ kind: "offer", text: "45", title: "✦ Summarize 45 new messages" });
+        expect(c.view(CH, "chatbutton")).toEqual({ kind: "offer", text: "45", title: "✦ Summarize 45 missed messages" });
         expect(lastDiag(dp)).toMatchObject({ placed: "chatbutton", reason: "bluebar-absent" });
         const est = setup({ total: 300, ackN: 10, count: 45, estimated: true });
         expect(est.c.view(CH, "chatbutton")?.text).toBe("45+");
@@ -237,11 +253,14 @@ describe("THE APPROVED ROWS", () => {
         expect(SUMMARY_COPY.chip(999, false)).toBe("999");
     });
 
-    it("ROW 4: Discord marks the chat read (on open in a voice chat, or the reader read to the end): its bar goes, and so does the offer (2026-12-19)", async () => {
+    it("ROW 4 (2026-12-21): Discord marks the chat read on open (its bar goes): the offer STAYS on ✦ for the missed 40; read by hand, it goes", async () => {
         const a = setup();
         expect(a.c.view(CH, "chatbutton")?.text).toBe("40");
         a.d.ackAll();
         a.c.refresh(CH);
+        for (let i = 0; i < 3; i++) expect(a.c.view(CH, "chatbutton")).toMatchObject({ kind: "offer", text: "40", title: SUMMARY_COPY.bar(40, false) });
+        expect(lastDiag(a.dp)).toMatchObject({ unread: 40, source: "kept", reason: "no-place" });
+        scrollUp(a.c, a.d);
         for (let i = 0; i < 3; i++) expect(a.c.view(CH, "chatbutton")).toBeNull();
         expect(a.c.view(CH, "bluebar")).toBeNull();
         expect(lastDiag(a.dp)).toMatchObject({ unread: 0, source: "none", reason: "no-unread" });
@@ -374,11 +393,11 @@ describe("THE APPROVED ROWS", () => {
         expect(dp5.log.mock.calls.join(" ")).toContain("quota");
     });
 
-    it("ROW 10: the reader scrolls to the bottom (Discord acks): the offer goes at once, and nothing next visit (2026-12-19)", async () => {
-        const { c, d } = setup();
+    it("ROW 10 (2026-12-21): the reader reads them by hand (bottom reached, first missed one seen): the offer goes at once, and nothing next visit", async () => {
+        const t = setup();
+        const { c } = t;
         expect(c.view(CH, "chatbutton")?.text).toBe("40");
-        d.ackAll();
-        c.refresh(CH);
+        readByHand(t);
         expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
         c.onChannelSelect(OTHER);
         c.onChannelSelect(CH);
@@ -436,7 +455,7 @@ describe("THE APPROVED ROWS", () => {
         expect(open(c)?.kind).toBe("done");
         expect(dp.saved.data.marks).toEqual([[CH, id(79)]]);
 
-        // Read elsewhere meanwhile (Discord's read mark passed it): dropped, nothing offered.
+        // Read elsewhere meanwhile (another device: MESSAGE_ACK passed it): dropped, nothing offered.
         const s2 = slowSend();
         const b = setup({}, { send: s2.send });
         const p2 = b.c.press(CH);
@@ -445,6 +464,7 @@ describe("THE APPROVED ROWS", () => {
         s2.answer({ ok: true, summary: SUMMARY });
         await p2;
         b.d.ackAll();
+        b.c.refresh(CH, "elsewhere");
         b.c.onChannelSelect(CH);
         expect(open(b.c)).toBeNull();
         expect(b.c.view(CH, "chatbutton")).toBeNull();
@@ -765,10 +785,10 @@ describe("THE OTHER WORST CASES", () => {
         expect(c.view(THREAD, "bluebar")?.kind).toBe("reopen"); // on screen: not left
         spark(); // the side panel closes: left, the summary is gone
         expect(c.view(THREAD, "bluebar")).toBeNull();
-        // A channel neither selected nor on screen is not read on its events.
-        const before = dp.readState.mock.calls.length;
+        // A channel neither selected nor on screen: its events only keep its read point and count (rule 1's worst case), nothing drawn or noted.
+        const diags = dp.diags.length;
         c.refresh("999");
-        expect(dp.readState.mock.calls.length).toBe(before);
+        expect(dp.diags.length).toBe(diags);
     });
 
     it("DMs and group DMs: no guild, the jump goes to @me", async () => {
@@ -1396,13 +1416,17 @@ describe("THE 999+ BADGE (owner, 2026-12-18: a voice chat showed 999+; status.js
     // Since 2026-12-19 nothing is kept: the count is Discord's own at every draw, so it cannot run away.
     const badge = (c: ReturnType<typeof createSummaryController>) => c.view(CH, "chatbutton")?.text;
 
-    it("RUNAWAY (the owner's voice chat): Discord marks it read on open, 3 new stay unread: no badge (Discord's 3), however often it is drawn", () => {
+    it("RUNAWAY (the owner's voice chat): Discord marks it read on open, 3 new stay unread: the missed 40 plus Discord's 3, however often it is drawn (2026-12-21)", () => {
         const { d, dp, c } = setup();
         d.ackAll();
         c.refresh(CH);
         d.arrive(3);
-        for (let i = 0; i < 50; i++) expect(badge(c)).toBeUndefined();
+        for (let i = 0; i < 50; i++) expect(badge(c)).toBe("43");
         for (let i = 0; i < 10; i++) c.refresh(CH);
+        expect(lastDiag(dp)).toMatchObject({ unread: 43, source: "kept" });
+        // Read by hand: Discord's 3 only (under 30, no badge), however often it is drawn.
+        scrollUp(c, d);
+        for (let i = 0; i < 50; i++) expect(badge(c)).toBeUndefined();
         expect(lastDiag(dp)).toMatchObject({ unread: 3, source: "discord", reason: "below-30" });
     });
 
@@ -1419,7 +1443,7 @@ describe("THE 999+ BADGE (owner, 2026-12-18: a voice chat showed 999+; status.js
         d.arrive(5000);
         for (let i = 0; i < 100; i++) expect(badge(c)).toBe("999+");
         expect(lastDiag(dp)).toMatchObject({ unread: 5040, source: "discord" });
-        d.ackAll();
+        readByHand({ c, d });
         d.arrive(10);
         for (let i = 0; i < 100; i++) badge(c);
         expect(lastDiag(dp)).toMatchObject({ unread: 10, reason: "below-30" });
@@ -1532,7 +1556,7 @@ describe("THE 999+ BADGE (owner, 2026-12-18: a voice chat showed 999+; status.js
  * X4 bar host missing, X5 thread in the side panel, X6 window in the
  * background, X7 Undo / mark unread, X8 panel open while Discord marks read.
  */
-describe("FOLLOWS DISCORD'S BAR (owner, 2026-12-19)", () => {
+describe("FOLLOWS DISCORD'S BAR (owner, 2026-12-19), as amended by THE MISSED MESSAGES (2026-12-21: Discord's automatic ack no longer reads)", () => {
     const chip = (c: ReturnType<typeof createSummaryController>, ch = CH) => c.view(ch, "chatbutton");
     const bar = (c: ReturnType<typeof createSummaryController>, ch = CH) => c.view(ch, "bluebar");
     async function seenAndClosed(o: Parameters<typeof setup>[0] = {}, over: Partial<SummaryDeps> = {}) {
@@ -1543,11 +1567,14 @@ describe("FOLLOWS DISCORD'S BAR (owner, 2026-12-19)", () => {
         return t;
     }
 
-    it("B1 the reader reads the 34 new messages himself (Discord acks, its bar goes): the badge goes", () => {
+    it("B1 the reader reads the 34 new messages himself (Discord acks, he scrolls up to the first): the badge goes", () => {
         const { c, d, dp } = setup({ total: 74, ackN: 39, count: 34, estimated: true });
         expect(chip(c)?.text).toBe("34+");
         d.ackAll();
         c.refresh(CH);
+        // Discord's ack alone reads nothing (2026-12-21): the estimate is kept, still with +.
+        expect(chip(c)?.text).toBe("34+");
+        c.leftBottom(CH); c.sighted(CH, id(39)); // he scrolls up to his read point
         expect([bar(c), chip(c)]).toEqual([null, null]);
         expect(lastDiag(dp)).toMatchObject({ unread: 0, reason: "no-unread" });
     });
@@ -1557,20 +1584,25 @@ describe("FOLLOWS DISCORD'S BAR (owner, 2026-12-19)", () => {
         a.d.ackAll();
         a.c.markedRead(CH);
         expect([bar(a.c), chip(a.c)]).toEqual([null, null]);
-        // The channel list's "Mark As Read", or any ack the plugin hears as a plain ack: Discord's count is 0, so nothing.
+        // An ack the plugin hears as a plain one in the open chat is Discord's automatic ack (2026-12-21): the missed 40 stay.
         const b = setup();
         b.d.ackAll();
         b.c.refresh(CH);
+        expect(chip(b.c)?.text).toBe("40");
+        // "Mark server read" (BULK_ACK) reaches the controller as Mark As Read: gone.
+        b.c.markedRead(CH);
         expect([bar(b.c), chip(b.c)]).toEqual([null, null]);
     });
 
-    it("B3 opens a channel with 34 unread and reads nothing: 34+ while Discord's bar is there, and only then", () => {
+    it("B3 opens a channel with 34 unread and reads nothing: 34+ in Discord's bar; Discord acks and removes its bar: 34+ on ✦ (2026-12-21)", () => {
         const { c, d } = setup({ total: 74, ackN: 39, count: 34, estimated: true });
-        c.mount(CH, "bluebar");
+        const unbar = c.mount(CH, "bluebar");
         for (let i = 0; i < 20; i++) { c.refresh(CH); expect(bar(c)).toMatchObject({ kind: "offer", text: SUMMARY_COPY.barShort, title: SUMMARY_COPY.bar(34, true) }); }
+        expect(chip(c)).toBeNull();
         d.ackAll();
+        unbar();
         c.refresh(CH);
-        expect(bar(c)).toBeNull();
+        for (let i = 0; i < 20; i++) expect(chip(c)).toMatchObject({ kind: "offer", text: "34+", title: SUMMARY_COPY.bar(34, true) });
     });
 
     it("B4 he reads the summary and closes it: no dot on ✦; \"✦ Summary\" only inside Discord's bar, while that bar is there", async () => {
@@ -1595,8 +1627,7 @@ describe("FOLLOWS DISCORD'S BAR (owner, 2026-12-19)", () => {
         t.d.arrive(35);
         t.c.refresh(CH);
         expect(chip(t.c)?.text).toBe("35");
-        t.d.ackAll();
-        t.c.refresh(CH);
+        readByHand(t);
         expect([bar(t.c), chip(t.c)]).toEqual([null, null]);
     });
 
@@ -1608,11 +1639,13 @@ describe("FOLLOWS DISCORD'S BAR (owner, 2026-12-19)", () => {
         expect([bar(c), chip(c)]).toEqual([null, null]);
         await c.press(CH);
         expect(dp.send).toHaveBeenCalledTimes(1);
-        // Never summarised: the same.
+        // Never summarised: the missed 40 only (2026-12-21), never one of the 100 he watched arrive.
         const n = setup();
         n.d.ackAll();
         n.c.refresh(CH);
         for (let i = 0; i < 100; i++) { n.d.arrive(1); n.d.ackAll(); n.c.refresh(CH); }
+        expect(chip(n.c)?.text).toBe("40");
+        scrollUp(n.c, n.d);
         expect([bar(n.c), chip(n.c)]).toEqual([null, null]);
     });
 
@@ -1651,8 +1684,7 @@ describe("FOLLOWS DISCORD'S BAR (owner, 2026-12-19)", () => {
         let acct: string | null = ME;
         const { c, d } = setup({}, { account: vi.fn(() => acct) });
         expect(chip(c)?.text).toBe("40");
-        d.ackAll();
-        c.refresh(CH);
+        readByHand({ c, d });
         expect(chip(c)).toBeNull();
         acct = "77";
         d.state.ackN = 39;
@@ -1667,13 +1699,15 @@ describe("FOLLOWS DISCORD'S BAR (owner, 2026-12-19)", () => {
     it("X3 unread messages deleted: the count follows Discord's, down and up", () => {
         const { c, d } = setup();
         expect(chip(c)?.text).toBe("40");
-        // He read 20 by hand (Discord's read point moved): Discord's 20 left, under 30.
+        d.remove(15); // 15 of the unread deleted: Discord's 25, under 30
+        expect(chip(c)).toBeNull();
+        d.arrive(10);
+        expect(chip(c)?.text).toBe("35");
+        // Discord's read point moved on 20 (an automatic ack, 2026-12-21): those 20 are kept, Discord's 15 after it.
         d.state.ackN = 59;
         c.refresh(CH);
-        expect(chip(c)).toBeNull();
-        d.arrive(35);
-        expect(chip(c)?.text).toBe("55");
-        d.remove(30); // 30 of the unread deleted: Discord's 25
+        expect(chip(c)?.text).toBe("35");
+        d.remove(10); // the newest 10 deleted (after Discord's read point): Discord's 5, the kept 20 untouched
         expect(chip(c)).toBeNull();
         d.arrive(10);
         expect(chip(c)?.text).toBe("35");
@@ -1689,36 +1723,45 @@ describe("FOLLOWS DISCORD'S BAR (owner, 2026-12-19)", () => {
         expect(lastDiag(dp)).toMatchObject({ reason: "patch-not-applied", placed: "chatbutton" });
         d.ackAll();
         c.refresh(CH);
+        // Discord's automatic ack reads nothing (2026-12-21): still 30 on ✦; read by hand: gone.
+        expect(chip(c)).toMatchObject({ kind: "offer", text: "30" });
+        c.leftBottom(CH); c.sighted(CH, id(79));
         expect(chip(c)).toBeNull();
     });
 
-    it("X5 a thread in the side panel: Discord reads the thread, its badge goes (the parent stays selected)", () => {
+    it("X5 a thread in the side panel (the parent stays selected): Discord's ack keeps the badge; read by hand, it goes", () => {
         const dp = deps({ kindOf: vi.fn(() => "thread" as const) });
         const c = createSummaryController(dp);
         c.onChannelSelect(CH);
+        // SIDEBAR_VIEW_CHANNEL: heard before Discord's ack of the thread.
+        c.refresh(THREAD);
         const spark = c.mount(THREAD, "spark");
         expect(chip(c, THREAD)?.text).toBe("40");
         dp.discord.ackAll();
         c.refresh(THREAD);
+        expect(chip(c, THREAD)?.text).toBe("40");
+        scrollUp(c, dp.discord, THREAD);
         expect([bar(c, THREAD), chip(c, THREAD)]).toEqual([null, null]);
         spark();
     });
 
-    it("X6 the window in the background while 35 arrive: they stay unread and count; focus back and Discord reads them: gone", () => {
+    it("X6 the window in the background while 35 arrive: they stay unread and count with the missed 40; focus back (Discord's ack): kept; read by hand: gone", () => {
         const { c, d } = setup();
         d.ackAll();
         c.refresh(CH);
         for (let i = 0; i < 35; i++) { d.arrive(1); c.refresh(CH); }
-        expect(chip(c)?.text).toBe("35");
+        expect(chip(c)?.text).toBe("75");
         d.ackAll(); // WINDOW_FOCUS: Discord's automatic ack (the reader is at the bottom)
         c.refresh(CH);
+        expect(chip(c)?.text).toBe("75");
+        scrollUp(c, d);
         expect([bar(c), chip(c)]).toEqual([null, null]);
     });
 
-    it("X7 Undo / mark unread (the read point moves back): the offer comes back with Discord's bar", () => {
-        const { c, d } = setup();
-        d.ackAll();
-        c.refresh(CH);
+    it("X7 Undo / mark unread (the read point moves back): Discord's count covers them again, from the earlier point", () => {
+        const t = setup();
+        const { c, d } = t;
+        readByHand(t);
         expect(chip(c)).toBeNull();
         d.state.ackN = 39;
         c.refresh(CH);
@@ -2288,14 +2331,16 @@ describe("RE-REVIEW 2026-12-19: a base never lets a summarised message be offere
         const a = await keptAway();
         a.c.onChannelSelect(CH);
         expect([open(a.c), chip(a.c)]).toEqual([null, { kind: "reopen", text: "", title: SUMMARY_COPY.reopen }]);
-        // Read elsewhere while away: dropped on return; nothing offered (Discord counts nothing).
+        // Read elsewhere while away (another device's MESSAGE_ACK): dropped on return; nothing offered (Discord counts nothing).
         const b = await keptAway();
         b.d.ackAll();
+        b.c.refresh(CH, "elsewhere");
         b.c.onChannelSelect(CH);
         expect([open(b.c), chip(b.c)]).toEqual([null, null]);
         // Read elsewhere, then 40 new: dropped; the offer is for Discord's own 40.
         const b2 = await keptAway();
         b2.d.ackAll();
+        b2.c.refresh(CH, "elsewhere");
         b2.d.arrive(40);
         b2.c.onChannelSelect(CH);
         expect(chip(b2.c)).toMatchObject({ kind: "offer", text: "40" });
@@ -2338,6 +2383,688 @@ describe("RE-REVIEW 2026-12-19: a base never lets a summarised message be offere
         acct = ME;
         c.refresh(CH);
         expect(chip(c)).toBeNull();
+    });
+});
+
+describe("THE MISSED MESSAGES (owner, 2026-12-21: Discord's automatic ack on open never takes the offer away)", () => {
+    const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => id(a + i));
+    const chip = (c: ReturnType<typeof createSummaryController>, ch = CH) => c.view(ch, "chatbutton");
+    /** A controller with the decisions recorded; Discord has `total` messages, read up to `ackN`. */
+    function rig(o: Parameters<typeof discord>[0] = {}, over: Partial<SummaryDeps> = {}) {
+        const d = discord(o);
+        const decisions: SummaryDecision[] = [];
+        const dp = deps({ decision: vi.fn((r: SummaryDecision) => { decisions.push(JSON.parse(JSON.stringify(r))); }), ...over }, d);
+        const c = createSummaryController(dp);
+        return { d, dp, c, decisions };
+    }
+    const events = (list: SummaryDecision[], event: SummaryDecision["event"]) => list.filter(r => r.event === event);
+    /** Discord's automatic ack of the open chat (the chat landed at the bottom, window focused), heard as Subline hears it. */
+    const autoAck = (t: { c: ReturnType<typeof createSummaryController>; d: ReturnType<typeof discord>; }, ch = CH) => { t.d.ackAll(); t.c.refresh(ch); };
+
+    /* ---------------------------------------------------- pure parts -- */
+
+    it("advanceMissed, case by case: same, kept (automatic ack), moved back, read elsewhere, restored and moved", () => {
+        const look = (ack: number | null, count: number, more = false) => ({ ack: ack === null ? null : id(ack), count, more, top: id(99) });
+        const m0 = advanceMissed(undefined, look(39, 60), "auto");
+        expect(m0).toEqual({ next: { ack: id(39), kept: 0, from: id(39), last: 60, keptMore: false, lastMore: false }, step: "new" });
+        expect(advanceMissed(m0.next, look(39, 65), "auto")).toMatchObject({ next: { kept: 0, last: 65 }, step: "same" });
+        const k = advanceMissed(m0.next, look(99, 0), "auto");
+        expect(k).toEqual({ next: { ack: id(39), kept: 60, from: id(99), last: 0, keptMore: false, lastMore: false }, step: "kept" });
+        // A partial automatic ack: only what Discord no longer counts is kept (never counted twice).
+        expect(advanceMissed(m0.next, look(79, 20), "auto").next).toMatchObject({ kept: 40, last: 20 });
+        // An estimate kept stays marked.
+        expect(advanceMissed(advanceMissed(undefined, look(39, 50, true), "auto").next, look(99, 0), "auto").next).toMatchObject({ kept: 50, keptMore: true });
+        expect(advanceMissed(k.next, look(19, 80), "auto")).toMatchObject({ next: { ack: id(19), kept: 0, last: 80 }, step: "moved-back" });
+        expect(advanceMissed(k.next, look(120, 0), "elsewhere")).toMatchObject({ next: { ack: id(120), kept: 0 }, step: "read-elsewhere" });
+        expect(advanceMissed(k.next, look(120, 0), "restored")).toMatchObject({ next: { ack: id(120), kept: 0 }, step: "restored-moved" });
+        expect(advanceMissed(k.next, look(99, 7), "restored")).toMatchObject({ next: { kept: 60, last: 7 }, step: "same" });
+        expect(missedUnread(k.next, id(99), CH, GUILD)).toMatchObject({ ackId: id(39), count: 60, more: false, source: "kept" });
+        expect(missedUnread(m0.next, id(99), CH, GUILD)).toMatchObject({ ackId: id(39), count: 60, source: "discord", exact: true });
+        expect(missedUnread(advanceMissed(undefined, look(39, 0), "auto").next, null, CH, GUILD)).toBeNull();
+    });
+
+    it("WORST CASE (property): 20,000 random sequences of arrivals (watched or not), automatic acks, reads elsewhere and moves back: the missed count never exceeds the messages Discord ever counted unread after the reader's read point, and never one twice", () => {
+        let seed = 7;
+        const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+        for (let run = 0; run < 20_000; run++) {
+            let newest = 100, ack = 100 - rnd(50);
+            const unreadSeen = new Set<number>(); // messages Discord counted unread at some look, after the reader's read point
+            const look = () => ({ ack: id(ack), count: newest - ack, more: false, top: id(newest) });
+            let m = advanceMissed(undefined, look(), "auto").next;
+            for (let n = ack + 1; n <= newest; n++) unreadSeen.add(n);
+            for (let step = 0; step < 12; step++) {
+                const op = rnd(5);
+                if (op === 0) { const k = 1 + rnd(20); newest += k; } // unwatched arrivals: Discord counts them
+                else if (op === 1) { newest += 1; ack = newest; } // watched: Discord acks inside its MESSAGE_CREATE
+                else if (op === 2) ack = newest; // an automatic ack
+                else if (op === 3) ack = Math.max(Number(m.ack === null ? 0 : BigInt(m.ack) - 1_000_000n), ack - rnd(10)); // move back (never before the reader's point)
+                else ack = Math.min(newest, ack + rnd(10)); // a partial automatic ack
+                const kind: LookKind = "auto";
+                const before = m;
+                m = advanceMissed(m, look(), kind).next;
+                if (m.ack !== before.ack) { unreadSeen.clear(); }
+                for (let n = ack + 1; n <= newest; n++) if (BigInt(id(n)) > BigInt(m.ack ?? "0")) unreadSeen.add(n);
+                const u = missedUnread(m, id(newest), CH, GUILD);
+                expect(u?.count ?? 0).toBeLessThanOrEqual(unreadSeen.size);
+                expect(u?.count ?? 0).toBeLessThanOrEqual(newest - Number(BigInt(m.ack ?? id(0)) - 1_000_000n));
+            }
+        }
+    });
+
+    it("reachesFirstMissed: the read point's message or the oldest loaded after it when the window proves it; an older one (a reply jump, a pin): no; not provable: no", () => {
+        const loaded = range(30, 79);
+        expect(reachesFirstMissed(id(39), id(39), loaded, false)).toBe(true);
+        expect(reachesFirstMissed(id(39), id(12), loaded, false)).toBe(false);
+        expect(reachesFirstMissed(id(39), id(38), loaded, false)).toBe(false);
+        expect(reachesFirstMissed(id(39), id(40), loaded, false)).toBe(true);
+        expect(reachesFirstMissed(id(39), id(41), loaded, false)).toBe(false);
+        expect(reachesFirstMissed(id(39), id(70), loaded, false)).toBe(false);
+        // The window starts after the read point: the oldest loaded may not be the first missed.
+        expect(reachesFirstMissed(id(39), id(50), range(50, 99), false)).toBe(false);
+        // Nothing read in the channel: only when the window starts the channel.
+        expect(reachesFirstMissed(null, id(0), range(0, 9), true)).toBe(true);
+        expect(reachesFirstMissed(null, id(0), range(0, 9), false)).toBe(false);
+        expect(reachesFirstMissed(id(39), "junk", loaded, true)).toBe(false);
+    });
+
+    it("the kept counts in the done book: round trip; malformed entries left out; the newest 500 kept", () => {
+        const b = emptyDoneBook();
+        b.missed.set(CH, { ack: id(39), kept: 60, from: id(99), last: 5, keptMore: true, lastMore: true });
+        b.missed.set(OTHER, { ack: null, kept: 0, from: id(9), last: 0, keptMore: false, lastMore: false });
+        const stored = serializeDoneBook(b);
+        expect(stored.missed).toEqual([[CH, id(39), 60, id(99), 1]]);
+        expect([...parseDoneBook(JSON.parse(JSON.stringify(stored))).missed]).toEqual([[CH, { ack: id(39), kept: 60, from: id(99), last: 0, keptMore: true, lastMore: false }]]);
+        const junk = parseDoneBook({ v: 1, marks: [], missed: [[CH, id(39), 60, id(99)], [CH, id(99), 60, id(39), 0], ["x", null, 3, null, 0], [CH, null, -1, null, 0], [OTHER, null, 4, id(5), 2], [THREAD, null, 4, id(5), 0]] });
+        expect([...junk.missed.keys()]).toEqual([THREAD]);
+        const many = { v: 1, marks: [], missed: Array.from({ length: 600 }, (_, i) => [String(5000 + i), null, 1, null, 0]) };
+        const back = parseDoneBook(many);
+        expect(back.missed.size).toBe(SUMMARY_DONE_CAP);
+        expect(back.missed.has("5000")).toBe(false);
+        expect(back.missed.has("5599")).toBe(true);
+    });
+
+    /* ---------------------------------------------- the approved rule -- */
+
+    it("RULE 1: opening a chat with 60 unread: the read point and the count from BEFORE Discord's ack; the offer on ✦ says \"✦ Summarize 60 missed messages\"", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)).toEqual({ kind: "offer", text: "60", title: "✦ Summarize 60 missed messages" });
+        expect(events(t.decisions, "snapshot")).toEqual([{ event: "snapshot", kind: "text", count: 60, estimated: false, source: "discord", ackedBefore: false }]);
+    });
+
+    it("RULE 1 WORST CASE: Discord acks before any listener runs (an app, forum or media channel: its CHANNEL_SELECT handler acks): the count kept while the chat was not open is the snapshot", () => {
+        const t = rig({ total: 100, ackN: 39 }, { kindOf: vi.fn(() => "other" as const) });
+        t.c.onChannelSelect(OTHER);
+        // MESSAGE_CREATE in the chat while the reader is elsewhere: its read point and count are remembered.
+        t.c.refresh(CH);
+        t.d.ackAll(); // Discord's ack lands inside the open itself
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)?.text).toBe("60");
+        expect(events(t.decisions, "snapshot").at(-1)).toMatchObject({ count: 60, source: "memory", ackedBefore: true });
+        // Nothing heard before (no event this session, no stored count): no offer. Late, never wrong.
+        const u = rig({ total: 100, ackN: 39 });
+        u.d.ackAll();
+        u.c.onChannelSelect(CH);
+        expect(chip(u.c)).toBeNull();
+        expect(events(u.decisions, "snapshot")).toEqual([{ event: "snapshot", kind: "text", count: 0, estimated: false, source: "discord", ackedBefore: false }]);
+        // A voice join acks the voice chat's text in its own handler (VOICE_CHANNEL_SELECT, heard as "auto"): kept too.
+        const v = rig({ total: 100, ackN: 39 });
+        v.c.onChannelSelect(OTHER);
+        v.c.refresh(CH);
+        v.d.ackAll();
+        v.c.refresh(CH, "auto");
+        v.c.onChannelSelect(CH);
+        expect(chip(v.c)?.text).toBe("60");
+    });
+
+    it("READ ON ANOTHER DEVICE, NOT HEARD (a full reconnect after sleep: CONNECTION_OPEN moves the read point): no offer for what the reader read on the phone", () => {
+        // A text chat: Discord's CHANNEL_SELECT handler never acks it, so a move found at the open was a read elsewhere.
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(OTHER);
+        t.c.refresh(CH); // a message before the laptop slept: read point and count remembered
+        t.d.ackAll(); // read on the phone; the desktop hears it only through the reconnect
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)).toBeNull();
+        expect(events(t.decisions, "snapshot").at(-1)).toMatchObject({ count: 0, ackedBefore: false });
+        // The same with a message arriving after the reconnect (MESSAGE_CREATE, a plain look): a read, not kept.
+        const u = rig({ total: 100, ackN: 39 });
+        u.c.onChannelSelect(OTHER);
+        u.c.refresh(CH);
+        u.d.ackAll();
+        u.d.arrive(1);
+        u.c.refresh(CH);
+        expect(events(u.decisions, "ack-kept")).toEqual([]);
+        u.c.onChannelSelect(CH);
+        expect(chip(u.c)).toBeNull();
+        // A kept count is dropped the same way (read on the phone after leaving it unread here).
+        const w = rig({ total: 100, ackN: 39 });
+        w.c.onChannelSelect(CH);
+        autoAck(w);
+        w.c.onChannelSelect(OTHER);
+        w.d.arrive(5); w.d.ackAll(); // 5 more come, all read on the phone
+        w.c.onChannelSelect(CH);
+        expect(chip(w.c)).toBeNull();
+        expect(events(w.decisions, "reset").at(-1)).toMatchObject({ why: "read-elsewhere", dropped: 60 });
+    });
+
+    it("RULE 2 (the field defect, 0.2.18): Discord marks the chat read on open: the offer STAYS (badge on ✦ once Discord's bar is gone)", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(CH);
+        const unbar = t.c.mount(CH, "bluebar");
+        t.c.mount(CH, "chatbutton");
+        expect(t.c.view(CH, "bluebar")).toMatchObject({ kind: "offer", text: SUMMARY_COPY.barShort });
+        autoAck(t);
+        unbar(); // Discord removes its bar with its count
+        for (let i = 0; i < 20; i++) { t.c.refresh(CH); expect(chip(t.c)).toEqual({ kind: "offer", text: "60", title: "✦ Summarize 60 missed messages" }); }
+        expect(events(t.decisions, "ack-kept")).toEqual([{ event: "ack-kept", kind: "text", kept: 60, added: 60, estimated: false }]);
+        expect(lastDiag(t.dp)).toMatchObject({ unread: 60, source: "kept", placed: "chatbutton", reason: "bluebar-absent" });
+    });
+
+    it("RULE 3: the reader scrolls up to the first missed message (Discord already at the newest): the offer goes; a later message on screen does nothing", () => {
+        const t = rig({ total: 100, ackN: 39, window: 50 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        t.c.leftBottom(CH); // he scrolls up
+        t.c.sighted(CH, id(80));
+        expect(chip(t.c)?.text).toBe("60");
+        // The window (#50-#99) does not hold the read point: #50 may not be the first missed.
+        t.c.sighted(CH, id(50));
+        expect(chip(t.c)?.text).toBe("60");
+        // Scrolling up loads more: #40 is proven the first missed (#39, the read point, is loaded).
+        t.d.state.window = 70;
+        t.c.sighted(CH, id(40));
+        expect(chip(t.c)).toBeNull();
+        expect(events(t.decisions, "first-seen")).toEqual([{ event: "first-seen", kind: "text", count: 60 }]);
+        expect(events(t.decisions, "reset").at(-1)).toEqual({ event: "reset", kind: "text", why: "read-by-hand", dropped: 60 });
+        // The old defect stays fixed: nothing comes back, however often it is drawn or refreshed.
+        for (let i = 0; i < 10; i++) { t.c.refresh(CH); expect(chip(t.c)).toBeNull(); }
+    });
+
+    it("RULE 3 (Discord opens at the first unread: threads, its first-unread experiment): first missed on screen, then down to the newest: read by hand; seen but never reaching the newest: stays", () => {
+        const t = rig({ total: 100, ackN: 39, window: 100 });
+        t.c.onChannelSelect(CH);
+        t.c.leftBottom(CH); // Discord opened it at the first unread: away from the newest
+        t.c.sighted(CH, id(40));
+        expect(chip(t.c)?.text).toBe("60"); // not at the bottom yet: Discord still counts 60
+        autoAck(t); // he read down to the newest
+        expect(chip(t.c)).toBeNull();
+        const u = rig({ total: 100, ackN: 39, window: 100 });
+        u.c.onChannelSelect(CH);
+        u.c.leftBottom(CH);
+        u.c.sighted(CH, id(40));
+        u.d.state.ackN = 59; u.c.refresh(CH); // Discord acks part of the way only
+        expect(chip(u.c)?.text).toBe("60");
+        // A new visit forgets what the last one saw.
+        u.c.onChannelSelect(OTHER);
+        u.c.onChannelSelect(CH);
+        autoAck(u);
+        expect(chip(u.c)?.text).toBe("60");
+    });
+
+    it("RULE 4: Summarize after Discord's ack: the summary covers the reader's read point to the newest (#40-#99); seen, the offer goes", async () => {
+        const t = rig({ total: 100, ackN: 39, window: 200 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        await t.c.press(CH);
+        expect(sentIds(t.dp)).toEqual(range(40, 99));
+        expect(open(t.c)?.kind).toBe("done");
+        t.c.close(CH);
+        expect(chip(t.c)).toBeNull();
+        expect(events(t.decisions, "tap")).toEqual([{ event: "tap", kind: "text", button: "offer", count: 60, estimated: false }]);
+        expect(events(t.decisions, "result")).toEqual([{ event: "result", kind: "text", outcome: "summary", count: 60, covered: 60, complete: true }]);
+        expect(events(t.decisions, "reset").at(-1)).toMatchObject({ why: "summary-seen", dropped: 60 });
+    });
+
+    it("RULE 5: leave and come back with nothing new: no offer (after a summary, after reading by hand); summarised messages never again", async () => {
+        const a = rig({ total: 100, ackN: 39, window: 200 });
+        a.c.onChannelSelect(CH);
+        autoAck(a);
+        await a.c.press(CH);
+        open(a.c);
+        a.c.close(CH);
+        a.c.onChannelSelect(OTHER);
+        a.c.onChannelSelect(CH);
+        expect(chip(a.c)).toBeNull();
+        a.d.arrive(35);
+        a.c.onChannelSelect(OTHER);
+        a.c.onChannelSelect(CH);
+        expect(chip(a.c)?.text).toBe("35");
+        const b = rig({ total: 100, ackN: 39, window: 200 });
+        b.c.onChannelSelect(CH);
+        readByHand(b);
+        b.c.onChannelSelect(OTHER);
+        b.c.onChannelSelect(CH);
+        expect(chip(b.c)).toBeNull();
+    });
+
+    it("RULE 6: leave without reading, 35 more come (heard while away): the offer covers the old 60 and the new 35; the summary all 95", async () => {
+        const t = rig({ total: 100, ackN: 39, window: 200 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        t.c.onChannelSelect(OTHER);
+        for (let i = 0; i < 35; i++) { t.d.arrive(1); t.c.refresh(CH); } // MESSAGE_CREATE while away
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)?.text).toBe("95");
+        autoAck(t);
+        expect(chip(t.c)?.text).toBe("95");
+        await t.c.press(CH);
+        expect(sentIds(t.dp)).toEqual(range(40, 134));
+        // Left with nothing new: still the old ones (leaving is not reading).
+        const u = rig({ total: 100, ackN: 39 });
+        u.c.onChannelSelect(CH);
+        autoAck(u);
+        u.c.onChannelSelect(OTHER);
+        u.c.onChannelSelect(CH);
+        expect(chip(u.c)?.text).toBe("60");
+    });
+
+    it("RULE 7: restart Discord: the kept count is stored with the done book and comes back; moved meanwhile (another device read it): Discord's own", () => {
+        const store = new Map<string, unknown>();
+        const persist = { loadBook: vi.fn((a: string) => store.get(a)), saveBook: vi.fn((a: string, data: unknown) => { store.set(a, JSON.parse(JSON.stringify(data))); }) };
+        const t = rig({ total: 100, ackN: 39 }, persist);
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        t.c.onChannelSelect(OTHER); // leaving saves it with Discord's latest read point
+        expect((store.get(ME) as any).missed).toEqual([[CH, id(39), 60, id(99), 0]]);
+        // A new start, Discord's read point as it was: the 60 again, plus what came since.
+        const d2 = discord({ total: 110, ackN: 99 });
+        const c2 = createSummaryController(deps(persist, d2));
+        c2.onChannelSelect(CH);
+        expect(chip(c2)?.text).toBe("70");
+        // A new start after another device read it (Discord's read point moved on): Discord's own count.
+        const decisions: SummaryDecision[] = [];
+        const d3 = discord({ total: 110, ackN: 105 });
+        const c3 = createSummaryController(deps({ ...persist, decision: vi.fn((r: SummaryDecision) => { decisions.push(r); }) }, d3));
+        c3.onChannelSelect(CH);
+        expect(chip(c3)).toBeNull();
+        expect(events(decisions, "reset")).toEqual([{ event: "reset", kind: "text", why: "restored-moved", dropped: 60 }]);
+        expect(events(decisions, "snapshot").at(-1)).toMatchObject({ source: "restored" });
+        // Loaded late (the store answers after the chat was opened): the same 60.
+        let answer!: (v: unknown) => void;
+        const late = createSummaryController(deps({ loadBook: vi.fn(() => new Promise(r => { answer = r; })), saveBook: persist.saveBook }, discord({ total: 100, ackN: 99 })));
+        late.onChannelSelect(CH);
+        return Promise.resolve().then(async () => {
+            answer({ v: 1, marks: [], missed: [[CH, id(39), 60, id(99), 0]] });
+            await tick();
+            expect(chip(late)?.text).toBe("60");
+        });
+    });
+
+    it("RULE 7 (review): Discord quits a moment after its read point moved with the chat open (a message arrived while he watched): the trailing save keeps the offer", () => {
+        const store = new Map<string, unknown>();
+        const timers: Array<{ fn: () => void; ms: number; }> = [];
+        const persist = {
+            loadBook: vi.fn((a: string) => store.get(a)),
+            saveBook: vi.fn((a: string, data: unknown) => { store.set(a, JSON.parse(JSON.stringify(data))); }),
+            later: vi.fn((fn: () => void, ms: number) => { timers.push({ fn, ms }); })
+        };
+        const t = rig({ total: 100, ackN: 39 }, persist);
+        t.c.onChannelSelect(CH);
+        autoAck(t); // 60 kept and saved at once
+        expect((store.get(ME) as any).missed).toEqual([[CH, id(39), 60, id(99), 0]]);
+        t.dp.clock.now += 1000;
+        t.d.arrive(1); t.d.ackAll(); t.c.refresh(CH); // Discord acks the new one: only its read point moved
+        expect((store.get(ME) as any).missed).toEqual([[CH, id(39), 60, id(99), 0]]); // not yet (saved a moment ago)
+        t.d.arrive(1); t.d.ackAll(); t.c.refresh(CH);
+        expect(timers.length).toBe(1); // one trailing save, however many moves
+        expect(timers[0]!.ms).toBe(SUMMARY_MISSED_SAVE_MS - 1000);
+        t.dp.clock.now += 4000;
+        timers[0]!.fn();
+        expect((store.get(ME) as any).missed).toEqual([[CH, id(39), 60, id(101), 0]]);
+        // Discord quits (no leave): a new start at Discord's read point then: the 60 again.
+        const c2 = createSummaryController(deps(persist, discord({ total: 102, ackN: 101 })));
+        c2.onChannelSelect(CH);
+        expect(chip(c2)?.text).toBe("60");
+        // An account switch while a save waits: the last account's book is written first; the timer then does nothing.
+        store.clear();
+        const u = rig({ total: 100, ackN: 39 }, persist);
+        u.c.onChannelSelect(CH);
+        autoAck(u);
+        u.d.arrive(1); u.d.ackAll(); u.c.refresh(CH);
+        expect((store.get(ME) as any).missed).toEqual([[CH, id(39), 60, id(99), 0]]);
+        const waiting = timers.at(-1)!;
+        u.dp.account.mockReturnValue("2000000000000000002");
+        u.c.refresh(CH);
+        expect((store.get(ME) as any).missed).toEqual([[CH, id(39), 60, id(100), 0]]);
+        const saves = persist.saveBook.mock.calls.length;
+        waiting.fn();
+        expect(persist.saveBook.mock.calls.length).toBe(saves);
+    });
+
+    it("RULE 3 (review): an older message on screen (a pinned one, a jump to a reply) is not reading by hand; the read point's message is", () => {
+        const t = rig({ total: 100, ackN: 39, window: 200 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        t.c.leftBottom(CH);
+        for (const n of [5, 20, 38]) { t.c.sighted(CH, id(n)); expect(chip(t.c)?.text).toBe("60"); }
+        expect(events(t.decisions, "first-seen")).toEqual([]);
+        t.c.sighted(CH, id(39)); // the last message he had read, right above the first missed one
+        expect(chip(t.c)).toBeNull();
+        expect(events(t.decisions, "reset").at(-1)).toEqual({ event: "reset", kind: "text", why: "read-by-hand", dropped: 60 });
+    });
+
+    it("startup (review): a first look before Discord's read states are there (no read point, 0) then Discord's: reading by hand still takes the offer away", () => {
+        // advanceMissed: nothing kept, so the reader's read point follows Discord's.
+        const first = advanceMissed(undefined, { ack: null, count: 0, more: false, top: null }, "auto").next;
+        expect(advanceMissed(first, { ack: id(39), count: 60, more: false, top: id(99) }, "auto").next).toEqual({ ack: id(39), kept: 0, from: id(39), last: 60, keptMore: false, lastMore: false });
+        const t = rig({ total: 100, ackN: 39, window: 200 });
+        const real = { ...t.d.state };
+        t.d.state.ackN = null; t.d.state.count = 0; // the read states not there yet
+        t.c.onChannelSelect(CH);
+        Object.assign(t.d.state, real); // CONNECTION_OPEN: Discord's read point and count
+        t.c.refresh(CH);
+        expect(chip(t.c)?.text).toBe("60");
+        autoAck(t);
+        expect(chip(t.c)?.text).toBe("60");
+        t.c.leftBottom(CH); t.c.sighted(CH, id(40));
+        expect(chip(t.c)).toBeNull();
+    });
+
+    it("RULE 3 (review, round 2): Discord's bar button jumps to the read point (60 unread, more than a window): it and the first missed come in view at once; he reads down to the newest: gone", () => {
+        const t = rig({ total: 100, ackN: 39, window: 50 });
+        t.c.onChannelSelect(CH);
+        t.d.state.window = 100; // Discord loads around the jump target
+        t.c.leftBottom(CH); // the jump: away from the newest
+        t.c.sighted(CH, id(39));
+        t.c.sighted(CH, id(40));
+        expect(chip(t.c)?.text).toBe("60"); // Discord still counts them: not at the newest yet
+        autoAck(t);
+        expect(chip(t.c)).toBeNull();
+        // At the newest and away from it are per visit: a new visit starts with neither.
+        const u = rig({ total: 100, ackN: 39, window: 100 });
+        u.c.onChannelSelect(CH);
+        u.c.leftBottom(CH);
+        u.c.onChannelSelect(OTHER);
+        u.c.onChannelSelect(CH);
+        autoAck(u);
+        u.c.sighted(CH, id(40));
+        expect(chip(u.c)?.text).toBe("60");
+        u.c.leftBottom(OTHER); // a chat not open: nothing
+        expect(chip(u.c)?.text).toBe("60");
+    });
+
+    it("RULE 1 WORST CASE (review, round 2): nothing heard before (a voice chat unread since before the start): the interceptor's look before Discord's handler keeps the count of the ack inside a voice join or an app/forum open", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(OTHER);
+        t.c.beforeDiscord(CH); // VOICE_CHANNEL_SELECT, before any store
+        t.d.ackAll(); // ReadStateStore acks the voice chat in its handler
+        t.c.refresh(CH, "auto"); // the subscriber
+        t.c.beforeDiscord(CH, true);
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)?.text).toBe("60");
+        expect(events(t.decisions, "snapshot").at(-1)).toMatchObject({ count: 60, source: "kept" });
+        const f = rig({ total: 100, ackN: 39 }, { kindOf: vi.fn(() => "other" as const) });
+        f.c.onChannelSelect(OTHER);
+        f.c.beforeDiscord(CH, true);
+        f.d.ackAll(); // CHANNEL_SELECT's own ack (app channel)
+        f.c.onChannelSelect(CH);
+        expect(chip(f.c)?.text).toBe("60");
+        expect(events(f.decisions, "snapshot").at(-1)).toMatchObject({ count: 60, source: "discord", ackedBefore: true });
+        // The interceptor's look in a text chat finds a read made elsewhere (not heard): a read, nothing kept.
+        const g = rig({ total: 100, ackN: 39 });
+        g.c.onChannelSelect(OTHER);
+        g.c.refresh(CH);
+        g.d.ackAll();
+        g.c.beforeDiscord(CH, true);
+        g.c.onChannelSelect(CH);
+        expect(chip(g.c)).toBeNull();
+        expect(() => { t.c.beforeDiscord(null); t.c.beforeDiscord("junk"); t.c.leftBottom(undefined); }).not.toThrow();
+    });
+
+    it("RULE 7 (review, round 2): the chat opened before Discord's read states are there (no read point, 0) and the stored count read back after: the stored count, not a reset", async () => {
+        let answer!: (v: unknown) => void;
+        const d = discord({ total: 100, ackN: null, count: 0 });
+        const decisions: SummaryDecision[] = [];
+        const c = createSummaryController(deps({ loadBook: vi.fn(() => new Promise(r => { answer = r; })), decision: vi.fn((r: SummaryDecision) => { decisions.push(r); }) }, d));
+        c.onChannelSelect(CH);
+        d.state.ackN = 99; d.state.count = undefined; // CACHE_LOADED: the read point kept before the restart
+        answer({ v: 1, marks: [], missed: [[CH, id(39), 60, id(99), 0]] });
+        await tick();
+        c.refresh(CH);
+        expect(chip(c)?.text).toBe("60");
+        expect(events(decisions, "reset")).toEqual([]);
+    });
+
+    it("\"mark server read\" (review): channels never looked at record nothing and leave no memory", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(OTHER);
+        const before = t.decisions.length;
+        for (let i = 0; i < 50; i++) t.c.markedRead(String(3_000_000_000_000_000_000n + BigInt(i)));
+        expect(t.decisions.length).toBe(before);
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)?.text).toBe("60"); // Discord's own count, untouched
+    });
+
+    /* ------------------------------------------- the other moves -- */
+
+    it("Mark As Read (and \"mark server read\", BULK_ACK, the same call): the offer goes, recorded; nothing back on return", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        t.c.markedRead(CH);
+        expect(chip(t.c)).toBeNull();
+        expect(events(t.decisions, "reset").at(-1)).toEqual({ event: "reset", kind: "text", why: "marked-read", dropped: 60 });
+        t.c.onChannelSelect(OTHER);
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)).toBeNull();
+        // Heard before Discord's store took the ack: the next move is that read, never kept.
+        const u = rig({ total: 100, ackN: 39 });
+        u.c.onChannelSelect(OTHER);
+        u.c.markedRead(CH);
+        u.d.ackAll();
+        u.c.onChannelSelect(CH);
+        expect(chip(u.c)).toBeNull();
+    });
+
+    it("mark unread / Undo (Discord's read point moves back): Discord counts them again, from the earlier point (never added to the kept ones)", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        t.d.state.ackN = 19; t.c.refresh(CH);
+        expect(chip(t.c)?.text).toBe("80");
+        expect(events(t.decisions, "reset").at(-1)).toMatchObject({ why: "moved-back", dropped: 60 });
+    });
+
+    it("the reader sends a message (Discord acks to it): an automatic ack like the others; the missed 60 stay", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(CH);
+        t.d.arrive(1); t.d.ackAll(); t.c.refresh(CH); // his own message: Discord's read point jumps to it
+        expect(chip(t.c)?.text).toBe("60");
+    });
+
+    it("another device reads the chat while it is not open here (MESSAGE_ACK): a read; back, nothing; in the open chat it is kept", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        t.d.ackAll(); t.c.refresh(CH, "elsewhere"); // open here: the same as Discord's own ack
+        expect(chip(t.c)?.text).toBe("60");
+        t.c.onChannelSelect(OTHER);
+        t.d.arrive(40); t.c.refresh(CH);
+        t.d.ackAll(); t.c.refresh(CH, "elsewhere");
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)).toBeNull();
+        expect(events(t.decisions, "reset").at(-1)).toMatchObject({ why: "read-elsewhere", dropped: 60 });
+    });
+
+    it("an account switch: nothing of the last account's missed counts; each account its own", () => {
+        let acct: string | null = ME;
+        const t = rig({ total: 100, ackN: 39 }, { account: vi.fn(() => acct) });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        expect(chip(t.c)?.text).toBe("60");
+        acct = "77";
+        t.c.refresh(CH);
+        expect(chip(t.c)).toBeNull(); // the other account: Discord's 0
+        t.d.state.ackN = 69; t.d.state.count = undefined;
+        t.c.refresh(CH);
+        expect(chip(t.c)?.text).toBe("30");
+    });
+
+    it("estimated counts: a snapshot of Discord's estimate (50+) is kept with +; a base is never taken from it", async () => {
+        const t = rig({ total: 140, ackN: 39, count: 50, estimated: true, window: 200 });
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)?.text).toBe("50+");
+        autoAck(t);
+        expect(chip(t.c)?.text).toBe("50+");
+        expect(events(t.decisions, "ack-kept")).toEqual([{ event: "ack-kept", kind: "text", kept: 50, added: 50, estimated: true }]);
+        await t.c.press(CH);
+        expect(sentIds(t.dp)).toEqual(range(40, 139)); // the fetch reads to the read point: all 100
+        open(t.c);
+        t.c.close(CH);
+        expect(chip(t.c)).toBeNull();
+    });
+
+    it("a 0 from a reconnect (Discord's read point unchanged): the kept count stays; the offer never flickers off", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        t.d.state.count = 0; t.c.refresh(CH);
+        expect(chip(t.c)?.text).toBe("60");
+        t.d.state.count = undefined; t.c.refresh(CH);
+        expect(chip(t.c)?.text).toBe("60");
+    });
+
+    it("deleted messages: deleted kept ones lower the kept count; deleted newer ones lower Discord's; never below what is there", () => {
+        const t = rig({ total: 100, ackN: 39 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        t.c.deleted(CH, range(40, 64)); // 25 of the missed deleted
+        expect(chip(t.c)?.text).toBe("35");
+        t.c.deleted(CH, [id(20), id(150), "junk"]); // before the read point, after Discord's: nothing kept goes
+        expect(chip(t.c)?.text).toBe("35");
+        t.c.deleted(CH, range(65, 70));
+        expect(chip(t.c)).toBeNull();
+    });
+
+    it("threads (the side panel: heard at SIDEBAR_VIEW_CHANNEL, before Discord's ack), DMs and group DMs: the same rules", () => {
+        const t = rig({ total: 100, ackN: 39 }, { kindOf: vi.fn(() => "thread" as const) });
+        t.c.onChannelSelect(CH);
+        t.c.refresh(THREAD); // SIDEBAR_VIEW_CHANNEL
+        t.d.ackAll(); // the sidebar's own ack at the change emit
+        const spark = t.c.mount(THREAD, "spark");
+        expect(chip(t.c, THREAD)?.text).toBe("60");
+        spark();
+        const dm = rig({ total: 100, ackN: 39 }, { guildOf: vi.fn(() => null), kindOf: vi.fn(() => "dm" as const) });
+        dm.c.onChannelSelect(CH);
+        autoAck(dm);
+        expect(chip(dm.c)?.text).toBe("60");
+        expect(events(dm.decisions, "snapshot")[0]).toMatchObject({ kind: "dm", count: 60 });
+    });
+
+    it("1000+ unread (5,000): 999+ on ✦ after Discord's ack; a press sends the newest 400 and says so; all of them are done", async () => {
+        const t = rig({ total: 5040, ackN: 39, window: 50 });
+        t.c.onChannelSelect(CH);
+        autoAck(t);
+        expect(chip(t.c)?.text).toBe("999+");
+        await t.c.press(CH);
+        expect(sentIds(t.dp)).toHaveLength(SUMMARY_MAX_MESSAGES);
+        expect(open(t.c)).toMatchObject({ kind: "done", covered: SUMMARY_MAX_MESSAGES, total: 5000 });
+        t.c.close(CH);
+        expect(chip(t.c)).toBeNull();
+    });
+
+    it("THE INVARIANT: a summary seen before Discord's ack (a thread opened at its first unread), then the ack: nothing re-offered; 35 new: exactly 35", async () => {
+        const t = rig({ total: 100, ackN: 39, window: 200 });
+        t.c.onChannelSelect(CH);
+        await t.c.press(CH);
+        open(t.c);
+        t.c.close(CH);
+        autoAck(t);
+        for (let i = 0; i < 5; i++) { t.c.refresh(CH); expect(chip(t.c)).toBeNull(); }
+        t.c.onChannelSelect(OTHER);
+        t.d.arrive(35); t.c.refresh(CH);
+        t.c.onChannelSelect(CH);
+        expect(chip(t.c)?.text).toBe("35");
+        autoAck(t);
+        expect(chip(t.c)?.text).toBe("35");
+        await t.c.press(CH);
+        expect(sentIds(t.dp, 1)).toEqual(range(100, 134));
+    });
+
+    it("THE INVARIANT (property): 2,000 random visits (arrivals watched or not, acks, summaries, leaving, restarts of the view): the offer never counts a summarised message", async () => {
+        let seed = 11;
+        const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+        for (let run = 0; run < 2000; run++) {
+            const t = rig({ total: 60 + rnd(60), ackN: 20 + rnd(20), window: 1000 });
+            t.c.onChannelSelect(CH);
+            let here = true;
+            for (let step = 0; step < 10; step++) {
+                const op = rnd(7);
+                if (op === 0) { t.d.arrive(1 + rnd(40)); t.c.refresh(CH); }
+                else if (op === 1 && here) { t.d.arrive(1); t.d.ackAll(); t.c.refresh(CH); }
+                else if (op === 2 && here) autoAck(t);
+                else if (op === 3 && here) { await t.c.press(CH); open(t.c); t.c.close(CH); }
+                else if (op === 4) { here = !here; t.c.onChannelSelect(here ? CH : OTHER); }
+                else if (op === 5 && here) { t.c.leftBottom(CH); t.c.sighted(CH, id(rnd(t.d.all.length))); }
+                else t.c.refresh(CH);
+                const mark = (t.dp.saved.data?.marks as Array<[string, string]> | undefined)?.find(([ch]) => ch === CH)?.[1];
+                if (!here || mark === undefined) continue;
+                const text = chip(t.c)?.text ?? "";
+                const n = /^\d+/.test(text) ? Number.parseInt(text, 10) : 0;
+                const after = t.d.all.filter(m => compareIds(m.id, mark) > 0).length;
+                expect(n, `run ${run} step ${step}`).toBeLessThanOrEqual(after);
+            }
+        }
+    });
+
+    it("every decision is recorded with closed words and counts only: never message text, names or ids", async () => {
+        const t = rig({ total: 100, ackN: 39, window: 200 });
+        t.c.onChannelSelect(CH);
+        t.c.mount(CH, "chatbutton");
+        autoAck(t);
+        t.c.leftBottom(CH); t.c.sighted(CH, id(70));
+        await t.c.press(CH);
+        open(t.c);
+        t.c.close(CH);
+        t.c.markedRead(CH);
+        const kinds = new Set(t.decisions.map(r => r.event));
+        for (const k of ["snapshot", "ack-kept", "offer", "tap", "result", "reset"]) expect(kinds.has(k as SummaryDecision["event"])).toBe(true);
+        const all = JSON.stringify(t.decisions);
+        for (const leak of [CH, GUILD, ME, id(39), id(70), "text 4", "user1", "Raid"]) expect(all).not.toContain(leak);
+        // A recorder that throws never breaks the offer.
+        const b = rig({ total: 100, ackN: 39 }, { decision: vi.fn(() => { throw new Error("recorder down"); }) });
+        b.c.onChannelSelect(CH);
+        expect(chip(b.c)?.text).toBe("60");
+    });
+
+    it("on screen: the mark tells the controller after it stayed SUMMARY_SIGHT_DWELL_MS (a fling past it: never); every missed message in view at the open is not read until the chat moves away from its newest", async () => {
+        vi.useFakeTimers();
+        try {
+            const t = rig({ total: 100, ackN: 39, window: 200 });
+            setSummaryUi({ controller: t.c, log: () => { } });
+            t.c.onChannelSelect(CH);
+            autoAck(t);
+            let cb!: (entries: Array<{ target: unknown; isIntersecting: boolean; }>) => void;
+            const observed: unknown[] = [];
+            vi.stubGlobal("IntersectionObserver", class { constructor(f: typeof cb) { cb = f; } observe(el: unknown) { observed.push(el); } unobserve() { } disconnect() { } });
+            const el = { tag: "span" };
+            const effects: Array<() => unknown> = [];
+            vi.spyOn(StubReact, "useRef").mockReturnValue({ current: el } as any);
+            vi.spyOn(StubReact, "useEffect").mockImplementation(((fn: () => unknown) => { effects.push(fn); }) as any);
+            const node = SummarySight({ message: { id: id(40), channel_id: CH } }) as any;
+            expect(node.props["data-subline-sight"]).toBe("");
+            expect(node.props.style).toMatchObject({ height: 0 });
+            const undo = effects[0]!() as () => void;
+            expect(observed).toEqual([el]);
+            cb([{ target: el, isIntersecting: true }]);
+            vi.advanceTimersByTime(SUMMARY_SIGHT_DWELL_MS - 100);
+            cb([{ target: el, isIntersecting: false }]);
+            vi.advanceTimersByTime(1000);
+            expect(events(t.decisions, "first-seen")).toEqual([]); // a fling
+            // In view and staying (compact mode, a tall screen: every missed message in view at the open, Discord at the bottom).
+            cb([{ target: el, isIntersecting: true }]);
+            vi.advanceTimersByTime(SUMMARY_SIGHT_DWELL_MS);
+            expect(events(t.decisions, "first-seen")).toHaveLength(1);
+            expect(chip(t.c)?.text).toBe("60"); // never moved: not read by itself
+            t.c.leftBottom(CH); // he scrolls up through them
+            expect(chip(t.c)).toBeNull();
+            undo();
+            resetSummarySight();
+            expect(SummarySight({ message: { id: 5 } as any })).toBeNull();
+        } finally {
+            vi.unstubAllGlobals();
+            vi.useRealTimers();
+        }
     });
 });
 

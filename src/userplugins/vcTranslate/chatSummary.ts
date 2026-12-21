@@ -8,24 +8,89 @@
  * Discord account in the DoneBook, the newest SUMMARY_DONE_CAP channels).
  * The offer takes as little room as it can and never any from typing.
  *
- * THE OFFER FOLLOWS DISCORD'S BAR (owner, 2026-12-19). The offer lives
- * exactly as long as Discord's own "N new messages" bar: Discord decides what
- * counts as read. Discord draws that bar while ReadStateStore.getUnreadCount
- * of the chat is above 0 (its message list, build 2026-12-18:
- * `unreadCount > 0 && showNewMessagesBar && messages ready`; no scroll
- * position in it). The count drops to 0 only when Discord acks the chat:
- * Mark As Read, the reader sending a message, or the automatic ack, which
- * needs the window focused, the reader not idle, the chat scrolled to the
- * bottom and its messages loaded (shouldAutomaticallyAck). So "read" is
- * Discord's ack; scrolling up again never brings the bar back, a mark as
- * unread (the read point moved back) does. Nothing is kept past Discord's
- * count.
- *  - SUMMARY_MIN_UNREAD or more new messages; fewer: nothing.
+ * THE OFFER COVERS THE MISSED MESSAGES (owner, 2026-12-21; replaces "the
+ * offer follows Discord's bar" of 2026-12-19). The field defect: a chat had 60
+ * unread; opening it, Discord acked it at once (the chat lands at the bottom,
+ * window focused: shouldAutomaticallyAck), its count went to 0 and the offer
+ * vanished before a word was read. So Discord's AUTOMATIC ack never reads
+ * anything for the offer. The missed messages are the ones after the
+ * reader's read point as it was BEFORE Discord acked the chat on open:
+ *  1. Opening a chat: the read point and the count are taken in Subline's
+ *     CHANNEL_SELECT listener. Proven pre-ack (Discord web bundle
+ *     2026-12-21): the Flux dispatcher runs every store's handler, then the
+ *     subscribers, in one dispatch; a dispatch asked for meanwhile waits in
+ *     the queue, and change listeners (syncWith, React) run only after the
+ *     queue is empty. ReadStateStore's own CHANNEL_SELECT handler acks only
+ *     a re-select of the same chat, a forum or media channel (no messages)
+ *     and an app channel (GUILD_APP). Every automatic ack of a newly opened
+ *     chat comes in a LATER dispatch (UPDATE_CHANNEL_DIMENSIONS, TRY_ACK,
+ *     ENABLE_AUTOMATIC_ACK, WINDOW_FOCUS, MESSAGE_CREATE, the sidebar's
+ *     syncWith), after the listener read the count. A thread opened in the
+ *     side panel: SIDEBAR_VIEW_CHANNEL is heard the same way (its ack runs at
+ *     the change emit, after the subscribers).
+ *     Worst case, an ack before any listener (an app, forum or media
+ *     channel; a voice join, which acks in its own VOICE_CHANNEL_SELECT
+ *     handler): a Flux interceptor (index.tsx summaryInterceptor), which
+ *     Discord's dispatcher runs before every store handler, looks once
+ *     (beforeDiscord), so the ack is seen as a move and the count before it
+ *     is kept, also for a chat never heard of before. Without interceptors,
+ *     every channel's last read point and count are kept while it is not
+ *     open (Track, from every message and ack event). The chat being left
+ *     gets one more look first (an ack at the last change emit is kept).
+ *     A move found at the open of any other chat (text, voice, DM, thread:
+ *     its CHANNEL_SELECT handler never acks) was not Discord's automatic ack
+ *     here: it was read elsewhere and not heard (a full reconnect after
+ *     sleep, CONNECTION_OPEN): it starts again from Discord's. The same for
+ *     a move seen by a plain look (a message) in a chat not open here.
+ *  2. Discord's automatic ack (open, focus, scroll, voice join): the count it
+ *     ended is KEPT (Missed.kept); the offer stays. The offer counts the kept
+ *     messages plus Discord's unread after its read point now.
+ *  3. Read by hand, all three during the visit, in any order: the first
+ *     missed message (or the read point's message right above it) stayed
+ *     on screen (summaryUi's sight); Discord's read point reached the newest
+ *     (its count went to 0); and the chat was away from its newest once
+ *     (UPDATE_CHANNEL_DIMENSIONS not at the bottom, Discord's isAtBottom:
+ *     the reader scrolled up, or the bar button or Discord's open jumped to
+ *     the first unread). Then the offer goes. This keeps the old "34+ stays
+ *     after reading" defect fixed. A chat that opens at the bottom with every
+ *     missed message in view is not read until the reader scrolls; an older
+ *     message on screen (a pin, a jump to a reply) never counts: the offer
+ *     stays then (late, never gone unread).
+ *  4. Summarize: the summary covers the reader's read point to the newest;
+ *     seen, those messages are done (the DoneBook mark) and the kept count
+ *     starts again from Discord's read point.
+ *  5. Leaving after 3 or 4 and coming back with nothing new: no offer.
+ *     Summarised messages are never offered again (marks, MarkBase).
+ *  6. Leaving without reading: the kept count stays; messages that come
+ *     meanwhile are Discord's unread after its read point, added to it.
+ *  7. A restart: the kept counts are persisted with the DoneBook (bounded,
+ *     SUMMARY_DONE_CAP), at once when the count changes, and within
+ *     SUMMARY_MISSED_SAVE_MS when only Discord's read point moved (a trailing
+ *     save: Discord may quit with the chat open). Back, Discord's read point is still the one kept:
+ *     the count goes on. It moved (another device read the chat): it starts
+ *     again from Discord's.
+ * Other moves: Mark As Read and "mark server read" (BULK_ACK) are explicit:
+ * the offer goes. Another device's ack (MESSAGE_ACK while the chat is not
+ * open here, or any move seen in a chat not open here, see 1) is a read: it
+ * starts again from Discord's. Mark unread or an
+ * Undo (the read point moved BACK): Discord's count covers everything
+ * again, it starts again from Discord's. The reader's own message: Discord
+ * acks to it, an automatic ack like the others (they may write without
+ * reading the backlog). Deleted messages lower Discord's count, and a kept
+ * count by each one between the reader's read point and Discord's (lower,
+ * never higher). An estimate is shown with "+".
+ * The invariant: an offer may undercount, never counts a summarised message
+ * (the mark logic below runs on the kept count as it ran on Discord's).
+ *  - SUMMARY_MIN_UNREAD or more missed messages; fewer: nothing.
  *  - Discord's blue bar on screen: "✦ Summarize" inside it.
- *  - No bar on screen while Discord counts (the patch did not apply, an
+ *  - No bar on screen (Discord acked the chat, the patch did not apply, an
  *    activity panel hides the bar): a small number badge ON ✦ ("45+"),
  *    absolutely placed, no width added. Its click never reaches ✦. ✦ hidden
- *    by the reader: no badge.
+ *    by the reader: no badge. Its tooltip: "✦ Summarize N missed messages".
+ *  - Every decision (snapshot, ack kept, reset and why, offer shown or
+ *    hidden and why, first message seen, tap, result) goes to
+ *    SummaryDeps.decision as a SummaryDecision: counts and closed words
+ *    only, never text, names or ids.
  *  - After a mark (a summary seen, a free tap), new messages are Discord's
  *    count less the EXACT number of messages from its read point to the mark
  *    (MarkBase, countAfterMark): Discord opens a long unread chat at its
@@ -34,7 +99,8 @@
  *    never counts a message already summarised (an estimate, "34+", or a 0
  *    from a reconnect is never a base).
  *  - A message the reader watches arrive is read: Discord acks it inside its
- *    own MESSAGE_CREATE, before any listener runs, so it is never counted.
+ *    own MESSAGE_CREATE, before any listener runs, so it is never counted
+ *    (Discord's count before that ack did not have it either: nothing kept).
  *    One that came while the chat was not on screen (scrolled up, window in
  *    the background, idle) is unread in Discord and counts.
  *  - Free readers: the same offer; a tap opens the plan page and lets those
@@ -53,7 +119,8 @@
  * bar never carries it). A summary paid for and NOT seen yet (✕ while it
  * loaded) stays reachable: "✦ Summary" in the bar, else one dot on ✦, and
  * a new offer waits until it is seen. It is kept when the reader leaves and
- * shows again on return while its messages are still new (never paid for
+ * shows again on return while its messages are still missed (the reader's
+ * read point, not Discord's automatic one, is before it; never paid for
  * twice); it ends when opened, on Mark As Read, an account switch, or a
  * return after its messages were read. A seen summary: leaving or Mark As
  * Read, gone for good. Jump keeps it open (Discord centres the message; the
@@ -93,9 +160,9 @@ export { fitTexts, graphemes, MIDDLE_MARK, shortenMiddle, SUMMARY_FIT_FLOOR };
 
 export const SUMMARY_COPY = {
     /** The offer in full words: the badge's and the bar button's tooltip. */
-    bar: (n: number, more: boolean) => `✦ Summarize ${n}${more ? "+" : ""} new messages`,
+    bar: (n: number, more: boolean) => `✦ Summarize ${n}${more ? "+" : ""} missed messages`,
     /** The badge's tooltip for a reader without the AI plan. */
-    freeTitle: (n: number, more: boolean) => `✦ Summarize ${n}${more ? "+" : ""} new messages: on the AI plan`,
+    freeTitle: (n: number, more: boolean) => `✦ Summarize ${n}${more ? "+" : ""} missed messages: on the AI plan`,
     /** Inside Discord's blue bar, which already says how many. */
     barShort: "✦ Summarize",
     busy: "✦ Summarizing…",
@@ -238,6 +305,127 @@ export function liveUnread(rs: ReadStateLike, channelId: string, guildId: string
     try { top = idOrNull(rs.lastMessageId?.(channelId)); } catch { top = null; }
     const more = rs.isEstimated?.(channelId) === true;
     return { channelId, guildId, ackId, count, more, source: more ? "discord-estimated" : "discord", top, ...(more ? {} : { exact: true }) };
+}
+
+/* -------------------------------------------------------------- missed -- */
+
+/** Discord's read state of one channel as one look, also when nothing is unread. */
+export interface ReadLook {
+    /** Discord's read point (ackMessageId), null when nothing was read or unknown. */
+    ack: string | null;
+    /** Discord's unread count after it (getUnreadCount), 0 when none. */
+    count: number;
+    /** The count is Discord's estimate. */
+    more: boolean;
+    /** Discord's newest message in the channel (lastMessageId), when known. */
+    top: string | null;
+}
+
+/** One look at Discord's read state. Throws when Discord's store does, or its count is not a number (the caller logs it). */
+export function readLook(rs: ReadStateLike, channelId: string): ReadLook {
+    const count = countOf(rs.getUnreadCount(channelId));
+    const ack = idOrNull(rs.ackMessageId(channelId));
+    let top: string | null = null;
+    try { top = idOrNull(rs.lastMessageId?.(channelId)); } catch { top = null; }
+    let more = false;
+    try { more = count > 0 && rs.isEstimated?.(channelId) === true; } catch { more = false; }
+    return { ack, count, more, top };
+}
+
+/** Discord's look as the unread it shows (its bar), or null when it counts nothing: liveUnread's answer from a look. */
+export function unreadOfLook(look: ReadLook, channelId: string, guildId: string | null): Unread | null {
+    if (look.count === 0) return null;
+    return { channelId, guildId, ackId: look.ack, count: look.count, more: look.more, source: look.more ? "discord-estimated" : "discord", top: look.top, ...(look.more ? {} : { exact: true }) };
+}
+
+/**
+ * The missed messages of one channel (owner, 2026-12-21). `ack` is the
+ * reader's read point: Discord's read point before Discord's automatic ack
+ * of the chat. `kept` messages after it were counted unread by Discord before
+ * an automatic ack moved Discord's read point on to `from`; `last` is
+ * Discord's count after `from` at the last look. The missed count is
+ * kept + last. Each message is in it at most once: `kept` grows only by what
+ * Discord counted just before its read point passed it (advanceMissed), and
+ * `last` is only what Discord counts after `from`.
+ */
+export interface Missed {
+    ack: string | null;
+    kept: number;
+    from: string | null;
+    last: number;
+    /** `kept` holds an estimate. */
+    keptMore: boolean;
+    /** `last` is an estimate. */
+    lastMore: boolean;
+}
+
+/**
+ * How a look came: "auto" (a message, a scroll, focus, a draw, the open: a
+ * move of Discord's read point forward is its automatic ack, whose count is
+ * kept); "elsewhere" (another device acked a chat not open here, or an ack
+ * Subline did not watch: a move forward is a read); "restored" (the first look
+ * after a restart at a count read back from storage: a move is a read).
+ */
+export type LookKind = "auto" | "elsewhere" | "restored";
+
+/** What a look did to the missed count (SummaryDecision `ack` / `reset`). */
+export type MissedStep = "new" | "same" | "kept" | "moved-back" | "read-elsewhere" | "restored-moved";
+
+/** Missed messages that start at Discord's look: nothing kept. */
+export const missedFrom = (look: ReadLook): Missed => ({ ack: look.ack, kept: 0, from: look.ack, last: look.count, keptMore: false, lastMore: look.more });
+
+/**
+ * The missed count after one more look at Discord. Pure.
+ *  - Discord's read point unchanged: its count now is `last` (new messages
+ *    add, deleted ones take away).
+ *  - Moved BACK (mark unread, an Undo, a server that never got the last ack):
+ *    Discord counts everything after the earlier point, the kept ones too:
+ *    start again from Discord's.
+ *  - Moved FORWARD by an automatic ack ("auto"): what Discord counted after
+ *    `from` and no longer counts is kept (never more than it counted: a few
+ *    may be missed, none counted twice); `from` and `last` follow Discord.
+ *  - Moved forward "elsewhere" or at the first look after a restart: a read;
+ *    start again from Discord's.
+ */
+export function advanceMissed(m: Missed | undefined, look: ReadLook, kind: LookKind): { next: Missed; step: MissedStep; } {
+    if (m === undefined) return { next: missedFrom(look), step: "new" };
+    const c = compareAcks(look.ack, m.from);
+    if (c === 0) return { next: { ...m, last: look.count, lastMore: look.more }, step: "same" };
+    if (c < 0) return { next: missedFrom(look), step: "moved-back" };
+    if (kind !== "auto") return { next: missedFrom(look), step: kind === "restored" ? "restored-moved" : "read-elsewhere" };
+    const gone = Math.max(0, m.last - look.count);
+    const kept = Math.min(m.kept + gone, SUMMARY_COUNT_MAX);
+    return {
+        // Nothing kept: the reader's read point is Discord's (also after a first look before Discord's read states were there).
+        next: { ack: kept === 0 ? look.ack : m.ack, kept, from: look.ack, last: look.count, keptMore: m.keptMore || (gone > 0 && m.lastMore), lastMore: look.more },
+        step: "kept"
+    };
+}
+
+/** The missed messages as the unread the offer counts, or null when none. `top`: Discord's newest message. */
+export function missedUnread(m: Missed, top: string | null, channelId: string, guildId: string | null): Unread | null {
+    const count = Math.min(m.kept + m.last, SUMMARY_COUNT_MAX);
+    if (count === 0) return null;
+    const more = m.keptMore || m.lastMore;
+    const source: CountSource = m.kept > 0 ? "kept" : more ? "discord-estimated" : "discord";
+    return { channelId, guildId, ackId: m.ack, count, more, source, top, ...(m.kept === 0 && !more ? { exact: true } : {}) };
+}
+
+/**
+ * Whether `messageId` on screen means the reader reached the FIRST missed
+ * message (rule 3): it is the read point's message `ack` itself, or the
+ * oldest message after `ack`, proven by the loaded window (no loaded message
+ * between them, and the window holds `ack` or older, or starts the channel:
+ * `atStart`). An older message (a jump to a reply, a pin) is not: the reader
+ * went past the missed ones without reading them. Not provable: false (the
+ * offer stays; late, never wrong).
+ */
+export function reachesFirstMissed(ack: string | null, messageId: string, loaded: readonly string[], atStart: boolean): boolean {
+    if (!ID_RE.test(messageId)) return false;
+    if (ack !== null && compareIds(messageId, ack) <= 0) return messageId === ack;
+    const ids = loaded.filter(x => typeof x === "string" && ID_RE.test(x));
+    if (ids.some(x => compareIds(x, messageId) < 0 && (ack === null || compareIds(x, ack) > 0))) return false;
+    return (ack !== null && ids.some(x => compareIds(x, ack) <= 0)) || atStart;
 }
 
 /** What kind of chat (status.json `summary.kind`). */
@@ -446,6 +634,13 @@ export interface DoneBook {
     limitUntil: number;
     /** channel -> Discord's count and read point when its mark was set (MarkBase), when known. */
     bases: Map<string, MarkBase>;
+    /**
+     * channel -> its missed messages that a restart must not lose (rule 7):
+     * only those with a kept count (nothing kept: Discord's own state is all
+     * there is). The newest SUMMARY_DONE_CAP, the oldest first. `last` is not
+     * stored: the first look after the restart reads it from Discord.
+     */
+    missed: Map<string, Missed>;
 }
 
 /**
@@ -462,7 +657,7 @@ export interface DoneBook {
  */
 export interface MarkBase { mark: string; ack: string | null; count: number; }
 
-export const emptyDoneBook = (): DoneBook => ({ marks: new Map(), limitUntil: 0, bases: new Map() });
+export const emptyDoneBook = (): DoneBook => ({ marks: new Map(), limitUntil: 0, bases: new Map(), missed: new Map() });
 
 function trimDoneBook(b: DoneBook): void {
     while (b.marks.size > SUMMARY_DONE_CAP) {
@@ -471,13 +666,18 @@ function trimDoneBook(b: DoneBook): void {
         b.marks.delete(oldest.value);
         b.bases.delete(oldest.value);
     }
+    while (b.missed.size > SUMMARY_DONE_CAP) {
+        const oldest = b.missed.keys().next();
+        if (oldest.done) break;
+        b.missed.delete(oldest.value);
+    }
 }
 
 /** The book from storage. Anything malformed is left out (never throws): a corrupt entry costs that entry only. */
 export function parseDoneBook(raw: unknown): DoneBook {
     const book = emptyDoneBook();
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return book;
-    const o = raw as { marks?: unknown; limitUntil?: unknown; bases?: unknown; };
+    const o = raw as { marks?: unknown; limitUntil?: unknown; bases?: unknown; missed?: unknown; };
     if (Array.isArray(o.marks)) {
         for (const e of o.marks) {
             if (!Array.isArray(e) || e.length !== 2) continue;
@@ -499,15 +699,32 @@ export function parseDoneBook(raw: unknown): DoneBook {
             book.bases.set(ch, { mark, ack: ack as string | null, count: Math.min(count as number, SUMMARY_COUNT_MAX) });
         }
     }
+    if (Array.isArray(o.missed)) {
+        const idOrNullOk = (v: unknown) => v === null || (typeof v === "string" && ID_RE.test(v));
+        for (const e of o.missed) {
+            if (!Array.isArray(e) || e.length !== 5) continue;
+            const [ch, ack, kept, from, more] = e as unknown[];
+            if (typeof ch !== "string" || !ID_RE.test(ch) || !idOrNullOk(ack) || !idOrNullOk(from)) continue;
+            if (!Number.isSafeInteger(kept) || (kept as number) <= 0 || (more !== 0 && more !== 1)) continue;
+            // The read point never after Discord's read point it was kept at.
+            if (compareAcks(ack as string | null, from as string | null) > 0) continue;
+            book.missed.delete(ch);
+            book.missed.set(ch, { ack: ack as string | null, kept: Math.min(kept as number, SUMMARY_COUNT_MAX), from: from as string | null, last: 0, keptMore: more === 1, lastMore: false });
+        }
+    }
     trimDoneBook(book);
     if (typeof o.limitUntil === "number" && Number.isFinite(o.limitUntil) && o.limitUntil > 0) book.limitUntil = o.limitUntil;
     return book;
 }
 
 /** The book as stored: plain JSON, the oldest mark first. */
-export function serializeDoneBook(b: DoneBook): { v: 1; marks: Array<[string, string]>; limitUntil?: number; bases?: Array<[string, string, string | null, number]>; } {
+export function serializeDoneBook(b: DoneBook): {
+    v: 1; marks: Array<[string, string]>; limitUntil?: number; bases?: Array<[string, string, string | null, number]>;
+    missed?: Array<[string, string | null, number, string | null, 0 | 1]>;
+} {
     const bases = [...b.bases].filter(([ch, x]) => b.marks.get(ch) === x.mark).map(([ch, x]): [string, string, string | null, number] => [ch, x.mark, x.ack, x.count]);
-    return { v: 1, marks: [...b.marks], ...(b.limitUntil > 0 ? { limitUntil: b.limitUntil } : {}), ...(bases.length > 0 ? { bases } : {}) };
+    const missed = [...b.missed].filter(([, m]) => m.kept > 0).map(([ch, m]): [string, string | null, number, string | null, 0 | 1] => [ch, m.ack, m.kept, m.from, m.keptMore ? 1 : 0]);
+    return { v: 1, marks: [...b.marks], ...(b.limitUntil > 0 ? { limitUntil: b.limitUntil } : {}), ...(bases.length > 0 ? { bases } : {}), ...(missed.length > 0 ? { missed } : {}) };
 }
 
 /** The next midnight, UTC (the relay's day). */
@@ -611,6 +828,66 @@ const laterMark = (a: string | null | undefined, b: string | null | undefined): 
 
 export type SummaryEvent = "sum_bar" | "sum_click" | "sum_free_tap";
 
+/** Why the missed count started again from Discord's (SummaryDecision `reset`). */
+export type SummaryResetWhy =
+    | "moved-back" | "read-elsewhere" | "restored-moved"
+    | "marked-read" | "read-by-hand" | "summary-seen" | "free-tap" | "nothing-to-summarize" | "plan-required";
+
+/** How a press ended (SummaryDecision `result`). */
+export type SummaryOutcome =
+    | "summary" | "fetch-failed" | "nothing" | "build-failed" | "send-failed"
+    | "off" | "ai_required" | "not_linked" | "summary_limit" | "refused";
+
+/**
+ * One offer decision with its reason, for the reporting pipeline (owner,
+ * 2026-12-21: every decision recordable). Counts, closed words and the chat's
+ * kind only: never message text, names or ids.
+ *  - snapshot: the reader opened a chat; the missed count then, where it came
+ *    from ("discord": Discord's own pre-ack count; "memory": a count kept
+ *    while the chat was not open; "kept": an earlier visit's; "restored":
+ *    read back after a restart), and whether Discord had acked before
+ *    Subline looked (the worst case).
+ *  - ack-kept: Discord's automatic ack ended `added` counted messages; they
+ *    are kept (`kept` in all).
+ *  - reset: the missed count started again from Discord's, and why;
+ *    `dropped`: the count it had.
+ *  - first-seen / bottom-seen: the reader saw the first missed message /
+ *    Discord's read point reached the newest (both: read by hand).
+ *  - offer: what status.json says (shown or hidden, where, why).
+ *  - tap: a press on the button, and what it was.
+ *  - result: how the press ended.
+ */
+export type SummaryDecision =
+    | { event: "snapshot"; kind: ChannelKind; count: number; estimated: boolean; source: "discord" | "memory" | "kept" | "restored"; ackedBefore: boolean; }
+    | { event: "ack-kept"; kind: ChannelKind; kept: number; added: number; estimated: boolean; }
+    | { event: "reset"; kind: ChannelKind; why: SummaryResetWhy; dropped: number; }
+    | { event: "first-seen" | "bottom-seen"; kind: ChannelKind; count: number; }
+    | { event: "offer"; diag: SummaryDiag; }
+    | { event: "tap"; kind: ChannelKind; button: BarView["kind"]; count: number; estimated: boolean; }
+    | { event: "result"; kind: ChannelKind; outcome: SummaryOutcome; count: number; covered: number; complete: boolean; };
+
+/**
+ * One summary decision as a decision-log entry (decisionLog.ts track): kind
+ * "summary.<event>" in camel case (the log's kind allows no hyphen), fields
+ * the record's primitives; an "offer" adds its diag's primitives.
+ */
+export function summaryDecisionEntry(rec: SummaryDecision): { kind: string; fields: Record<string, string | number | boolean | null>; } {
+    const fields: Record<string, string | number | boolean | null> = {};
+    const add = (src: Record<string, unknown>) => {
+        for (const [k, v] of Object.entries(src)) {
+            if (k !== "event" && (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean")) fields[k] = v;
+        }
+    };
+    add(rec as unknown as Record<string, unknown>);
+    if (rec.event === "offer") add(rec.diag as unknown as Record<string, unknown>);
+    return { kind: `summary.${rec.event.replace(/-(.)/g, (_, x: string) => x.toUpperCase())}`, fields };
+}
+
+/** Channels whose read point and count are remembered while they are not open (the worst case of rule 1), the least recent dropped first. */
+export const SUMMARY_TRACK_CAP = 2000;
+/** A kept count whose only change is Discord's read point moving on is saved at most this often (each watched message moves it). */
+export const SUMMARY_MISSED_SAVE_MS = 5_000;
+
 /** Where the button is drawn: inside Discord's blue bar, or on ✦ in the message box. */
 export type SummaryPlace = "bluebar" | "chatbutton";
 
@@ -659,6 +936,12 @@ export interface SummaryDeps {
     /** Runs `fn` soon, outside React's render (a redraw asked for while drawing). */
     defer(fn: () => void): void;
     diag?(d: SummaryDiag): void;
+    /** Every offer decision with its reason (SummaryDecision): the seam the reporting pipeline wires. Never message text, names or ids. */
+    decision?(rec: SummaryDecision): void;
+    /** Whether Discord's loaded window for the channel starts at the channel's first message (MessageStore hasMoreBefore false). */
+    loadedFromStart?(channelId: string): boolean;
+    /** Runs `fn` after `ms` (the trailing save of a kept count, rule 7). Absent: every change is saved at once. */
+    later?(fn: () => void, ms: number): unknown;
     /** The Discord account signed in (the done book is kept per account), or null (logged out). */
     account(): string | null | undefined;
     /** The stored done book of `account` (a value, or a promise of one). */
@@ -735,8 +1018,43 @@ interface ChannelState {
 export interface SummaryController {
     /** The reader switched to `channelId`: every channel not on screen any more is left. */
     onChannelSelect(channelId: string): void;
-    /** Read Discord again for `channelId` (a new message, focus back), when it is selected or on screen. Never throws. */
-    refresh(channelId: string): void;
+    /**
+     * Read Discord again for `channelId` (a new message, focus back). In a
+     * chat not open here a forward move of Discord's read point is a read
+     * ("elsewhere", the default: another device, a reconnect) unless the event
+     * is one of Discord's automatic acks ("auto": a voice join, a side panel or
+     * inline view). Never throws.
+     */
+    refresh(channelId: string, how?: "auto" | "elsewhere"): void;
+    /**
+     * Whether a message of `channelId` coming on screen matters now (the
+     * chat is open with missed messages): summaryUi watches messages only
+     * then. Never throws.
+     */
+    watching(channelId: unknown): boolean;
+    /** A message of `channelId` stayed on screen (rule 3: the first missed one, or the read point's message, counts). Never throws. */
+    sighted(channelId: unknown, messageId: unknown): void;
+    /**
+     * The open chat `channelId` is away from its newest message (Discord's
+     * DimensionStore not at the bottom: the reader scrolled up, or a jump to
+     * the first unread). Rule 3 needs it once per visit. Never throws.
+     */
+    leftBottom(channelId: unknown): void;
+    /**
+     * Discord is about to handle an action that may ack `channelId` in its
+     * own store handler (CHANNEL_SELECT, VOICE_CHANNEL_SELECT), heard by a
+     * Flux interceptor BEFORE any store: one look now, so that ack is seen as
+     * a move and its count kept (rule 1's worst case). `selecting`: the
+     * action is the CHANNEL_SELECT that opens it. Never throws.
+     */
+    beforeDiscord(channelId: unknown, selecting?: boolean): void;
+    /**
+     * Messages of `channelId` were deleted (MESSAGE_DELETE, MESSAGE_DELETE_BULK):
+     * each one between the reader's read point and Discord's lowers the kept
+     * count by one (it may have been a watched one: lower, never higher),
+     * then Discord is read again (its count drops by itself). Never throws.
+     */
+    deleted(channelId: unknown, messageIds: unknown): void;
     /** Discord's Mark As Read (a manual ack of everything) in `channelId`: the panel and the summary go. */
     markedRead(channelId: string): void;
     /** The channel is gone (deleted, or no access any more): its state and its mark go. */
@@ -792,6 +1110,32 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
     let ready = false;
     let lastDiag = "";
     let soon = false;
+    /**
+     * Per channel, the missed messages (Missed) with Discord's newest message
+     * at the last look; `restored`: read back from storage, not looked at
+     * since (its first look treats a moved read point as a read); `readNext`:
+     * an explicit read just now (Mark As Read) that Discord's store may not
+     * have taken yet, so the next look's move forward is that read, never an
+     * automatic ack to keep (one look only). Every
+     * channel Subline hears about, the least recent dropped first
+     * (SUMMARY_TRACK_CAP): the memory for an ack before any listener.
+     */
+    const tracks = new Map<string, { m: Missed; top: string | null; restored: boolean; readNext?: boolean; }>();
+    /** Per open chat, this visit: the first missed message seen, Discord's read point at the newest, the chat away from its newest once (all three: read by hand). */
+    const visits = new Map<string, { first: boolean; bottom: boolean; moved: boolean; }>();
+    /** When a kept count was last saved for a moved read point only (SUMMARY_MISSED_SAVE_MS). */
+    let missedSavedAt = 0;
+    /** The generation a trailing save of the kept counts is waiting for (-1: none). */
+    let missedSaveFor = -1;
+    /** Where the count of the chat being opened came from, taken by beforeDiscord before its look (the snapshot record). */
+    let preSelect: { channelId: string; source: "discord" | "memory" | "kept" | "restored"; } | null = null;
+    /** The snapshot record's source for `channelId` now. */
+    const sourceOf = (channelId: string) => {
+        const t = tracks.get(channelId);
+        return t === undefined ? "discord" as const : t.restored ? "restored" as const : t.m.kept > 0 ? "kept" as const : "memory" as const;
+    };
+    /** The last look's step (advance), for the snapshot's decision record. */
+    let lastStep: { channelId: string; step: MissedStep; } | null = null;
 
     const changed = () => { for (const fn of [...subs]) { try { fn(); } catch { /* one listener */ } } };
     /** A redraw asked for while drawing: after the draw, once. */
@@ -804,6 +1148,13 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             soon = false;
         }
     };
+
+    const kindOf = (channelId: string): ChannelKind => { try { return d.kindOf(channelId); } catch { return "other"; } };
+    /** One decision to the pipeline's seam. Never throws. */
+    function decided(rec: SummaryDecision): void {
+        if (!d.decision) return;
+        try { d.decision(rec); } catch (e) { d.log(`the summary decision could not be noted: ${whyOf(e)}`); }
+    }
 
     function stateOf(channelId: string): ChannelState {
         let s = states.get(channelId);
@@ -824,11 +1175,15 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         if (acct !== bookFor) {
             // Another account (not the first look): nothing of the last one stays (its offers, summaries, jobs).
             if (bookFor !== undefined) {
+                // A waiting save of the last account's kept counts is written first (its book is still the one loaded).
+                if (missedSaveFor === generation) { missedSaveFor = -1; saveBook(); }
                 generation++;
                 states.clear();
                 failed.clear();
                 barSent.clear();
                 held.clear();
+                tracks.clear();
+                visits.clear();
             }
             bookFor = acct;
             ready = false;
@@ -845,6 +1200,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             if (failure !== undefined) d.log(`the summary marks could not be read: ${whyOf(failure)}`);
             book = parseDoneBook(raw);
             ready = true;
+            restoreMissed();
             if (current !== null) report(current);
             changedSoon();
         };
@@ -888,10 +1244,175 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         return left > 0 && left <= SUMMARY_LIMIT_MAX_MS;
     };
 
+    /* -------------------------------------------------------- missed -- */
+
+    /** The kept counts read back from storage join the ones looked at meanwhile (rule 7). */
+    function restoreMissed(): void {
+        for (const [ch, m] of book.missed) {
+            const e = tracks.get(ch);
+            if (e === undefined || (e.m.ack === null && e.m.from === null && e.m.kept === 0 && e.m.last === 0)) {
+                // Never looked at, or looked at before Discord's read states were there (no read point, 0): the stored count.
+                tracks.set(ch, { m, top: e?.top ?? null, restored: true });
+            } else if (compareAcks(e.m.ack, m.from) === 0) {
+                // Looked at already (the chat open at start, a message meanwhile), from Discord's read point kept at: the count goes on.
+                const next: Missed = { ack: m.ack, kept: Math.min(m.kept + e.m.kept, SUMMARY_COUNT_MAX), from: e.m.from, last: e.m.last, keptMore: m.keptMore || e.m.keptMore, lastMore: e.m.lastMore };
+                tracks.set(ch, { m: next, top: e.top, restored: false });
+                book.missed.set(ch, { ...next, last: 0, lastMore: false });
+            } else {
+                // Discord's read point moved while Discord was closed (another device read it): Discord's own.
+                book.missed.delete(ch);
+                decided({ event: "reset", kind: kindOf(ch), why: "restored-moved", dropped: m.kept });
+            }
+        }
+        trimTracks();
+    }
+
+    function trimTracks(): void {
+        if (tracks.size <= SUMMARY_TRACK_CAP) return;
+        // The least recent first; one with a kept count only when nothing else is left to drop (the book keeps it across a restart anyway).
+        for (const [ch, e] of tracks) {
+            if (tracks.size <= SUMMARY_TRACK_CAP) return;
+            if (e.m.kept === 0 && ch !== current && !onScreen(ch)) tracks.delete(ch);
+        }
+        for (const ch of tracks.keys()) {
+            if (tracks.size <= SUMMARY_TRACK_CAP) return;
+            if (ch !== current && !onScreen(ch)) tracks.delete(ch);
+        }
+    }
+
+    /** The book's copy of a channel's kept count follows it; saved when it changed (a moved read point alone: at most every SUMMARY_MISSED_SAVE_MS, or `now`). */
+    function persistMissed(channelId: string, m: Missed | null, now = false): void {
+        if (!ready || !validId(bookFor)) return;
+        const old = book.missed.get(channelId);
+        if (m === null || m.kept === 0) {
+            if (old !== undefined) { book.missed.delete(channelId); saveBook(); }
+            return;
+        }
+        const same = old !== undefined && old.ack === m.ack && old.kept === m.kept && old.keptMore === m.keptMore;
+        if (same && old.from === m.from) return;
+        book.missed.delete(channelId);
+        book.missed.set(channelId, { ...m, last: 0, lastMore: false });
+        trimDoneBook(book);
+        const t = d.now();
+        if (same && !now && d.later && t - missedSavedAt < SUMMARY_MISSED_SAVE_MS && t >= missedSavedAt) {
+            // Saved a moment ago: once more when the time is up (Discord may quit before any leave).
+            if (missedSaveFor === generation) return;
+            const gen = missedSaveFor = generation;
+            try {
+                d.later(() => {
+                    if (missedSaveFor !== gen || gen !== generation) return;
+                    missedSaveFor = -1;
+                    missedSavedAt = d.now();
+                    saveBook();
+                }, SUMMARY_MISSED_SAVE_MS - (t - missedSavedAt));
+                return;
+            } catch (e) {
+                missedSaveFor = -1;
+                d.log(`the summary could not wait to save: ${whyOf(e)}`);
+            }
+        }
+        missedSaveFor = -1;
+        missedSavedAt = t;
+        saveBook();
+    }
+
+    /** One look at Discord for `channelId` moves its missed count on (advanceMissed). True when the count the offer sees changed. */
+    function advance(channelId: string, look: ReadLook, kind: LookKind): boolean {
+        const e = tracks.get(channelId);
+        const { next, step } = advanceMissed(e?.m, look, e?.restored ? "restored" : e?.readNext ? "elsewhere" : kind);
+        tracks.delete(channelId);
+        tracks.set(channelId, { m: next, top: look.top, restored: false });
+        trimTracks();
+        lastStep = { channelId, step };
+        if (step === "kept" && e && next.kept > e.m.kept) {
+            decided({ event: "ack-kept", kind: kindOf(channelId), kept: next.kept, added: next.kept - e.m.kept, estimated: next.keptMore });
+        } else if ((step === "moved-back" || step === "read-elsewhere" || step === "restored-moved") && e && e.m.kept > 0) {
+            decided({ event: "reset", kind: kindOf(channelId), why: step, dropped: e.m.kept });
+        }
+        persistMissed(channelId, next);
+        const was = e ? e.m.kept + e.m.last : -1;
+        return was !== next.kept + next.last || e?.m.ack !== next.ack || e?.m.keptMore !== next.keptMore || e?.m.lastMore !== next.lastMore || e?.top !== look.top;
+    }
+
+    /** The missed messages of `channelId` as the unread the offer counts (before any mark), or null. */
+    function effOf(channelId: string): Unread | null {
+        const e = tracks.get(channelId);
+        if (!e) return null;
+        let guild: string | null = null;
+        try { guild = d.guildOf(channelId); } catch { guild = null; }
+        return missedUnread(e.m, e.top, channelId, guild);
+    }
+
+    /** The reader's read point in `channelId` (rule 1), else Discord's now. */
+    const readerAck = (channelId: string): string | null => {
+        const e = tracks.get(channelId);
+        return e ? e.m.ack : liveAck(channelId);
+    };
+
+    /** The missed count starts again from Discord's (an explicit read, a summary seen, a free tap). */
+    function resetTrack(channelId: string, why: SummaryResetWhy): void {
+        const e = tracks.get(channelId);
+        const dropped = e ? e.m.kept + e.m.last : 0;
+        if (e === undefined && why === "marked-read" && !states.has(channelId)) {
+            // Never looked at ("mark server read" lists every channel): nothing to reset, the next look starts fresh.
+            visits.delete(channelId);
+            persistMissed(channelId, null);
+            return;
+        }
+        let look: ReadLook | null = null;
+        try {
+            const rs = d.readState();
+            if (rs) look = readLook(rs, channelId);
+        } catch (err) {
+            d.log(`the unread state could not be read for a reset: ${whyOf(err)}`);
+        }
+        if (look !== null) {
+            tracks.delete(channelId);
+            tracks.set(channelId, { m: missedFrom(look), top: look.top, restored: false, readNext: why === "marked-read" });
+        } else {
+            tracks.delete(channelId);
+        }
+        visits.delete(channelId);
+        persistMissed(channelId, null);
+        if (dropped > 0 || why === "marked-read") decided({ event: "reset", kind: kindOf(channelId), why, dropped });
+    }
+
+    const visitOf = (channelId: string) => {
+        let v = visits.get(channelId);
+        if (!v) visits.set(channelId, v = { first: false, bottom: false, moved: false });
+        return v;
+    };
+
+    /**
+     * Rule 3: the first missed message seen, Discord at the newest, and the
+     * chat away from its newest at least once, this visit: read by hand. True
+     * when it was. The last one: a chat that opens at the bottom with every
+     * missed message in view (compact mode, a tall screen) is not read until
+     * the reader scrolls; one opened at the first unread (Discord's bar
+     * button, a thread) is away from the newest by itself.
+     */
+    function checkRead(channelId: string): boolean {
+        const v = visits.get(channelId);
+        if (!v?.first || !v.bottom || !v.moved) return false;
+        const u = effOf(channelId);
+        if (u === null) return false;
+        resetTrack(channelId, "read-by-hand");
+        return true;
+    }
+
+    /** A channel not open here: its missed count follows Discord (the memory for an ack before any listener). Quiet: never logs per message. */
+    function note(channelId: string, kind: LookKind): void {
+        bookReady();
+        try {
+            const rs = d.readState();
+            if (rs) advance(channelId, readLook(rs, channelId), kind);
+        } catch { /* the open chat's look logs Discord's failures */ }
+    }
+
     /* ------------------------------------------------------- discord -- */
 
-    /** Read Discord for `channelId`. True when it changed. */
-    function observe(channelId: string): boolean {
+    /** Read Discord for `channelId` (open or on screen). `kind`: how a move of its read point came. True when it changed. */
+    function observe(channelId: string, kind: LookKind = "auto"): boolean {
         // An account switch clears the last account's state before Discord is read for the new one.
         bookReady();
         let rs: ReadStateLike | null | undefined;
@@ -907,18 +1428,32 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             return false;
         }
         let live: Unread | null;
+        let look: ReadLook;
         try {
-            live = liveUnread(rs, channelId, d.guildOf(channelId));
+            look = readLook(rs, channelId);
+            live = unreadOfLook(look, channelId, d.guildOf(channelId));
         } catch (e) {
             d.log(`the unread state could not be read: ${whyOf(e)}`);
             failed.set(channelId, { reason: "error", error: errorClass(e) });
             return false;
         }
         const wasFailed = failed.delete(channelId);
+        // The chat is open here: a move of Discord's read point is its automatic ack (rule 2).
+        let moved = advance(channelId, look, kind);
+        if (look.count === 0) {
+            // Discord's read point at the newest (its count 0) while the chat is open: the bottom was reached (rule 3).
+            const v = visitOf(channelId);
+            if (!v.bottom) {
+                v.bottom = true;
+                const u = effOf(channelId);
+                if (u !== null) decided({ event: "bottom-seen", kind: kindOf(channelId), count: u.count });
+            }
+            if (checkRead(channelId)) moved = true;
+        }
         const s = states.get(channelId);
         // Discord read the chat (its bar is gone) with a SEEN summary closed: its "✦ Summary" ends; a later bar never carries it.
         if (live === null && s && endSeen(channelId, s)) return true;
-        if (!wasFailed && sameUnread(s?.live ?? null, live)) return false;
+        if (!wasFailed && sameUnread(s?.live ?? null, live)) return moved;
         // Nothing unread and nothing open: no state. An open panel, a job or a summary keep theirs.
         if (live === null && s && idle(s)) states.delete(channelId);
         else if (live !== null || s) stateOf(channelId).live = live;
@@ -947,13 +1482,15 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         try {
             const rs = d.readState();
             if (!rs) return null;
-            const ack = idOrNull(rs.ackMessageId(channelId));
+            // A fresh look: the count the offer runs on (the reader's read point and the missed count, rule 1), as after the fetch.
+            advance(channelId, readLook(rs, channelId), "auto");
+            const ack = readerAck(channelId);
             if (fetch?.complete && fetch.seen > 0) {
                 if (compareAcks(fetch.from, ack) === 0) return { mark, ack, count: Math.min(fetch.seen, SUMMARY_COUNT_MAX) };
                 const b = fetch.from === null ? null : baseOf(channelId, fetch.from);
                 if (b !== null && compareAcks(b.ack, ack) === 0) return { mark, ack, count: Math.min(b.count + fetch.seen, SUMMARY_COUNT_MAX) };
             }
-            const u = liveUnread(rs, channelId, null);
+            const u = effOf(channelId);
             return u !== null && !u.more ? { mark, ack, count: u.count } : null;
         } catch (e) {
             d.log(`the unread state could not be read for the summary mark: ${whyOf(e)}`);
@@ -989,25 +1526,34 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
     };
 
     /** What is new for the reader in `channelId`: Discord's unread now (`raw`), after their mark (`offer`). */
-    function offerOf(channelId: string): { raw: Unread | null; offer: Unread | null; } {
+    /**
+     * What is new for the reader in `channelId`: Discord's unread now (`raw`,
+     * its bar), the missed messages (`missed`: the reader's read point and the
+     * kept count, rule 1), and those after their mark (`offer`). The mark
+     * logic runs on the missed count exactly as it ran on Discord's: the
+     * bases are taken on it (baseNow), so a summarised message is never in
+     * the offer.
+     */
+    function offerOf(channelId: string): { raw: Unread | null; missed: Unread | null; offer: Unread | null; } {
         const raw = states.get(channelId)?.live ?? null;
+        const missed = tracks.has(channelId) ? effOf(channelId) : raw;
         try {
             const mark = markOf(channelId);
-            if (mark === null) return { raw, offer: raw };
+            if (mark === null) return { raw, missed, offer: missed };
             const loaded = () => d.loadedIds(channelId);
             const base = baseOf(channelId, mark);
             if (base !== null) {
                 const h = held.get(channelId);
-                const { unread, known } = countAfterMark(raw, base, loaded, h && h.mark === mark ? h.value : null);
+                const { unread, known } = countAfterMark(missed, base, loaded, h && h.mark === mark ? h.value : null);
                 if (known !== null) held.set(channelId, { mark, value: known });
-                if (unread !== undefined) return { raw, offer: unread };
+                if (unread !== undefined) return { raw, missed, offer: unread };
             }
             // No base (a mark from before 0.2.17's bases, or Discord unreadable then): the loaded messages after the mark, a lower bound.
-            return { raw, offer: afterMark(raw, mark, loaded) };
+            return { raw, missed, offer: afterMark(missed, mark, loaded) };
         } catch (e) {
             d.log(`the messages after the summary could not be counted: ${whyOf(e)}`);
             failed.set(channelId, { reason: "error", error: errorClass(e) });
-            return { raw, offer: null };
+            return { raw, missed, offer: null };
         }
     }
 
@@ -1032,7 +1578,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         const f = failed.get(channelId);
         if (f) return { kind: null, reason: f.reason, unread: s?.live ?? null };
         if (!bookReady()) return { kind: null, reason: "starting", unread: s?.live ?? null };
-        const { raw, offer } = offerOf(channelId);
+        const { raw, missed, offer } = offerOf(channelId);
         // Counting after the mark failed just now: nothing.
         const g = failed.get(channelId);
         if (g) return { kind: null, reason: g.reason, unread: null };
@@ -1047,8 +1593,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             return { kind: "offer", reason: "shown", unread: offer };
         }
         if (reopen) return { kind: reopen, reason: "reopen", unread: offer };
-        if (raw === null) return { kind: null, reason: "no-unread", unread: null };
-        return { kind: null, reason: raw.count >= SUMMARY_MIN_UNREAD ? "summarized" : "below-30", unread: offer };
+        if (missed === null) return { kind: null, reason: "no-unread", unread: null };
+        return { kind: null, reason: missed.count >= SUMMARY_MIN_UNREAD ? "summarized" : "below-30", unread: offer };
     }
 
     /** The decision as drawn: no button that opens a panel with no place to draw it. */
@@ -1073,7 +1619,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
 
     /** status.json's summary, written only when it changes. Never throws. */
     function report(channelId: string): void {
-        if (!d.diag) return;
+        if (!d.diag && !d.decision) return;
         try {
             const dec = placed(channelId);
             let where: SummaryDiag["placed"] = "none";
@@ -1107,7 +1653,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             const key = JSON.stringify(diag);
             if (key === lastDiag) return;
             lastDiag = key;
-            d.diag(diag);
+            d.diag?.(diag);
+            decided({ event: "offer", diag });
         } catch (e) {
             d.log(`the summary's status could not be noted: ${whyOf(e)}`);
         }
@@ -1119,6 +1666,10 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
     function leave(channelId: string): void {
         const s = states.get(channelId);
         failed.delete(channelId);
+        // A new visit next time (rule 3 is per visit); the kept count stays (rule 6), saved now with its latest read point (rule 7).
+        visits.delete(channelId);
+        const t = tracks.get(channelId);
+        if (t) persistMissed(channelId, t.m, true);
         if (!s) return;
         // A summary paid for and not seen yet is kept (no mark yet: dropped, the same messages would be paid for again).
         // On return, while its messages are still new: open if the reader wanted it open, else "✦ Summary" / the dot.
@@ -1156,9 +1707,9 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         const open = s.openOnReturn;
         s.openOnReturn = false;
         if (r !== null && !r.seen) {
-            // Only while its messages are still new: unread in Discord, and not covered by a summary since.
+            // Only while its messages are still missed (the reader's read point before them, rule 1), and not covered by a summary since.
             const mark = book.marks.get(channelId) ?? null;
-            if (compareAcks(liveAck(channelId), r.mark) < 0 && (mark === null || compareIds(mark, r.mark) < 0)) {
+            if (compareAcks(readerAck(channelId), r.mark) < 0 && (mark === null || compareIds(mark, r.mark) < 0)) {
                 s.panel = open;
                 return;
             }
@@ -1170,15 +1721,36 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         if (!validId(channelId)) return;
         try {
             if (current !== channelId) {
+                // The chat left: its last automatic ack (one at the change emit after the last look) is kept first.
+                if (current !== null && !onScreen(current)) note(current, "auto");
                 current = channelId;
                 for (const id of [...states.keys()]) if (id !== channelId && !onScreen(id)) leave(id);
                 for (const id of [...failed.keys()]) if (id !== channelId && !onScreen(id)) failed.delete(id);
+                for (const id of [...visits.keys()]) if (id !== channelId && !onScreen(id)) visits.delete(id);
                 const s = states.get(channelId);
                 if (s?.away) returnTo(channelId);
                 // State from a stray draw while the reader was not here (and not on screen elsewhere): a fresh visit.
                 else if (s && !onScreen(channelId)) states.delete(channelId);
+                if (!onScreen(channelId)) visits.delete(channelId);
+                // THE SNAPSHOT (rule 1): this listener runs after every store's CHANNEL_SELECT handler and before any later
+                // dispatch, so Discord's read point and count are still the ones from before its automatic ack of the chat.
+                bookReady(); // the stored counts first (an account switch clears the last one before this look)
+                const source = preSelect?.channelId === channelId ? preSelect.source : sourceOf(channelId);
+                preSelect = null;
+                lastStep = null;
+                // Discord's CHANNEL_SELECT handler acks only a forum or media channel or an app channel ("other"): a move
+                // there is its automatic ack, kept (rule 1's worst case). In any other chat the move happened while it was
+                // not open and not heard (a reconnect): another device read it.
+                observe(channelId, kindOf(channelId) === "other" ? "auto" : "elsewhere");
+                const step = lastStep as { channelId: string; step: MissedStep; } | null;
+                const u = effOf(channelId);
+                decided({
+                    event: "snapshot", kind: kindOf(channelId), count: u?.count ?? 0, estimated: u?.more ?? false, source,
+                    ackedBefore: step !== null && step.channelId === channelId && step.step === "kept"
+                });
+            } else {
+                observe(channelId);
             }
-            observe(channelId);
             report(channelId);
         } catch (e) {
             d.log(`the summary could not follow the channel switch: ${whyOf(e)}`);
@@ -1186,15 +1758,28 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         changed();
     }
 
-    function refresh(channelId: string): void {
-        if (!validId(channelId) || (channelId !== current && !onScreen(channelId))) return;
+    function refresh(channelId: string, how?: "auto" | "elsewhere"): void {
+        if (!validId(channelId)) return;
+        if (channelId !== current && !onScreen(channelId)) {
+            // Not open here: only its missed count follows Discord (the memory of rule 1's worst case). A move is a read
+            // unless the event is Discord's automatic ack (a chat not open here has no other: a reconnect is not heard).
+            note(channelId, how === "auto" ? "auto" : "elsewhere");
+            return;
+        }
         const moved = observe(channelId);
         report(channelId);
         if (moved) changed();
     }
 
     function markedRead(channelId: string): void {
-        if (!states.has(channelId)) return;
+        if (!validId(channelId)) return;
+        // Explicit: the reader read everything (Mark As Read, "mark server read"): the missed messages go.
+        const had = (effOf(channelId)?.count ?? 0) > 0;
+        resetTrack(channelId, "marked-read");
+        if (!states.has(channelId)) {
+            if (had) { report(channelId); changed(); }
+            return;
+        }
         // Everything is read: the summary and a job on its way go.
         // Discord is read again at the next draw (after its store took the ack).
         states.delete(channelId);
@@ -1208,8 +1793,11 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         failed.delete(channelId);
         barSent.delete(channelId);
         held.delete(channelId);
+        tracks.delete(channelId);
+        visits.delete(channelId);
         book.bases.delete(channelId);
-        if (book.marks.delete(channelId)) saveBook();
+        const hadMissed = book.missed.delete(channelId);
+        if (book.marks.delete(channelId) || hadMissed) saveBook();
         changed();
     }
 
@@ -1300,6 +1888,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
                 r.seen = true;
                 // All of them, also when the model read only the latest (the panel says so): never the same summary twice.
                 setMark(channelId, r.mark, r.base);
+                // Rule 4: they are done; the missed count starts again from Discord's (the mark keeps them out of any offer).
+                resetTrack(channelId, "summary-seen");
                 changedSoon();
             }
             return v;
@@ -1343,6 +1933,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             observe(channelId);
             const s = states.get(channelId);
             const dec = placed(channelId);
+            if (dec.kind !== null) decided({ event: "tap", kind: kindOf(channelId), button: dec.kind, count: dec.unread?.count ?? 0, estimated: dec.unread?.more ?? false });
             if (dec.kind === "busy" && s?.job) {
                 // The panel of a job on its way opens and closes.
                 s.panel = !s.panel;
@@ -1354,6 +1945,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
                 // One tap lets these messages go: no offer again until 30 newer ones.
                 const upTo = newestOf(channelId, dec.unread);
                 setMark(channelId, upTo, baseNow(channelId, upTo));
+                resetTrack(channelId, "free-tap");
                 report(channelId);
                 changed();
                 d.openPlan();
@@ -1376,7 +1968,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             if (!s || s.job || !s.error?.retry || d.off() || !bookReady()) return;
             if (!d.paid()) { close(channelId); d.openPlan(); return; }
             const { offer } = offerOf(channelId);
-            const unread = offer !== null && offer.count >= SUMMARY_MIN_UNREAD ? offer : afterMark(s.error.unread, markOf(channelId), () => d.loadedIds(channelId), s.live);
+            const unread = offer !== null && offer.count >= SUMMARY_MIN_UNREAD ? offer : afterMark(s.error.unread, markOf(channelId), () => d.loadedIds(channelId), tracks.has(channelId) ? effOf(channelId) : s.live);
             if (unread === null) { close(channelId); return; }
             await start(channelId, unread);
         } catch (e) {
@@ -1411,6 +2003,9 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             s.panel = show;
             if (hide) s.hidden = true;
         });
+        /** How it ended, for the pipeline (SummaryDecision result). */
+        const ended = (outcome: SummaryOutcome, count = 0, covered = 0, complete = false) =>
+            decided({ event: "result", kind: kindOf(channelId), outcome, count, covered, complete });
         let messages: RawMessage[];
         const fetched = { complete: false };
         try {
@@ -1418,13 +2013,14 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             messages = await collectUnread(before => d.fetchPage(channelId, before), unread.ackId, max, fetched);
         } catch (e) {
             d.log(`the channel's messages could not be read for the summary: ${whyOf(e)}`);
+            ended("fetch-failed");
             fail(SUMMARY_COPY.failed, true);
             return;
         }
         if (!alive()) return;
         const newest = messages.at(-1)?.id ?? null;
         // Nothing there any more (deleted): no offer this visit.
-        if (newest === null) { fail(SUMMARY_COPY.nothing, false, true); return; }
+        if (newest === null) { ended("nothing", 0, 0, fetched.complete); fail(SUMMARY_COPY.nothing, false, true); return; }
         // The messages from Discord's read point to the mark: what comes later counts toward the next summary.
         const base = baseNow(channelId, newest, { from: unread.ackId, seen: messages.length, complete: fetched.complete });
         let body: ReturnType<typeof summaryBody>;
@@ -1434,12 +2030,15 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             body = summaryBody(messages, d.lang(), d.nameOf ? m => d.nameOf!(m, unread.guildId) : undefined, markup);
         } catch (e) {
             d.log(`the summary request could not be built: ${whyOf(e)}`);
+            ended("build-failed", 0, messages.length, fetched.complete);
             fail(SUMMARY_COPY.failed, true);
             return;
         }
         if (body === null) {
             // Nothing in them a person wrote: these messages are done.
             setMark(channelId, newest, base);
+            resetTrack(channelId, "nothing-to-summarize");
+            ended("nothing", 0, messages.length, fetched.complete);
             fail(SUMMARY_COPY.nothing, false);
             return;
         }
@@ -1448,6 +2047,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             res = await d.send(body.json);
         } catch (e) {
             d.log(`the summary failed: ${whyOf(e)}`);
+            ended("send-failed", body.count, messages.length, fetched.complete);
             fail(SUMMARY_COPY.failed, true);
             return;
         }
@@ -1462,6 +2062,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             // What the model read: the relay says (the newest of those sent); an older relay: all sent.
             const read = Math.min(body.count, res.covered ?? body.count);
             if (read < body.total) d.log(`the summary covers the latest ${read} of ${body.total} messages; the earlier ones are left out`);
+            ended("summary", body.count, messages.length, fetched.complete);
             const result: Result = {
                 summary: res.summary, count: body.count, covered: messages.length, total: Math.max(unread.count, messages.length),
                 persons: body.total, read, complete: fetched.complete,
@@ -1481,6 +2082,8 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
             return;
         }
         d.log(`the summary was refused: ${res.error}${res.status ? ` (HTTP ${res.status})` : ""}`);
+        const known = ["off", "ai_required", "not_linked", "summary_limit"] as const;
+        ended((known as readonly string[]).includes(res.error) ? res.error as SummaryOutcome : "refused", body.count, messages.length, fetched.complete);
         if (res.error === "off") {
             finish(() => { s.hidden = true; s.panel = false; s.error = null; });
             return;
@@ -1488,6 +2091,7 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         if (res.error === "ai_required" || res.error === "not_linked") {
             // As a free tap: these messages are let go, and the plan panel opens (only where the reader is).
             setMark(channelId, newest, base);
+            resetTrack(channelId, "plan-required");
             const here = !s.away;
             finish(() => { s.panel = false; s.error = null; });
             if (here) d.openPlan();
@@ -1509,9 +2113,94 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         fail(SUMMARY_COPY.failed, true);
     }
 
+    /* ---------------------------------------------------- read by hand -- */
+
+    function watching(channelId: unknown): boolean {
+        try {
+            if (!validId(channelId) || (channelId !== current && !onScreen(channelId)) || d.off()) return false;
+            return (effOf(channelId)?.count ?? 0) > 0;
+        } catch {
+            return false;
+        }
+    }
+
+    function sighted(channelId: unknown, messageId: unknown): void {
+        try {
+            if (!validId(channelId) || !validId(messageId) || !watching(channelId)) return;
+            const e = tracks.get(channelId);
+            const v = visitOf(channelId);
+            if (!e || v.first) return;
+            let atStart = false;
+            try { atStart = d.loadedFromStart?.(channelId) === true; } catch { atStart = false; }
+            let loaded: string[] = [];
+            try { loaded = d.loadedIds(channelId); } catch { loaded = []; }
+            // The first missed message the offer counts: after the reader's read point, and after their mark (summarised ones are done).
+            if (!reachesFirstMissed(laterMark(e.m.ack, markOf(channelId)), messageId, loaded, atStart)) return;
+            v.first = true;
+            decided({ event: "first-seen", kind: kindOf(channelId), count: effOf(channelId)?.count ?? 0 });
+            if (checkRead(channelId)) {
+                report(channelId);
+                changed();
+            }
+        } catch (e) {
+            d.log(`the summary could not note a message on screen: ${whyOf(e)}`);
+        }
+    }
+
+    function leftBottom(channelId: unknown): void {
+        try {
+            if (!validId(channelId) || (channelId !== current && !onScreen(channelId))) return;
+            const v = visitOf(channelId);
+            if (v.moved) return;
+            v.moved = true;
+            if (checkRead(channelId)) {
+                report(channelId);
+                changed();
+            }
+        } catch (e) {
+            d.log(`the summary could not note a scroll: ${whyOf(e)}`);
+        }
+    }
+
+    function beforeDiscord(channelId: unknown, selecting = false): void {
+        try {
+            if (!validId(channelId)) return;
+            bookReady();
+            // The snapshot record says where the count came from as it was before this look.
+            preSelect = selecting ? { channelId, source: sourceOf(channelId) } : null;
+            // Not open here: a move found now came before Discord's handler, unheard (another device). Open: its automatic ack.
+            note(channelId, channelId === current || onScreen(channelId) ? "auto" : "elsewhere");
+        } catch { /* never in Discord's way */ }
+    }
+
+    function deleted(channelId: unknown, messageIds: unknown): void {
+        try {
+            if (!validId(channelId)) return;
+            const e = tracks.get(channelId);
+            if (e && e.m.kept > 0 && Array.isArray(messageIds)) {
+                let gone = 0;
+                for (const id of messageIds) {
+                    if (validId(id) && compareAcks(id, e.m.ack) > 0 && compareAcks(id, e.m.from) <= 0) gone++;
+                }
+                if (gone > 0) {
+                    e.m = { ...e.m, kept: Math.max(0, e.m.kept - gone) };
+                    persistMissed(channelId, e.m);
+                }
+            }
+        } catch (err) {
+            d.log(`the summary could not note deleted messages: ${whyOf(err)}`);
+        }
+        refresh(channelId as string);
+    }
+
     return {
         onChannelSelect,
         refresh,
+        watching,
+        sighted,
+        leftBottom,
+        beforeDiscord,
+        deleted,
         markedRead,
         forget,
         view,
@@ -1524,11 +2213,18 @@ export function createSummaryController(d: SummaryDeps): SummaryController {
         retry,
         subscribe(fn) { subs.add(fn); return () => { subs.delete(fn); }; },
         reset() {
+            if (missedSaveFor === generation) { missedSaveFor = -1; saveBook(); }
             generation++;
             states.clear();
             failed.clear();
             barSent.clear();
             held.clear();
+            tracks.clear();
+            visits.clear();
+            lastStep = null;
+            preSelect = null;
+            missedSavedAt = 0;
+            missedSaveFor = -1;
             for (const m of Object.values(mounted)) m.clear();
             current = null;
             book = emptyDoneBook();

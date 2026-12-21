@@ -1,5 +1,6 @@
 import type { AppSignals } from "./appSignals";
 import type { FeedbackPostResult, RelayChannelsResult, RelayPrefsResult, RelaySummaryResult, StatusOptions } from "./engines/relay";
+import type { CauseSources } from "./causeSources";
 import type { AskResult } from "./helperKick";
 import type {
     NativeResponse, RelayCheckoutResponse, RelayLinkPollResponse, RelayMoveStartResponse, RelayRedeemResponse, RelayStatusResponse
@@ -39,6 +40,7 @@ import type { EngineId } from "./types";
  *   relayPrefs(credential, install, json?)                            -> RelayPrefsResult (GET without json, POST with it)
  *   relayEvent(credential, install, name)                             -> boolean (a funnel step; false when not sent)
  *   relaySwitch(app)                                                  -> true | false | null (the version switch; null when unknown)
+ *   relayCause(install, json)                                         -> "ok" | "rejected" | "later" (the cause report; optional: "later" without it)
  *
  * Each returns a Promise and should never reject (a failure is `{ ok: false }`
  * or `false`, as on the desktop). Every request to the relay carries the
@@ -74,6 +76,8 @@ export interface SublineTransport {
     relayPrefs(credential: string, install: string, json?: string): Promise<RelayPrefsResult>;
     relayEvent(credential: string, install: string, name: string): Promise<boolean>;
     relaySummary(credential: string, install: string, json: string): Promise<RelaySummaryResult>;
+    /** The cause report (causeReport.ts): "ok", "rejected" (400) or "later". */
+    relayCause(install: string, json: string): Promise<"ok" | "rejected" | "later">;
 }
 
 /** What only the desktop helpers can do (files beside the installed app). */
@@ -85,6 +89,8 @@ export interface DesktopOnly {
     readStagedVersion(): Promise<string | null>;
     readAppSignals(): Promise<AppSignals>;
     askHelperForUpdate(buildId: string, pluginVersion: string): Promise<AskResult>;
+    /** The local cause records (causeSources.ts); null in a browser or an older main process. */
+    readCauseSources(): Promise<CauseSources | null>;
     copyImagePng(dataUrl: string): Promise<boolean>;
 }
 
@@ -184,6 +190,11 @@ export const transport: SublineTransport & DesktopOnly = {
         const fn = pick("relaySwitch");
         return fn === null ? null : await fn(...args);
     },
+    relayCause: async (...args) => {
+        // An older main process or a web transport without it: the decisions stay for later.
+        const fn = pick("relayCause");
+        return fn === null ? "later" : await fn(...args);
+    },
     relayPatchHealth: async (...args) => {
         const fn = pick("relayPatchHealth");
         return fn === null ? false : await fn(...args);
@@ -222,5 +233,6 @@ export const transport: SublineTransport & DesktopOnly = {
     readStagedVersion: (...args) => desktopCall("readStagedVersion", args, null),
     readAppSignals: (...args) => desktopCall("readAppSignals", args, NO_APP_SIGNALS),
     askHelperForUpdate: (...args) => desktopCall("askHelperForUpdate", args, "no-helper"),
+    readCauseSources: (...args) => desktopCall("readCauseSources", args, null),
     copyImagePng: (...args) => desktopCall("copyImagePng", args, false)
 };

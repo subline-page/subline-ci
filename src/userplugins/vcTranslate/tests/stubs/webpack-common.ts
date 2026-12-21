@@ -285,8 +285,19 @@ export const SelectedChannelStore = {
 type Handler = (payload: any) => void;
 
 const handlers = new Map<string, Set<Handler>>();
+/** Discord's interceptors (run before every store handler; true cancels the action). */
+const interceptors: Array<(action: any) => unknown> = [];
+/** Test-side: a store handler of Discord's, run after the interceptors and before the subscribers (e.g. ReadStateStore acking). */
+let storeHandler: ((event: string, payload: any) => void) | null = null;
+export function __stubStoreHandler(fn: ((event: string, payload: any) => void) | null): void {
+    storeHandler = fn;
+}
 
 export const FluxDispatcher = {
+    _interceptors: interceptors,
+    addInterceptor(fn: (action: any) => unknown): void {
+        interceptors.push(fn);
+    },
     subscribe(event: string, fn: Handler): void {
         let s = handlers.get(event);
         if (!s) handlers.set(event, s = new Set());
@@ -297,6 +308,8 @@ export const FluxDispatcher = {
     },
     /** Test-side only: Discord's real dispatcher does far more than this. */
     dispatch(event: string, payload: unknown): void {
+        for (const fn of interceptors) if (fn({ ...(payload as object), type: event })) return;
+        storeHandler?.(event, payload);
         for (const fn of [...(handlers.get(event) ?? [])]) fn(payload);
     },
     /** True when the plugin is currently subscribed to `event`. */
@@ -413,6 +426,8 @@ export function __resetWebpackCommon(): void {
     restHandler = defaultRest;
     stubMessages.clear();
     handlers.clear();
+    interceptors.length = 0;
+    storeHandler = null;
     LocaleStore.locale = "en-US";
     stubCurrentUser = { id: "me", username: "me" };
     componentDispatches.length = 0;

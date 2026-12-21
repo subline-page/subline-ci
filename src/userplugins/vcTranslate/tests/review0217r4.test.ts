@@ -298,12 +298,15 @@ describe("ROUND 4: deleted messages and account switches, worst cases", () => {
         expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
     });
 
-    it("E3 after a mark, 35 come unread and Discord then reads them: the offer goes with Discord's bar (2026-12-19)", async () => {
+    it("E3 after a mark, 35 come unread and Discord then acks them: still 35 (2026-12-21: its automatic ack reads nothing); read by hand: gone", async () => {
         const { d, c } = await seen();
         d.ackAll(); c.refresh(CH);
         d.arrive(35); c.refresh(CH);
         expect(badge(c)).toBe("35");
         d.ackAll(); c.refresh(CH);
+        expect(badge(c)).toBe("35");
+        c.leftBottom(CH);
+        for (const m of [...d.loadedNow()].reverse()) c.sighted(CH, m); // scrolled up through the window
         expect([c.view(CH, "bluebar"), c.view(CH, "chatbutton")]).toEqual([null, null]);
     });
 
@@ -393,8 +396,9 @@ describe("ROUND 5: partial reads, reconnects, deletes", () => {
     it("G4 all 35 of the read part deleted, 5 unread left: no offer, a press is never possible", () => {
         const { d, dp, c } = setup({ total: 80, ackN: 39, window: 200 });
         d.state.ackN = 74; d.state.count = undefined; c.refresh(CH);
-        // The fake counts by position: Discord still has the 5 after its read point unread.
-        d.all.splice(40, 35); d.state.count = 5; c.refresh(CH);
+        // The fake counts by position: Discord still has the 5 after its read point unread. The plugin hears MESSAGE_DELETE_BULK:
+        // the 35 deleted were all kept (between the reader's read point and Discord's), so the kept count drops with them.
+        const gone = d.all.splice(40, 35).map(m => m.id); d.state.count = 5; c.deleted(CH, gone);
         expect(c.view(CH, "chatbutton")).toBeNull();
         expect(dp.send).not.toHaveBeenCalled();
     });
