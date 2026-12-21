@@ -59,6 +59,33 @@
  *                startedAt, threw, and the window never had Subline,
  *              - Discord is still running at the end (it started and stayed).
  *
+ * --case (each host check runs every case, each on its own runner):
+ *   cold     the steps above: the update is found at a cold start, by the splash.
+ *   running  Discord is RUNNING on the old host with Subline when Discord
+ *            publishes the new host (the field miss of 1.0.9275, 2026-12-21):
+ *            Discord's own update endpoint setting (NEW_UPDATE_ENDPOINT, read
+ *            by app_bootstrap) points at a local endpoint that says "the old
+ *            host is the newest" (scripts/discordUpdateEndpoint.mjs), so the old
+ *            Discord starts and stays; Subline must run in it. Then the endpoint
+ *            passes Discord's real answers through, and the running Discord is
+ *            asked, over the DevTools port, exactly what its web client asks
+ *            (scripts/discordCdp.mjs): CHECK_FOR_UPDATES (the native updater
+ *            installs the new host in the background and emits "host-updated"),
+ *            then QUIT_AND_INSTALL ("restart to update": Discord's own
+ *            quitAndInstallUpdates relaunches into the new host and quits).
+ *   tray     as running, but after the background update Discord keeps running
+ *            (--tray-wait-s, default 330 s, so every periodic hook of Subline
+ *            and the helper had its turn), then quits as the tray's Quit does
+ *            (app.quit(): DevTools Browser.close, else the window's close with
+ *            MINIMIZE_TO_TRAY off; macOS: the app's Quit), and the user starts
+ *            Discord again the way their shortcut does.
+ *   killed   as tray, but Discord is killed right after the background update
+ *            (a shutdown or a crash: no before-quit, no will-quit), then started
+ *            the way the user's shortcut does.
+ *   In every case the real product is installed as a user has it, the helper
+ *   (scheduled task / LaunchAgent) included, and the same PASS rule as above
+ *   judges the FIRST start of the new host.
+ *
  *   macOS (0.2.15) also: Subline never writes under any .app. Every Discord
  *   .app on the machine (the launcher, every app-<v>/Discord.app) must pass
  *   `codesign --verify --deep --strict` after Subline is installed and after
@@ -80,6 +107,9 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { cdpBrowserClose, cdpEvaluate, cdpTargets, pickMainWindow } from "./discordCdp.mjs";
+import { startEndpoint } from "./discordUpdateEndpoint.mjs";
+import { CASES, caseResult, guardResult, splitWinArgs } from "./firstStartCases.mjs";
 import { launchProof, RENDERER_WINDOW_MS } from "./firstStartProof.mjs";
 
 const argv = process.argv.slice(2);
@@ -93,6 +123,10 @@ const MAC = process.platform === "darwin";
 const WIN = process.platform === "win32";
 if (!MAC && !WIN) throw new Error("macOS or Windows only");
 
+const CASE = opt("case", "cold");
+if (!CASES.includes(CASE)) throw new Error(`--case must be one of ${CASES.join(", ")} (got ${CASE})`);
+/** The DevTools port of the old Discord in the background cases (127.0.0.1 only). */
+const CDP_PORT = 9339;
 const CHANNEL = opt("channel", "stable");
 const CHANNELS = {
     stable: { mac: "Discord", dir: "discord", win: "Discord", file: "Discord" },
@@ -305,18 +339,18 @@ function hostVersionOfExe(exe) {
 function beacon() {
     try {
         const b = JSON.parse(readFileSync(BEACON, "utf8"));
-        return { startedAt: b.startedAt ?? null, rendererAt: b.rendererAt ?? null, loadedAt: b.loadedAt ?? null, previous: b.previous ?? null };
+        return { startedAt: b.startedAt ?? null, rendererAt: b.rendererAt ?? null, pid: b.pid ?? null, exe: b.exe ?? null, loadedAt: b.loadedAt ?? null, previous: b.previous ?? null };
     } catch {
         return null;
     }
 }
 
 /** Poll until launchProof says renderer, or the window for it has passed. */
-async function awaitRenderer(startMs) {
-    let proof = launchProof(beacon(), startMs);
+async function awaitRenderer(startMs, pid = null) {
+    let proof = launchProof(beacon(), startMs, pid);
     while (!proof.renderer && Date.now() <= startMs + RENDERER_WINDOW_MS + 5_000) {
         await sleep(1_000);
-        proof = launchProof(beacon(), startMs);
+        proof = launchProof(beacon(), startMs, pid);
     }
     return proof;
 }
@@ -341,12 +375,36 @@ function poll() {
     return { mains, beacon: b };
 }
 
+/**
+ * Windows: what the user's own shortcut starts (Start menu, then Desktop).
+ * Discord 1.0.9275 repoints these from Update.exe --processStart to its root
+ * launcher (%LOCALAPPDATA%\Discord\Discord.exe, a copy of updater_launcher.exe;
+ * app_bootstrap repointSquirrelShortcutsToLauncher), so a user's next start goes
+ * through whatever the installed Discord set up, never a path this check picks.
+ */
+function userShortcut() {
+    const name = CHANNEL === "stable" ? "Discord" : `Discord ${CHANNEL === "ptb" ? "PTB" : "Canary"}`;
+    const ps = `$s = New-Object -ComObject WScript.Shell; foreach ($p in @("$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Discord Inc\\${name}.lnk", "$env:USERPROFILE\\Desktop\\${name}.lnk")) { if (Test-Path -LiteralPath $p) { $l = $s.CreateShortcut($p); Write-Output ($p + '|' + $l.TargetPath + '|' + $l.Arguments); break } }`;
+    const text = (spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 20_000 }).stdout ?? "").trim();
+    if (!text) return null;
+    const [path, target, args] = text.split(/\r?\n/)[0].split("|");
+    return target ? { path, target, args: splitWinArgs(args ?? "") } : null;
+}
+
+/** Start Discord the way the user does: macOS the app in /Applications; Windows the user's shortcut, else Update.exe --processStart. */
 function startDiscord(label) {
     if (MAC) {
         const r = spawnSync("open", ["-a", LAUNCHER], { encoding: "utf8", timeout: 30_000 });
         log(`OPEN ${LAUNCHER} (${label}): exit ${r.status} ${(r.stderr ?? "").trim().slice(0, 200)}`);
         return;
     }
+    const sc = userShortcut();
+    if (sc && existsSync(sc.target)) {
+        spawn(sc.target, sc.args, { detached: true, stdio: "ignore" }).unref();
+        log(`START ${sc.target} ${sc.args.join(" ")} (${label}; the user's shortcut ${sc.path})`);
+        return;
+    }
+    if (sc) log(`START: the shortcut ${sc.path} names ${sc.target}, which is not there`);
     const update = join(HOST_ROOT, "Update.exe");
     if (existsSync(update)) {
         spawn(update, ["--processStart", WIN_EXE], { detached: true, stdio: "ignore" }).unref();
@@ -399,10 +457,18 @@ async function pinOld(old) {
     const hostVersion = verParts(old);
     const fullUrl = `${CDN}/${PLATFORM}/${ARCH}/${old}/full.distro`;
     const names = Object.keys(latest.modules);
-    const [full, ...mods] = await Promise.all([measure(fullUrl), ...names.map(name => {
-        const mv = latest.modules[name].full.module_version;
-        return measure(`${CDN}/${PLATFORM}/${ARCH}/${old}/${name}/${mv}/full.distro`).then(r => ({ name, mv, r }));
-    })]);
+    // A module's version can be newer on the newest host than on the old one
+    // (Canary 1.0.1441 has discord_utils 5 and discord_voice 2; 1.0.1440 has
+    // only 1 of each on the CDN): the old host's own is the newest that exists.
+    const moduleOf = async name => {
+        let r = null;
+        for (let mv = latest.modules[name].full.module_version; mv >= 1; mv--) {
+            r = await measure(`${CDN}/${PLATFORM}/${ARCH}/${old}/${name}/${mv}/full.distro`);
+            if (r.ok) return { name, mv, r };
+        }
+        return { name, mv: latest.modules[name].full.module_version, r };
+    };
+    const [full, ...mods] = await Promise.all([measure(fullUrl), ...names.map(moduleOf)]);
     if (!full.ok) throw new Error(`The old host package is not on Discord's CDN: ${fullUrl} -> ${full.status}`);
     const modules = {};
     const dropped = [];
@@ -438,26 +504,38 @@ async function pinOld(old) {
 async function resolveOld(value) {
     if (value !== "auto") return value;
     const latest = await (await fetch(LATEST_URL)).json();
-    const from = (latest.deltas ?? []).map(d => d.host_version.join(".")).sort(cmp).pop();
-    if (!from) throw new Error(`--old auto: Discord's ${CHANNEL} manifest has no delta, so no previous host is named`);
+    let from = (latest.deltas ?? []).map(d => d.host_version.join(".")).sort(cmp).pop();
+    if (!from) {
+        // A manifest with no delta still has older hosts on Discord's CDN: the
+        // newest older host package that exists (never a skip: the watch passes
+        // "auto" for such a host).
+        const parts = latest.full.host_version;
+        for (let step = 1; step <= 10 && parts[parts.length - 1] - step >= 0 && !from; step++) {
+            const v = [...parts.slice(0, -1), parts[parts.length - 1] - step].join(".");
+            if ((await fetch(`${CDN}/${PLATFORM}/${ARCH}/${v}/full.distro`, { method: "HEAD" })).ok) from = v;
+        }
+        if (!from) throw new Error(`--old auto: Discord's ${CHANNEL} manifest has no delta and no older host package is on the CDN within 10 versions`);
+        log(`OLD auto: no delta in the manifest; the newest older host package on the CDN is ${from}`);
+    }
     log(`OLD auto: ${CHANNEL} latest ${latest.full.host_version.join(".")}, previous ${from}`);
     return from;
 }
 
 /** --base auto (macOS): the newest DMG OLDER than old, at most 6 steps back. */
 async function resolveBase(value, old) {
-    if (!MAC || value === "none" || value === undefined) return old;
+    if (value === "none" || value === undefined) return old;
     if (value !== "auto") return value;
+    const kind = MAC ? "DMG" : "Setup.exe";
     const parts = verParts(old);
     for (let step = 1; step <= 6 && parts[parts.length - 1] - step >= 0; step++) {
         const v = [...parts.slice(0, -1), parts[parts.length - 1] - step].join(".");
-        const res = await fetch(`${CDN}/osx/universal/${v}/${CH.file}.dmg`, { method: "HEAD" });
+        const res = await fetch(MAC ? `${CDN}/osx/universal/${v}/${CH.file}.dmg` : `${CDN}/win/x64/${v}/${CH.file}Setup.exe`, { method: "HEAD" });
         if (res.ok) {
-            log(`BASE auto: ${v} (a DMG older than ${old})`);
+            log(`BASE auto: ${v} (a ${kind} older than ${old})`);
             return v;
         }
     }
-    log(`BASE auto: no DMG older than ${old} within 6 versions; installing ${old} itself`);
+    log(`BASE auto: no ${kind} older than ${old} within 6 versions; installing ${old} itself`);
     return old;
 }
 
@@ -509,9 +587,9 @@ async function installOld(old, waitS, base = old) {
         startDiscord("first start, pinned");
     } else {
         const setup = join(out, "..", `${CH.file}Setup.exe`);
-        execFileSync("curl.exe", ["-fsSL", "--retry", "3", "-o", setup, `${CDN}/win/x64/${old}/${CH.file}Setup.exe`]);
+        execFileSync("curl.exe", ["-fsSL", "--retry", "3", "-o", setup, `${CDN}/win/x64/${base}/${CH.file}Setup.exe`]);
         spawn(setup, ["--silent"], { detached: true, stdio: "ignore" }).unref();
-        log(`OLD setup ${old} started (--silent)`);
+        log(`OLD setup ${base} started (--silent)${base === old ? "" : `; Discord's updater takes it to the pinned ${old}`}`);
     }
     const t0 = Date.now();
     let started = false;
@@ -530,7 +608,8 @@ async function installOld(old, waitS, base = old) {
         // app until that quits), so the running path does not tell; the quit
         // below makes /Applications the launcher (host watch run 47299978543
         // waited 300 s for a main in app-<old> that never came).
-        const onOld = base === old
+        // Windows keeps the old app folder after an update: on <old> = a main runs from app-<old>.
+        const onOld = base === old || WIN
             ? mains.some(m => hostVersionOfExe(m.exe) === old || (MAC && m.exe.startsWith("/Applications/")))
             : mains.length > 0 && hostDirs().includes(`app-${old}`) && !hostDirs().includes(`app-${base}`);
         if (done && onOld && el > 30) {
@@ -584,9 +663,14 @@ async function installSubline(modSrc, old) {
     return install;
 }
 
-async function update(old, waitS) {
+/**
+ * Watch for the first main process of a NEWER host, from `begin()` on (the
+ * cold case: Discord's cold start; the background cases: the restart, quit or
+ * kill and the user's next start). Processes only: it decides nothing.
+ */
+async function update(old, waitS, begin = () => startDiscord("cold start (the update)")) {
     const verdict = { updateStartedAt: iso(), newHosts: [], firstNew: null, launchesNew: 0, hostDirSeenAt: null };
-    startDiscord("cold start (the update)");
+    await begin();
     const t0 = Date.now();
     const seenNew = new Map();
     let firstSeenState = null;
@@ -637,7 +721,7 @@ async function launcherRestart(old) {
         if (m) {
             seen = m;
             // Subline in the main process AND in its window (launchProof).
-            const proof = launchProof(p.beacon, m.start);
+            const proof = launchProof(p.beacon, m.start, m.pid);
             if (proof.main && proof.renderer) {
                 await sleep(10_000);
                 const up = poll().mains.some(x => x.pid === m.pid);
@@ -648,7 +732,7 @@ async function launcherRestart(old) {
         }
         await sleep(1_000);
     }
-    const last = seen ? launchProof(poll().beacon, seen.start) : null;
+    const last = seen ? launchProof(poll().beacon, seen.start, seen.pid) : null;
     log(`LAUNCHER RESTART: no Subline in a new main's window (main seen: ${seen?.pid ?? "none"}; main-process start ${last?.startedAt ?? "-"}; window ${last?.rendererAt ?? "-"})`);
     return { ok: false, pid: seen?.pid ?? null, start: seen ? new Date(seen.start).toISOString() : null, beacon: poll().beacon?.startedAt ?? null, mainOnly: Boolean(last?.main && !last.renderer) };
 }
@@ -785,7 +869,7 @@ async function startAndSee(label) {
         const p = poll();
         const m = p.mains.find(x => x.start >= before - 2_000);
         // Subline in the main process AND in its window (launchProof).
-        const proof = m ? launchProof(p.beacon, m.start) : null;
+        const proof = m ? launchProof(p.beacon, m.start, m.pid) : null;
         if (m && proof.main && proof.renderer) {
             await sleep(10_000);
             const up = poll().mains.some(x => x.pid === m.pid);
@@ -815,8 +899,12 @@ async function guardChecks(latest, older) {
         const run = await guardRun("wiped", installs, true);
         const after = [];
         for (const i of installs) after.push(await inspectKind(i));
-        const seen = after.includes("patched-by-us") ? await startAndSee("guard: start after the repair") : { ok: false };
-        out.wiped = { before, after, registered: run.registered, runs: run.runs.map(r => ({ at: r.at, by: r.startedBy, repatched: r.repatched.length, uninstalled: r.uninstalled, state: r.guard?.state ?? null, error: r.error ? r.error.slice(0, 200) : null })), start: seen, ok: run.registered && run.runs.some(r => r.repatched.length > 0 && !r.uninstalled) && before.every(k => k !== "patched-by-us") && after.includes("patched-by-us") && seen.ok };
+        // The verdict is the real start (owner rule: no static verdict). The
+        // install kinds and the helper's counts are diagnostics. A wipe that did
+        // not happen (still ours before the helper ran) makes the check not run.
+        const seen = await startAndSee("guard: start after the repair");
+        const valid = before.every(k => k !== "patched-by-us");
+        out.wiped = { before, after, registered: run.registered, runs: run.runs.map(r => ({ at: r.at, by: r.startedBy, repatched: r.repatched.length, uninstalled: r.uninstalled, state: r.guard?.state ?? null, error: r.error ? r.error.slice(0, 200) : null })), start: seen, valid, ok: valid && seen.ok };
     } catch (e) {
         out.wiped = { ok: false, error: String(e?.message ?? e).slice(0, 300) };
     }
@@ -852,13 +940,234 @@ async function guardChecks(latest, older) {
         const run = await guardRun("fresh", installs, true);
         const after = [];
         for (const i of installs) after.push(await inspectKind(i));
-        const seen = after.includes("patched-by-us") ? await startAndSee("guard: start after the fresh install") : { ok: false };
-        out.fresh = { before, after, cleanStart, registered: run.registered, runs: run.runs.map(r => ({ at: r.at, by: r.startedBy, repatched: r.repatched.length, uninstalled: r.uninstalled, state: r.guard?.state ?? null, error: r.error ? r.error.slice(0, 200) : null })), start: seen, ok: run.registered && run.runs.some(r => r.repatched.length > 0 && !r.uninstalled) && installs.length > 0 && before.every(k => k !== "patched-by-us") && after.includes("patched-by-us") && seen.ok };
+        const seen = await startAndSee("guard: start after the fresh install");
+        const valid = installs.length > 0 && before.every(k => k !== "patched-by-us");
+        out.fresh = { before, after, cleanStart, registered: run.registered, runs: run.runs.map(r => ({ at: r.at, by: r.startedBy, repatched: r.repatched.length, uninstalled: r.uninstalled, state: r.guard?.state ?? null, error: r.error ? r.error.slice(0, 200) : null })), start: seen, valid, ok: valid && seen.ok };
     } catch (e) {
         out.fresh = { ok: false, error: String(e?.message ?? e).slice(0, 300) };
     }
-    out.result = out.wiped?.ok && out.fresh?.ok ? "PASS" : "FAIL";
+    out.result = guardResult(out.wiped, out.fresh);
     return out;
+}
+
+/* ------------------------------------------------------------------------ *
+ * THE BACKGROUND CASES (running, tray, killed): Discord runs on the old host
+ * with Subline when the new host comes.
+ * ------------------------------------------------------------------------ */
+
+/** The local update endpoint of a background case (closed at the end). */
+let endpoint = null;
+
+/** The old host's executable, started with the DevTools port (the old Discord a user has running). */
+function startOldWithDevtools(old) {
+    const inner = MAC ? join(HOST_ROOT, `app-${old}`, APP, "Contents", "MacOS", MAC_EXE) : join(HOST_ROOT, `app-${old}`, WIN_EXE);
+    const exe = existsSync(inner) ? inner : MAC ? join(LAUNCHER, "Contents", "MacOS", MAC_EXE) : null;
+    if (!exe || !existsSync(exe)) throw new Error(`the old host's executable is not there: ${inner}`);
+    spawn(exe, [`--remote-debugging-port=${CDP_PORT}`], { detached: true, stdio: "ignore" }).unref();
+    log(`START ${exe} --remote-debugging-port=${CDP_PORT} (the old Discord, running)`);
+}
+
+const isOldMain = (m, old) => hostVersionOfExe(m.exe) === old || (MAC && m.exe.startsWith("/Applications/"));
+const newerDirs = old => hostDirs().filter(n => /^app-/.test(n) && cmp(n.slice(4), old) > 0);
+
+/** Every Discord process gone, hard (a shutdown or a crash): no before-quit, no will-quit. */
+async function killDiscord(label) {
+    if (MAC) {
+        const text = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" }).stdout ?? "";
+        const pids = text.split("\n").map(l => /^\s*(\d+)\s+(.*)$/.exec(l)).filter(m => m && m[2].includes(`/${APP}/Contents/`)).map(m => Number(m[1]));
+        for (const pid of pids) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+        log(`KILL (${label}): SIGKILL ${pids.join(",") || "none"}`);
+    } else {
+        const r = spawnSync("taskkill", ["/F", "/T", "/IM", WIN_EXE], { encoding: "utf8" });
+        log(`KILL (${label}): taskkill /F /T /IM ${WIN_EXE}: exit ${r.status}`);
+    }
+    for (let i = 0; i < 30 && discordMains().length > 0; i++) await sleep(1_000);
+}
+
+/** Discord quits as the tray's Quit does (app.quit()); "forced" when it did not, so the case cannot pass. */
+async function quitLikeTray() {
+    const gone = async s => { for (let i = 0; i < s && discordMains().length > 0; i++) await sleep(1_000); return discordMains().length === 0; };
+    // "forced" only when Discord was really asked and did not quit; when no ask
+    // got through, the check failed to ask ("ask-failed": SETUP-FAILED, never a break).
+    let asked = false;
+    if (MAC) {
+        const r = spawnSync("osascript", ["-e", `tell application "${CH.mac}" to quit`], { timeout: 20_000 });
+        // osascript waits for the app's answer: killed at 20 s (signal or timeout) means
+        // Discord got the quit and hung on it (a FAIL), not that the ask failed.
+        asked = !r.error || r.signal !== null || r.error?.code === "ETIMEDOUT";
+        log(`TRAY QUIT: the app's Quit (osascript quit: app.quit()): exit ${r.status}${r.signal ? ` signal ${r.signal}` : ""}${r.error ? ` error ${r.error.code ?? r.error.message}` : ""}`);
+        if (await gone(60)) return "app-quit";
+    } else {
+        try {
+            await cdpBrowserClose(CDP_PORT);
+            asked = true;
+            log("TRAY QUIT: DevTools Browser.close (Electron: app.quit())");
+        } catch (e) {
+            log(`TRAY QUIT: Browser.close failed: ${e?.message ?? e}`);
+        }
+        if (await gone(30)) return "browser-close";
+        // MINIMIZE_TO_TRAY is off in this case: Discord's main window close handler calls app.quit().
+        const r = spawnSync("taskkill", ["/IM", WIN_EXE], { encoding: "utf8" });
+        asked = asked || r.status === 0;
+        log(`TRAY QUIT: window close (taskkill without /F, MINIMIZE_TO_TRAY off: Discord's close handler calls app.quit()): exit ${r.status}`);
+        if (await gone(45)) return "window-close";
+    }
+    await killDiscord("Discord did not quit");
+    return asked ? "forced" : "ask-failed";
+}
+
+/**
+ * Old Discord running with Subline, then the new host installed in the
+ * background by Discord's own updater. Returns { updated, exit }: exit() is the
+ * case's way out of the old Discord (restart to update; tray quit and the
+ * user's next start; kill and the user's next start). Sets verdict.result to
+ * SETUP-FAILED and throws when the old Discord could not be had as a user has it.
+ */
+async function backgroundUpdate(old, install, verdict) {
+    const setupFailed = why => { verdict.result = "SETUP-FAILED"; verdict.notes.push(why); return new Error(`setup: ${why}`); };
+    const hold = JSON.parse(readFileSync(join(USER_DATA, "pinned_update.json"), "utf8"));
+    unpin();
+    endpoint = await startEndpoint({ hold, log });
+    setDiscordSetting("NEW_UPDATE_ENDPOINT", endpoint.url);
+    if (CASE === "tray" && WIN) setDiscordSetting("MINIMIZE_TO_TRAY", false);
+    log(`ENDPOINT ${endpoint.url} holds host ${old} (Discord setting NEW_UPDATE_ENDPOINT)`);
+    // The helper, as a real install has it (installer: scheduled task / LaunchAgent).
+    writeShim();
+    verdict.helperRegistered = await registerHelper([install]);
+
+    // 1 The old Discord, running, with Subline in it.
+    const before = Date.now();
+    startOldWithDevtools(old);
+    let oldMain = null, proof = null;
+    for (const t0 = Date.now(); Date.now() - t0 < 240_000 + RENDERER_WINDOW_MS;) {
+        const p = poll();
+        if (newerDirs(old).length > 0) break;
+        const m = p.mains.find(x => x.start >= before - 2_000 && isOldMain(x, old));
+        if (m) {
+            oldMain = m;
+            proof = launchProof(p.beacon, m.start, m.pid);
+            if (proof.main && proof.renderer) break;
+        }
+        await sleep(1_000);
+    }
+    verdict.oldDiscord = { pid: oldMain?.pid ?? null, start: oldMain ? new Date(oldMain.start).toISOString() : null, proof, endpointRequestsAtStart: endpoint.requests.length };
+    if (newerDirs(old).length > 0) throw setupFailed(`the old Discord installed ${newerDirs(old).join(",")} at its own start although the endpoint held ${old} (endpoint requests: ${endpoint.requests.length})`);
+    if (!oldMain) throw setupFailed(`the old Discord (${old}) did not start`);
+    if (!(proof?.main && proof?.renderer)) throw setupFailed(`Subline did not run in the old Discord ${old} (main ${proof?.main}, window ${proof?.renderer}): nothing to carry into an update`);
+    log(`OLD DISCORD running: main ${oldMain.pid} on ${old} with Subline (beacon ${proof.startedAt}, window ${proof.rendererAt})`);
+
+    // 2 Its window, over the DevTools port.
+    let ws = null;
+    let seen = "no answer on the DevTools port";
+    for (const t0 = Date.now(); Date.now() - t0 < 120_000 && ws === null; await sleep(2_000)) {
+        const targets = await cdpTargets(CDP_PORT);
+        if (targets.length > 0) seen = "targets " + targets.map(x => `${x?.type} ${String(x?.url).slice(0, 80)}`).join(" | ");
+        const t = pickMainWindow(targets);
+        if (!t) continue;
+        try {
+            const kind = await cdpEvaluate(t.webSocketDebuggerUrl, "typeof DiscordNative?.ipc?.send");
+            if (kind === "function") ws = t.webSocketDebuggerUrl;
+            else seen = `${t.url}: DiscordNative.ipc.send is ${kind}`;
+        } catch (e) {
+            seen = `${t.url}: ${String(e?.message ?? e).slice(0, 200)}`;
+        }
+    }
+    if (ws === null) throw setupFailed(`the old Discord's window never offered DiscordNative over the DevTools port (last seen: ${seen})`);
+
+    // 3 It has been running a while (Subline's start-up work is done).
+    await sleep(Number(opt("running-wait-s", "90")) * 1000);
+    if (discordMains().every(m => m.pid !== oldMain.pid)) throw setupFailed("the old Discord quit by itself while it ran");
+
+    // 4 Discord publishes the new host; the running Discord's update check finds it.
+    endpoint.release();
+    const ask = async n => {
+        try {
+            log(`CHECK_FOR_UPDATES #${n}: ${await cdpEvaluate(ws, 'DiscordNative.ipc.send("CHECK_FOR_UPDATES"), "sent"')}`);
+        } catch (e) {
+            log(`CHECK_FOR_UPDATES #${n} failed: ${e?.message ?? e}`);
+        }
+    };
+    await ask(1);
+    let seenAt = null, lastState = "", stableSince = Date.now(), asked = 1;
+    for (const t0 = Date.now(); Date.now() - t0 < Number(opt("update-wait-s", "420")) * 1000;) {
+        await sleep(2_000);
+        poll();
+        const state = hostState();
+        if (state !== lastState) { lastState = state; stableSince = Date.now(); }
+        if (seenAt === null && newerDirs(old).length > 0) { seenAt = Date.now(); log("NEW host folder seen (background update)"); }
+        // Installed: the new host folder is there and nothing has changed for 30 s (Discord's updater is done).
+        if (seenAt !== null && Date.now() - stableSince > 30_000) break;
+        // No new host yet: ask again, as Discord's web client does on its own schedule.
+        if (seenAt === null && Date.now() - t0 > asked * 90_000) await ask(++asked);
+    }
+    verdict.backgroundInstall = { hostFolderSeenAt: seenAt ? new Date(seenAt).toISOString() : null, hosts: hostState(), asked, endpointRequests: endpoint.requests.length };
+    if (seenAt === null) {
+        verdict.notes.push(`the running Discord did not install the new host after ${asked} update check(s) (endpoint requests after release: ${endpoint.requests.filter(r => r.route === "proxy").length})`);
+        return { updated: false };
+    }
+    if (discordMains().every(m => m.pid !== oldMain.pid)) verdict.notes.push("the old Discord was no longer running when its background update finished");
+
+    // 5 The way out of the old Discord. Windows: the old Discord's own will-quit
+    // hook (installer/scripts/vencordRewrites.mjs QUIT_HOOK_BLOCK) writes
+    // discord-quit.json { at, pid } in Subline's folder: the behavioural proof
+    // that before-quit and will-quit ran (a real quit), or did not (a kill).
+    const quitFile = join(SUBLINE, "discord-quit.json");
+    const quitProof = from => {
+        if (MAC) return { proof: null, why: "macOS: no will-quit record" };
+        let rec = null;
+        try { rec = JSON.parse(readFileSync(quitFile, "utf8")); } catch { /* none */ }
+        const proof = rec !== null && rec.pid === oldMain.pid && Number(rec.at) >= from - 1_000;
+        return { proof, record: rec, oldPid: oldMain.pid, from: new Date(from).toISOString() };
+    };
+    const oldGone = async s => { for (let i = 0; i < s && discordMains().some(m => m.pid === oldMain.pid); i++) await sleep(1_000); return !discordMains().some(m => m.pid === oldMain.pid); };
+    // The old Discord must still be the one running when its way out comes: one
+    // that already exited (or relaunched itself) was never this path, and a kill
+    // then would hit a new host that nobody examined.
+    const goneBefore = () => {
+        if (discordMains().some(m => m.pid === oldMain.pid)) return false;
+        verdict.exitBy = "gone-before";
+        verdict.notes.push(`the old Discord (pid ${oldMain.pid}) had already exited before its way out (${CASE}); mains then: ${discordMains().map(m => `${m.pid}@${hostVersionOfExe(m.exe) ?? "?"}`).join(",") || "none"}`);
+        return true;
+    };
+    const exit = async () => {
+        if (CASE === "running") {
+            if (goneBefore()) return;
+            const from = Date.now();
+            let sent = false;
+            try {
+                sent = (await cdpEvaluate(ws, 'DiscordNative.ipc.send("QUIT_AND_INSTALL"), "sent"')) === "sent";
+                log("QUIT_AND_INSTALL: sent");
+            } catch (e) {
+                // The window may go before it answers: Discord is restarting (the old main gone tells).
+                log(`QUIT_AND_INSTALL: ${e?.message ?? e}`);
+            }
+            verdict.exitBy = "restart-to-update";
+            if (!(await oldGone(75))) {
+                verdict.exitBy = sent ? "forced" : "ask-failed";
+                verdict.notes.push(sent ? "the old Discord did not quit within 75 s of \"restart to update\"; it was killed" : "the check could not send \"restart to update\" to the old Discord; it was killed");
+                await killDiscord("Discord did not quit on restart to update");
+            }
+            verdict.quitProof = quitProof(from);
+            return;
+        }
+        const from = Date.now() + (CASE === "tray" ? Number(opt("tray-wait-s", "330")) * 1000 : 10_000);
+        if (CASE === "tray") {
+            await sleep(Number(opt("tray-wait-s", "330")) * 1000);
+            if (goneBefore()) return;
+            verdict.exitBy = await quitLikeTray();
+            if (verdict.exitBy === "forced") verdict.notes.push("Discord did not quit when asked as the tray's Quit asks (app.quit()); it was killed");
+            if (verdict.exitBy === "ask-failed") verdict.notes.push("the check could not ask Discord to quit (Browser.close and the window close both failed); it was killed");
+        } else {
+            await sleep(10_000);
+            if (goneBefore()) return;
+            await killDiscord("a shutdown or a crash after the background update");
+            verdict.exitBy = "killed";
+        }
+        verdict.quitProof = quitProof(from);
+        await sleep(3_000);
+        startDiscord("the user's next start");
+    };
+    return { updated: true, exit };
 }
 
 async function run() {
@@ -867,14 +1176,28 @@ async function run() {
     mkdirSync(out, { recursive: true });
     timeline = join(out, "timeline.txt");
     ({ stub: stubModule, core: coreModule } = await product());
-    const verdict = { platform: process.platform, channel: CHANNEL, old: opt("old", MAC ? "0.0.424" : "1.0.9270"), base: null, expectNew: opt("expect-new", null), result: "CRASHED", notes: [] };
+    const verdict = { case: CASE, platform: process.platform, channel: CHANNEL, old: opt("old", MAC ? "0.0.424" : "1.0.9270"), base: null, expectNew: opt("expect-new", null), result: "CRASHED", notes: [] };
     const save = () => writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict, null, 2));
     let old = verdict.old;
     try {
         old = verdict.old = await resolveOld(verdict.old);
-        const base = verdict.base = await resolveBase(opt("base", "none"), old);
+        // Windows, the background cases: Discord's updater must know the old host
+        // as installed, as on every real user's machine. A host only Squirrel's
+        // setup installed is unknown to it: with the old manifest held it tries
+        // to install the running host again ("InconsistentInstallerState:
+        // Attempt to install host that is currently running") and the splash
+        // never opens the window (run 50719127792). So setup installs an older
+        // host and Discord's own updater installs <old>.
+        const base = verdict.base = await resolveBase(WIN ? (CASE === "cold" ? "none" : "auto") : opt("base", "none"), old);
         verdict.latestAtPin = await pinOld(old);
-        if (verdict.expectNew && verdict.latestAtPin !== verdict.expectNew) verdict.notes.push(`Discord's newest ${CHANNEL} host is ${verdict.latestAtPin} now, not ${verdict.expectNew}`);
+        if (verdict.expectNew && verdict.latestAtPin !== verdict.expectNew) {
+            // The run was started for another host: a result here would be filed
+            // under that host's key. Never a pass; the verdict job tells the relay,
+            // and the watch starts the newer host's own check.
+            verdict.result = "OTHER-HOST";
+            verdict.notes.push(`Discord's newest ${CHANNEL} host is ${verdict.latestAtPin} now, not ${verdict.expectNew} (the host this run was started for): not run`);
+            throw new Error(`other host: ${verdict.latestAtPin}, not ${verdict.expectNew}`);
+        }
         await installOld(old, Number(opt("first-wait-s", "300")), base);
         verdict.afterFirstStart = { hosts: hostState(), launcher: launcherKind(), next: MAC ? appToml() : null };
         const oldRunning = hostDirs().includes(`app-${old}`);
@@ -887,7 +1210,8 @@ async function run() {
             throw new Error("setup: Discord updated during the pinned first start");
         }
         const install = await installSubline(modSrc, old);
-        if (opt("guard", "off") === "on") {
+        const background = CASE !== "cold";
+        if (opt("guard", "off") === "on" || background) {
             // As the installer does: the helper's memory knows this Discord is Subline's.
             const state = await import(pathToFileURL(join(dist, "helper/state.js")).href);
             state.seedHelperMemory(SUBLINE, install.stableId, { discordVersion: old, buildId: null, patchedAt: Date.now() });
@@ -896,9 +1220,16 @@ async function run() {
         verdict.fromLayout = MAC ? (launcherKind().startsWith("launcher") ? "launcher" : "classic") : "squirrel";
         verdict.patched = { root: install.rootPath, target: install.target ?? "asar", resources: install.resourcesPath, hosts: hostState() };
         if (MAC) verdict.sealAfterInstall = sealCheck("after Subline was installed");
-        unpin();
-        save();
-        Object.assign(verdict, await update(old, Number(opt("update-wait-s", "420"))));
+        if (!background) {
+            unpin();
+            save();
+            Object.assign(verdict, await update(old, Number(opt("update-wait-s", "420"))));
+        } else {
+            const bg = await backgroundUpdate(old, install, verdict);
+            save();
+            if (bg.updated) Object.assign(verdict, await update(old, Number(opt("update-wait-s", "420")), bg.exit));
+            else Object.assign(verdict, { newHosts: [], firstNew: null, launchesNew: 0 });
+        }
         const end = poll();
         const b = end.beacon;
         verdict.end = { hosts: hostState(), launcher: launcherKind(), next: MAC ? appToml() : null, mains: end.mains.map(m => ({ pid: m.pid, exe: m.exe, start: new Date(m.start).toISOString() })), beacon: b, macHostPatch: MAC ? macHostRecord() : null, coreGuardLog: MAC ? coreGuardLog() : null };
@@ -911,10 +1242,10 @@ async function run() {
             // start. A later launch overwrote startedAt: the first launch's
             // stamp is kept as previous (launchProof reads both).
             const f = Date.parse(first.start);
-            let proof = launchProof(b, f);
+            let proof = launchProof(b, f, first.pid);
             // The window may still be loading discord.com: wait for it, within RENDERER_WINDOW_MS.
             if (proof.main && !proof.renderer) {
-                proof = await awaitRenderer(f);
+                proof = await awaitRenderer(f, first.pid);
                 verdict.end.beacon = beacon();
             }
             verdict.firstStartProof = proof;
@@ -936,14 +1267,23 @@ async function run() {
         verdict.updated = updated;
         verdict.sublineInFirstStart = inFirst;
         verdict.discordUpAtEnd = up;
-        verdict.result = updated && inFirst && up ? "PASS" : !updated ? "NO-UPDATE" : "FAIL";
         // macOS: no Discord .app may have been changed by Subline (a broken seal is "damaged" to Gatekeeper on a real Mac).
         verdict.sealsValid = MAC ? Boolean(verdict.sealAfterInstall?.ok && verdict.sealAfterFirstStart?.ok) : null;
-        if (MAC && !verdict.sealsValid) {
-            verdict.notes.push("a Discord .app failed codesign --verify --deep --strict");
-            if (verdict.result === "PASS") verdict.result = "FAIL";
-        }
-        if (MAC && verdict.result === "PASS") {
+        if (MAC && !verdict.sealsValid) verdict.notes.push("a Discord .app failed codesign --verify --deep --strict");
+        // The launch record names the host it ran in when the mod writes its exe (process.execPath).
+        const recordHost = verdict.firstStartProof?.exe ? hostVersionOfExe(verdict.firstStartProof.exe) : null;
+        if (recordHost !== null && updated && recordHost !== first.version) verdict.notes.push(`the launch record tied to the first new main names host ${recordHost}, not ${first.version}`);
+        verdict.result = caseResult({
+            updated, main: Boolean(verdict.firstStartProof?.main), renderer: Boolean(verdict.firstStartProof?.renderer), recordHost, firstVersion: first?.version ?? null,
+            expectNew: verdict.expectNew, up, sealsValid: verdict.sealsValid,
+            exit: CASE === "cold" ? null : { how: verdict.exitBy ?? null, quitProof: verdict.quitProof?.proof ?? null }
+        });
+        if (verdict.result === "OTHER-HOST") verdict.notes.push(`the new Discord is ${first?.version}, not ${verdict.expectNew} (the host this run was started for)`);
+        if (verdict.result === "PATH-NOT-RUN") verdict.notes.push(`the way out of the old Discord (${verdict.exitBy}) is not proven by Discord's own quit: ${JSON.stringify(verdict.quitProof)}`);
+        // Who carried Subline into the new host before its first start: the helper's runs (the mod's own carry leaves no run).
+        const firstMs = updated ? Date.parse(first.start) : Infinity;
+        verdict.helperRunsBeforeFirstStart = guardRuns().filter(r => Date.parse(r.at) < firstMs).map(r => ({ at: r.at, repatched: r.repatched?.length ?? 0, error: r.error ? String(r.error).slice(0, 160) : null }));
+        if (MAC && CASE === "cold" && verdict.result === "PASS") {
             // Discord's launcher starting the patched app again, as every later
             // start does: quit, open /Applications/Discord.app, Subline must load.
             verdict.launcherRestart = await launcherRestart(old);
@@ -970,13 +1310,17 @@ async function run() {
             }
         }
     } catch (e) {
-        if (verdict.result !== "SETUP-FAILED") verdict.result = "CRASHED";
+        if (verdict.result !== "SETUP-FAILED" && verdict.result !== "OTHER-HOST") verdict.result = "CRASHED";
         verdict.error = String(e?.stack ?? e).slice(0, 2000);
         log(`CRASH ${verdict.error}`);
     }
+    if (endpoint) {
+        verdict.endpointRequests = endpoint.requests.slice(-80);
+        await endpoint.close().catch(() => { });
+    }
     save();
     const lines = [
-        `**${verdict.result}** — ${process.platform} ${CHANNEL}: Discord ${old} → ${verdict.firstNew?.version ?? "?"}${verdict.path ? ` (${verdict.path})` : ""}${verdict.base && verdict.base !== old ? `, installed from ${verdict.base}` : ""}`,
+        `**${verdict.result}** — case ${CASE}, ${process.platform} ${CHANNEL}: Discord ${old} → ${verdict.firstNew?.version ?? "?"}${verdict.path ? ` (${verdict.path})` : ""}${verdict.base && verdict.base !== old ? `, installed from ${verdict.base}` : ""}`,
         "",
         `- update happened (a main process ran from a newer app folder): ${verdict.updated ?? "-"}`,
         `- Subline in the FIRST start of the new Discord: ${verdict.sublineInFirstStart ?? "-"} (main process: ${verdict.sublineInFirstMain ?? "-"}, window: ${verdict.sublineInFirstWindow ?? "-"}; first new main ${verdict.firstNew?.pid ?? "-"} started ${verdict.firstNew?.start ?? "-"}; startedAt ${verdict.firstStartProof?.startedAt ?? verdict.end?.beacon?.startedAt ?? "-"}; rendererAt ${verdict.firstStartProof?.rendererAt ?? "-"})`,
@@ -988,11 +1332,18 @@ async function run() {
         MAC ? `- seals (codesign --verify --deep --strict; spctl recorded): ${["sealAfterInstall", "sealAfterFirstStart", "sealAfterRestart", "sealAfterGuard"].map(k => verdict[k] ? `${verdict[k].label}: ${verdict[k].ok ? "ALL VALID" : "INVALID"} [${verdict[k].rows.map(r => `${r.app.split("/").slice(-3).join("/")} ${r.codesign}/${r.spctl}`).join("; ")}]` : "").filter(Boolean).join(" | ")}` : "",
         MAC ? `- launcher restart (quit, open the launcher, Subline loads): ${JSON.stringify(verdict.launcherRestart ?? null)}` : "",
         verdict.guard ? `- guard: ${verdict.guardResult} (wiped: ${JSON.stringify(verdict.guard.wiped ?? null).slice(0, 300)}; fresh: ${JSON.stringify(verdict.guard.fresh ?? null).slice(0, 300)})` : "",
+        CASE !== "cold" ? `- old Discord running with Subline: ${JSON.stringify(verdict.oldDiscord ?? null).slice(0, 400)}` : "",
+        CASE !== "cold" ? `- background update: ${JSON.stringify(verdict.backgroundInstall ?? null).slice(0, 400)}; way out of the old Discord: ${verdict.exitBy ?? "-"}` : "",
+        CASE !== "cold" ? `- helper runs before the first start (who else could have carried Subline): ${JSON.stringify(verdict.helperRunsBeforeFirstStart ?? null).slice(0, 300)}` : "",
         verdict.notes.length ? `- notes: ${verdict.notes.join("; ")}` : "",
         verdict.error ? `- error: ${verdict.error.split("\n")[0]}` : ""
     ].filter(Boolean);
     writeFileSync(join(out, "summary.md"), lines.join("\n") + "\n");
     console.log(lines.join("\n"));
+    // Diagnostics for the artifact (never a verdict): the mod's Windows host-patch record, the helper's runs.
+    for (const n of ["win-host-patch.json", "mac-host-patch.json", "core-guard.log", "helper.log"]) {
+        try { copyFileSync(join(SUBLINE, n), join(out, `subline-${n}`)); } catch { /* none */ }
+    }
     // Discord's own logs, for the artifact.
     try {
         const logs = join(USER_DATA, "logs");

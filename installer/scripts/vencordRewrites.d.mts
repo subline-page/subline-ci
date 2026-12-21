@@ -28,6 +28,10 @@ export declare function fixUpstreamPatches(file: string, source: string, onSkip?
 export declare const PLATFORM_BLOCK_ANCHOR: string;
 export declare const MAC_CORE_FUNCTION: string;
 export declare const MAC_HOST_HOOK_BLOCK: string;
+export declare const WIN_HOST_FUNCTION: string;
+export declare const WIN_HOST_HOOK_BLOCK: string;
+export declare const PATCH_LATEST_ANCHOR: string;
+export declare const WIN_UPSTREAM_OFF: string;
 export const PATCHER_FILE: string;
 export const PATCHER_PERSIST_ANCHOR: string;
 export const PATCHER_PERSIST_WITH_MAC: string;

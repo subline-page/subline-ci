@@ -9,6 +9,8 @@ import { BUILD_ID } from "../buildStamp";
 import { BEACON_FILENAME, BEACON_FORMAT, type StatusBeacon } from "../statusShape";
 
 const AT = "2026-08-06T10:00:00.000Z";
+/** What every launch field this test process writes carries: its own main process and executable. */
+const ME = { pid: process.pid, exe: process.execPath };
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 function beacon(overrides: Partial<StatusBeacon> = {}): StatusBeacon {
@@ -130,7 +132,7 @@ describe("writeStatusBeacon — the untrusted entry point", () => {
     it("writes a sanitised beacon from a JSON payload", () => {
         const path = join(root, BEACON_FILENAME);
         expect(writeStatusBeacon(JSON.stringify(beacon()), { path })).toBe(true);
-        expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ ...beacon(), startedAt: expect.stringMatching(ISO), previous: null });
+        expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ ...beacon(), startedAt: expect.stringMatching(ISO), ...ME, previous: null });
     });
 
     it("never lets message text reach the disk, whatever the renderer sends", () => {
@@ -186,7 +188,7 @@ describe("writeStatusBeacon — the untrusted entry point", () => {
         expect(writeStatusBeacon(JSON.stringify(beacon()), { platform: "darwin", home: root, env: {} }))
             .toBe(true);
         const written = join(root, "Library", "Application Support", "Subline", BEACON_FILENAME);
-        expect(JSON.parse(readFileSync(written, "utf8"))).toEqual({ ...beacon(), startedAt: expect.stringMatching(ISO), previous: null });
+        expect(JSON.parse(readFileSync(written, "utf8"))).toEqual({ ...beacon(), startedAt: expect.stringMatching(ISO), ...ME, previous: null });
     });
 });
 
@@ -227,7 +229,7 @@ describe("native.reportStatus — the IPC surface the renderer actually calls", 
 
         await expect(reportStatus(EV, JSON.stringify(beacon()))).resolves.toBe(true);
 
-        expect(JSON.parse(readFileSync(expected!, "utf8"))).toEqual({ ...beacon(), startedAt: expect.stringMatching(ISO), previous: null });
+        expect(JSON.parse(readFileSync(expected!, "utf8"))).toEqual({ ...beacon(), startedAt: expect.stringMatching(ISO), ...ME, previous: null });
     });
 
     it("resolves false rather than rejecting on a payload it cannot use", async () => {
@@ -236,6 +238,52 @@ describe("native.reportStatus — the IPC surface the renderer actually calls", 
         // user's console for something they can do nothing about.
         await expect(reportStatus(EV, "{not json")).resolves.toBe(false);
         expect(existsSync(statusPathFor(process.platform)!)).toBe(false);
+    });
+});
+
+describe("which main process a launch is (first-start proof, 2026-12-21)", () => {
+    // The first-start check ties a launch record to the exact Discord main
+    // process it started (pid) and its host folder (exe). Without the tie it
+    // fell back to a time window, and a second process with Subline could
+    // vouch for a first one without it.
+    const S1 = "2026-08-06T09:00:00.000Z";
+    const L1 = "2026-08-06T09:00:05.000Z";
+    const S2 = "2026-08-06T10:00:00.000Z";
+    const R2 = "2026-08-06T10:00:02.000Z";
+    const OLD = { pid: 111, exe: "C:\\Users\\a\\AppData\\Local\\Discord\\app-1.0.9274\\Discord.exe" };
+    const NEW = { pid: 222, exe: "C:\\Users\\a\\AppData\\Local\\Discord\\app-1.0.9275\\Discord.exe" };
+    const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+
+    it("start and window stamps carry this process; the previous launch keeps its own", () => {
+        const path = join(root, BEACON_FILENAME);
+        writeStatusBeacon(JSON.stringify(beacon({ loadedAt: L1, updatedAt: L1 })), { path, startedAt: S1, ...OLD });
+        expect(read(path)).toMatchObject({ startedAt: S1, ...OLD });
+
+        expect(noteLaunchStarted({ path, startedAt: S2, ...NEW })).toBe(true);
+        expect(read(path)).toMatchObject({ startedAt: S2, ...NEW, previous: { startedAt: S1, ...OLD } });
+
+        expect(noteRendererStarted({ path, startedAt: S2, now: R2, ...NEW })).toBe(true);
+        expect(read(path)).toMatchObject({ startedAt: S2, rendererAt: R2, ...NEW, previous: { startedAt: S1, ...OLD } });
+    });
+
+    it("a window stamp from a process whose start was never recorded moves the old launch aside with its pid and exe", () => {
+        const path = join(root, BEACON_FILENAME);
+        writeStatusBeacon(JSON.stringify(beacon({ loadedAt: L1, updatedAt: L1 })), { path, startedAt: S1, ...OLD });
+        expect(noteRendererStarted({ path, startedAt: S2, now: R2, ...NEW })).toBe(true);
+        expect(read(path)).toMatchObject({ startedAt: S2, rendererAt: R2, ...NEW, previous: { startedAt: S1, ...OLD } });
+    });
+
+    it("a tampered pid or exe is dropped, never copied", () => {
+        const path = join(root, BEACON_FILENAME);
+        writeFileSync(path, JSON.stringify({
+            ...beacon({ loadedAt: L1, updatedAt: L1 }),
+            startedAt: S1, pid: 1.5, exe: "x".repeat(5000),
+            previous: { startedAt: S1, loadedAt: L1, updatedAt: L1, lastError: null, pid: -3, exe: 7 }
+        }));
+        noteLaunchStarted({ path, startedAt: S2, ...NEW });
+        const after = read(path);
+        expect(after.previous).toEqual({ startedAt: S1, loadedAt: L1, updatedAt: L1, lastError: null });
+        expect(after).toMatchObject(NEW);
     });
 });
 
@@ -263,13 +311,13 @@ describe("the previous launch's record (field test F3)", () => {
         // Started, not loaded yet: startedAt is newer than the load fields.
         expect(between.startedAt).toBe(S2);
         expect(between.loadedAt).toBe(L1);
-        expect(between.previous).toEqual({ startedAt: S1, loadedAt: L1, updatedAt: U1, lastError: error });
+        expect(between.previous).toEqual({ ...ME, startedAt: S1, loadedAt: L1, updatedAt: U1, lastError: error });
 
         writeStatusBeacon(JSON.stringify(beacon({ loadedAt: L2, updatedAt: L2 })), { path, startedAt: S2 });
         const after = read(path);
         expect(after.startedAt).toBe(S2);
         expect(after.loadedAt).toBe(L2);
-        expect(after.previous).toEqual({ startedAt: S1, loadedAt: L1, updatedAt: U1, lastError: error });
+        expect(after.previous).toEqual({ ...ME, startedAt: S1, loadedAt: L1, updatedAt: U1, lastError: error });
     });
 
     it("a launch that never loaded Subline is kept as started, never loaded", () => {
@@ -278,10 +326,10 @@ describe("the previous launch's record (field test F3)", () => {
         noteLaunchStarted({ path, startedAt: S2 });
         // Launch 2 crashed before its window loaded Subline. Launch 3 starts.
         noteLaunchStarted({ path, startedAt: S3 });
-        expect(read(path).previous).toEqual({ startedAt: S2, loadedAt: null, updatedAt: null, lastError: null });
+        expect(read(path).previous).toEqual({ ...ME, startedAt: S2, loadedAt: null, updatedAt: null, lastError: null });
 
         writeStatusBeacon(JSON.stringify(beacon({ loadedAt: L3, updatedAt: L3 })), { path, startedAt: S3 });
-        expect(read(path).previous).toEqual({ startedAt: S2, loadedAt: null, updatedAt: null, lastError: null });
+        expect(read(path).previous).toEqual({ ...ME, startedAt: S2, loadedAt: null, updatedAt: null, lastError: null });
     });
 
     it("a window that reloads in the same launch keeps the earlier load as previous", () => {
@@ -290,7 +338,7 @@ describe("the previous launch's record (field test F3)", () => {
         noteLaunchStarted({ path, startedAt: S2 });
         writeStatusBeacon(JSON.stringify(beacon({ loadedAt: L2, updatedAt: "2026-08-06T10:05:00.000Z" })), { path, startedAt: S2 });
         writeStatusBeacon(JSON.stringify(beacon({ loadedAt: "2026-08-06T10:06:00.000Z", updatedAt: "2026-08-06T10:06:00.000Z" })), { path, startedAt: S2 });
-        expect(read(path).previous).toEqual({ startedAt: S2, loadedAt: L2, updatedAt: "2026-08-06T10:05:00.000Z", lastError: null });
+        expect(read(path).previous).toEqual({ ...ME, startedAt: S2, loadedAt: L2, updatedAt: "2026-08-06T10:05:00.000Z", lastError: null });
     });
 
     it("an older build's file (no startedAt) becomes a previous with an unknown start", () => {
@@ -462,7 +510,7 @@ describe("a launch is recorded only for the Discord that stays (second launch)",
         expect(read(path).startedAt).toBe(S1);
         await fake.ready();
         expect(read(path).startedAt).toBe(S2);
-        expect(read(path).previous).toEqual({ startedAt: S1, loadedAt: L1, updatedAt: U1, lastError: null });
+        expect(read(path).previous).toEqual({ ...ME, startedAt: S1, loadedAt: L1, updatedAt: U1, lastError: null });
         // A window opening later does not record twice.
         const before = readFileSync(path, "utf8");
         fake.openWindow();
@@ -487,7 +535,7 @@ describe("a launch is recorded only for the Discord that stays (second launch)",
         await third.ready();
         writeStatusBeacon(JSON.stringify(beacon({ loadedAt: L3, updatedAt: L3 })), { path, startedAt: S3 });
         const after = read(path);
-        expect(after.previous).toEqual({ startedAt: S1, loadedAt: L1, updatedAt: U1, lastError: null });
+        expect(after.previous).toEqual({ ...ME, startedAt: S1, loadedAt: L1, updatedAt: U1, lastError: null });
         expect(JSON.stringify(after)).not.toContain(S2);
     });
 

@@ -107,10 +107,18 @@ export interface WriteBeaconOptions {
     startedAt?: string;
     /** The time now. Tests only: defaults to the clock. */
     now?: string;
+    /** This main process. Tests only: default process.pid / process.execPath. */
+    pid?: number;
+    exe?: string;
+}
+
+/** Which main process and host executable this launch is (first-start proof ties to them). */
+function thisProcess(options: WriteBeaconOptions): { pid: number; exe: string } {
+    return { pid: options.pid ?? process.pid, exe: options.exe ?? process.execPath };
 }
 
 /** The beacon on disk, with its launch fields, or null when there is none to read. */
-function readBeaconOnDisk(path: string): { beacon: StatusBeacon; startedAt: string | null; rendererAt: string | null; previous: LaunchRecord | null } | null {
+function readBeaconOnDisk(path: string): { beacon: StatusBeacon; startedAt: string | null; rendererAt: string | null; pid: number | null; exe: string | null; previous: LaunchRecord | null } | null {
     try {
         const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
         const beacon = sanitizeBeacon(parsed);
@@ -127,7 +135,7 @@ function readBeaconOnDisk(path: string): { beacon: StatusBeacon; startedAt: stri
  * fields are someone else's, so they are dropped, and the record says
  * "started, never loaded". That is the trace a crash used to erase.
  */
-export function launchRecordOf(onDisk: { beacon: StatusBeacon; startedAt: string | null; rendererAt?: string | null }): LaunchRecord {
+export function launchRecordOf(onDisk: { beacon: StatusBeacon; startedAt: string | null; rendererAt?: string | null; pid?: number | null; exe?: string | null }): LaunchRecord {
     const loaded = onDisk.startedAt === null || onDisk.beacon.loadedAt >= onDisk.startedAt;
     return {
         startedAt: onDisk.startedAt,
@@ -135,7 +143,9 @@ export function launchRecordOf(onDisk: { beacon: StatusBeacon; startedAt: string
         updatedAt: loaded ? onDisk.beacon.updatedAt : null,
         lastError: loaded ? onDisk.beacon.lastError : null,
         // Stamped for that launch only (noteRendererStarted), so it is kept as is.
-        ...(onDisk.rendererAt ? { rendererAt: onDisk.rendererAt } : {})
+        ...(onDisk.rendererAt ? { rendererAt: onDisk.rendererAt } : {}),
+        ...(onDisk.pid ? { pid: onDisk.pid } : {}),
+        ...(onDisk.exe ? { exe: onDisk.exe } : {})
     };
 }
 
@@ -160,7 +170,7 @@ export function noteLaunchStarted(options: WriteBeaconOptions = {}): boolean {
         const onDisk = readBeaconOnDisk(path);
         if (onDisk === null) return false;
         if (onDisk.startedAt === startedAt) return true;
-        return writeStatusFile(path, { ...onDisk.beacon, startedAt, previous: launchRecordOf(onDisk) });
+        return writeStatusFile(path, { ...onDisk.beacon, startedAt, ...thisProcess(options), previous: launchRecordOf(onDisk) });
     } catch {
         return false;
     }
@@ -198,7 +208,7 @@ export function noteRendererStarted(options: WriteBeaconOptions = {}): boolean {
         if (sameLaunch && onDisk.rendererAt !== null) return true;
         const rendererAt = options.now ?? new Date().toISOString();
         const previous = sameLaunch ? onDisk.previous : launchRecordOf(onDisk);
-        return writeStatusFile(path, { ...onDisk.beacon, startedAt, rendererAt, previous });
+        return writeStatusFile(path, { ...onDisk.beacon, startedAt, rendererAt, ...thisProcess(options), previous });
     } catch {
         return false;
     }
@@ -313,5 +323,5 @@ export function writeStatusBeacon(raw: unknown, options: WriteBeaconOptions = {}
         if (onDisk.startedAt === startedAt) rendererAt = onDisk.rendererAt;
     }
 
-    return writeStatusFile(path, { ...beacon, startedAt, ...(rendererAt === null ? {} : { rendererAt }), previous });
+    return writeStatusFile(path, { ...beacon, startedAt, ...(rendererAt === null ? {} : { rendererAt }), ...thisProcess(options), previous });
 }

@@ -232,6 +232,13 @@ export interface StatusBeacon {
      */
     rendererAt?: string | null;
     /**
+     * The main process that wrote startedAt (process.pid) and its executable
+     * (process.execPath): which Discord process and which host folder this
+     * launch is. Main process only, like startedAt. Absent in an older build's file.
+     */
+    pid?: number | null;
+    exe?: string | null;
+    /**
      * The launch before this one (field test F3). Without it, every launch
      * overwrote the last, and a launch that crashed left no trace. One record,
      * never a chain: the file stays the same size forever.
@@ -318,6 +325,9 @@ export interface LaunchRecord {
     lastError: BeaconError | null;
     /** When Subline's code ran in that launch's window (see StatusBeacon.rendererAt), or null/absent. */
     rendererAt?: string | null;
+    /** That launch's main process and executable (see StatusBeacon.pid / exe), or absent. */
+    pid?: number;
+    exe?: string;
 }
 
 /** Exactly what `new Date().toISOString()` emits, and nothing else. */
@@ -462,17 +472,36 @@ export function sanitizeLaunchRecord(value: unknown): LaunchRecord | null {
     };
     const rendererAt = toTimestampOrNull(raw.rendererAt);
     if (rendererAt !== null) record.rendererAt = rendererAt;
+    const pid = toPidOrNull(raw.pid), exe = toExeOrNull(raw.exe);
+    if (pid !== null) record.pid = pid;
+    if (exe !== null) record.exe = exe;
     // A record that says nothing at all is no record.
     return record.startedAt === null && record.loadedAt === null ? null : record;
 }
 
+/** A process id: a positive integer, or null. */
+function toPidOrNull(value: unknown): number | null {
+    return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/** An executable path: a non-empty string of bounded length, or null. */
+function toExeOrNull(value: unknown): string | null {
+    return typeof value === "string" && value.length > 0 && value.length <= 4096 ? value : null;
+}
+
 /**
- * The launch fields of a beacon on disk (`startedAt`, `rendererAt`, `previous`),
+ * The launch fields of a beacon on disk (`startedAt`, `rendererAt`, `pid`, `exe`, `previous`),
  * rebuilt the same way as the rest. Kept out of `sanitizeBeacon` because
  * only the main process writes them; the renderer never sends them.
  */
-export function sanitizeLaunchFields(value: unknown): { startedAt: string | null; rendererAt: string | null; previous: LaunchRecord | null } {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return { startedAt: null, rendererAt: null, previous: null };
+export function sanitizeLaunchFields(value: unknown): { startedAt: string | null; rendererAt: string | null; pid: number | null; exe: string | null; previous: LaunchRecord | null } {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return { startedAt: null, rendererAt: null, pid: null, exe: null, previous: null };
     const raw = value as Record<string, unknown>;
-    return { startedAt: toTimestampOrNull(raw.startedAt), rendererAt: toTimestampOrNull(raw.rendererAt), previous: sanitizeLaunchRecord(raw.previous) };
+    return {
+        startedAt: toTimestampOrNull(raw.startedAt),
+        rendererAt: toTimestampOrNull(raw.rendererAt),
+        pid: toPidOrNull(raw.pid),
+        exe: toExeOrNull(raw.exe),
+        previous: sanitizeLaunchRecord(raw.previous)
+    };
 }

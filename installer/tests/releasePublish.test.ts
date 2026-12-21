@@ -341,9 +341,16 @@ const f = ${JSON.stringify(join(d, "gate.json"))}; const l = JSON.parse(fs.readF
 if (r === "pass") { console.log("first-start gate: PASS (x run 1)"); process.exit(0); }
 console.error("first-start gate: STOP: " + r); process.exit(1);`;
 
+/** Every update path passed on both systems (since 0.2.19 the gate needs them all). */
+const EVERY_CASE = {
+    cases: ["cold", "running", "tray", "killed"],
+    macCases: { cold: "PASS", running: "PASS", tray: "PASS", killed: "PASS" },
+    winCases: { cold: "PASS", running: "PASS", tray: "PASS", killed: "PASS" }
+};
+
 describe("R1 the desktop first start: the same gate as a release from the owner's Mac", () => {
     const want = { installerTree: "i".repeat(40), srcTree: "s".repeat(40) };
-    const v = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", watchKey: null, oses: ["mac", "win"], pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...over });
+    const v = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", watchKey: null, oses: ["mac", "win"], pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...EVERY_CASE, ...over });
     it("a pass for exactly these trees, both systems, both guards, Stable: PASS", () => {
         expect(firstStartDecision([{ repo: "r", run: 1, v: v() }], want).ok).toBe(true);
     });
@@ -360,6 +367,13 @@ describe("R1 the desktop first start: the same gate as a release from the owner'
         // pass:true alone is not trusted: every field must say PASS.
         expect(firstStartDecision([{ repo: "r", run: 1, v: v({ macGuard: "FAIL" }) }], want).ok).toBe(false);
         expect(firstStartDecision([{ repo: "r", run: 1, v: v({ channel: "canary" }) }], want).ok).toBe(false);
+    });
+    it("every update path must have passed on both systems: a verdict from before the cases, with fewer, or with one not PASS stops (review of 7b78ff0, item 7)", () => {
+        for (const over of [{ cases: undefined, macCases: undefined, winCases: undefined }, { cases: ["cold"] }, { winCases: { ...EVERY_CASE.winCases, tray: "PATH-NOT-RUN" } }]) {
+            const d = firstStartDecision([{ repo: "r", run: 9, v: v(over) }], want);
+            expect(d.ok, JSON.stringify(over)).toBe(false);
+            expect(d.line).toContain("every update path (cold, running, tray, killed) must pass on both systems");
+        }
     });
     it("a pass for other trees never counts", () => {
         expect(firstStartDecision([{ repo: "r", run: 1, v: v({ srcTree: "x".repeat(40) }) }], want).ok).toBe(false);
@@ -691,7 +705,7 @@ describe("L a drill never delays a real autofix; the patch-fix lock wait ends be
 
 describe("L the desktop first start: the newest verdict wins; the started run is found despite clock skew", () => {
     const want = { installerTree: "i".repeat(40), srcTree: "s".repeat(40) };
-    const v = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", watchKey: null, oses: ["mac", "win"], pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...over });
+    const v = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", watchKey: null, oses: ["mac", "win"], pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...EVERY_CASE, ...over });
     it("a newer red beats an older pass, in any order and across repos", () => {
         const older = { repo: "a", run: 1, at: "2026-12-19T10:00:00Z", v: v() };
         const newer = { repo: "b", run: 2, at: "2026-12-19T12:00:00Z", v: v({ pass: false, win: "FAIL" }) };
@@ -731,7 +745,7 @@ describe("L the desktop first start: the newest verdict wins; the started run is
 
 describe("M2 only release-gate first-start runs count (never a host-watch run)", () => {
     const want = { installerTree: "i".repeat(40), srcTree: "s".repeat(40) };
-    const gate = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", watchKey: null, oses: ["mac", "win"], pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...over });
+    const gate = (over: Record<string, unknown> = {}) => ({ sha: "abc", installerTree: want.installerTree, srcTree: want.srcTree, channel: "stable", watchKey: null, oses: ["mac", "win"], pass: true, mac: "PASS", win: "PASS", macGuard: "PASS", winGuard: "PASS", ...EVERY_CASE, ...over });
     const pass = { repo: "a", run: 1, at: "2026-12-19T10:00:00Z", v: gate() };
     it("a newer host-watch run for the same code (one system, often PTB or Canary, pass always false) never stops a release", () => {
         const watches = [

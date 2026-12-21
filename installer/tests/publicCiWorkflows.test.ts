@@ -10,6 +10,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { HARNESS_FORMAT } from "../../scripts/firstStartCases.mjs";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const DIR = join(ROOT, "ci", "public", "workflows");
@@ -81,7 +82,7 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
     it("keeps today's schedules, and runs macOS or Windows only in the first-start check", () => {
         const crons = Object.fromEntries(files.map(f => [f, ((load(f).wf.on ?? load(f).wf[true as any]).schedule ?? []).map((x: any) => x.cron)]));
         expect(crons).toMatchObject({
-            "patch-check.yml": ["23 5 * * *"], "discord-host-watch.yml": ["17 3,15 * * *"], "live-boot.yml": ["41 11 * * *"],
+            "patch-check.yml": ["23 5 * * *"], "discord-host-watch.yml": ["*/15 * * * *"], "live-boot.yml": ["41 11 * * *"],
             "vencord-watch.yml": ["47 2,14 * * *"], "keepalive.yml": ["29 6 * * 1"], "patch-fix-drill.yml": ["37 7 * * 0"]
         });
         for (const f of files) for (const [name, job] of Object.entries(load(f).wf.jobs as Record<string, any>)) {
@@ -89,6 +90,57 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
             if (f === "discord-update-first-start.yml" && (name === "mac" || name === "win")) expect(os).toMatch(/^(macos|windows)-/);
             else expect(os, `${f} ${name}`).toMatch(/^ubuntu-/);
         }
+    });
+
+    it("the Discord update check: every update path on its own runner, the model's reading, one verdict that always runs; no verdict from searching files", () => {
+        const { source, wf } = load("discord-update-first-start.yml");
+        const inputs = (wf.on ?? wf[true as any]).workflow_dispatch.inputs;
+        // GitHub allows at most 10 workflow_dispatch inputs.
+        expect(Object.keys(inputs).length).toBeLessThanOrEqual(10);
+        expect(JSON.parse(inputs.cases.default)).toEqual(["cold", "running", "tray", "killed"]);
+        for (const os of ["mac", "win"]) {
+            expect(wf.jobs[os].strategy.matrix.case).toBe("${{ fromJSON(inputs.cases) }}");
+            expect(wf.jobs[os].strategy["fail-fast"]).toBe(false);
+        }
+        expect(wf.jobs.reading.strategy.matrix.os).toBe("${{ fromJSON(inputs.oses) }}");
+        expect(source).toContain("anthropics/claude-code-action@");
+        // A failed build still reaches the verdict and the relay.
+        expect(wf.jobs.verdict.if).toBe("always()");
+        expect(wf.jobs.verdict.needs).toEqual(["build", "mac", "win", "reading"]);
+        expect(source).toContain("node scripts/firstStartVerdict.mjs");
+        // Owner order 2026-12-21: no grep verdict on the built mod.
+        expect(source).not.toMatch(/grep -q/);
+        // The watch's memory comes only after the relay was told (review of 7b78ff0, item 6).
+        const steps = wf.jobs.verdict.steps as Array<Record<string, any>>;
+        const relay = steps.findIndex(s => s.id === "relay");
+        const told = steps.findIndex(s => String(s.with?.name ?? "").startsWith("watch-told-"));
+        expect(relay).toBeGreaterThan(-1);
+        expect(told).toBe(relay + 1);
+        expect(steps[told]!.if).toBe("inputs.watch_key != '' && steps.relay.outputs.outcome != ''");
+        // The check's scripts must be the format this workflow needs (the order of a change).
+        expect(source).toContain("m.HARNESS_FORMAT >= " + HARNESS_FORMAT);
+        // The watch key carries the Subline version after "+": the host is the part before it.
+        expect(source).toContain('H="${KEY%%+*}"; NEW="${H##*-}"');
+    });
+
+    it("the host watch: every 15 minutes, no budget, the live code", () => {
+        const { source } = load("discord-host-watch.yml");
+        const script = readFileSync(join(ROOT, ".github", "scripts", "discordHostWatch.mjs"), "utf8");
+        for (const gone of ["CAP", "STABLE_RESERVE", "EARLY_GAP_DAYS", "COST", "billed", "next/release-0.2.15"]) expect(script, gone).not.toContain(gone);
+        expect(script).toContain("liveLine(");
+        expect(source).toContain("fetch-depth: 0");
+        expect(source).not.toContain("HOST_WATCH_CODE_REF");
+        // A watch that could not look mails only when it repeats (review of 7b78ff0, item 8).
+        expect(source).toContain("node .github/scripts/hostWatchBroken.mjs");
+        // An unreadable manifest fails the watch step (after starting the others), so the broken-watch streak hears it;
+        // the hosts given up on are told even then (review round 4, B2).
+        const { wf } = load("discord-host-watch.yml");
+        const steps = wf.jobs.watch.steps as Array<Record<string, any>>;
+        expect(steps.find(s => s.name === "Tell the relay about hosts given up on")!.if).toBe("always() && inputs.dry_run != 'true'");
+        expect(steps.find(s => String(s.name).startsWith("Tell the relay that the watch could not look"))!.if).toBe("failure() && steps.watch.outcome == 'failure' && inputs.dry_run != 'true'");
+        expect(script).toContain("process.exitCode = 1");
+        expect(wf.jobs.watch["continue-on-error"]).toBe(true);
+        expect(source).not.toContain("update-unsure-watch-");
     });
 
     it("keepalive: one empty commit on this repo when main had none for 45 days, before GitHub's 60", () => {

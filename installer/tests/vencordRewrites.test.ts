@@ -27,7 +27,8 @@ describe("carryMarkerOnHostUpdate", () => {
     it("inserts the marker block right after the asar copy, in its own try", () => {
         const out = carryMarkerOnHostUpdate(PINNED);
         const copyAt = out.indexOf("copyFileSync(oldVencordAsar, newAppAsar);");
-        const markerAt = out.indexOf("subline-patch.json");
+        // (sublinePatchWinHost, earlier in the file, names the marker too: look after the copy.)
+        const markerAt = out.indexOf("subline-patch.json", copyAt);
         expect(copyAt).toBeGreaterThan(0);
         expect(markerAt).toBeGreaterThan(copyAt);
         // Its own try opens between the copy and the marker, and closes before
@@ -36,7 +37,7 @@ describe("carryMarkerOnHostUpdate", () => {
         expect(between).toContain("try {");
         const upstreamCatch = out.indexOf("[Vencord] Failed to repatch latest host update");
         expect(out.indexOf("[Subline] Could not carry the patch marker")).toBeLessThan(upstreamCatch);
-        expect(out).toContain("readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from \"original-fs\"");
+        expect(out).toContain("readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from \"original-fs\"");
         // Upstream's guard against overwriting an existing _app.asar is kept.
         expect(out).toContain("existsSync(newAppAsarBackup)) return;");
         expect(out).toContain("Detected Host Update");
@@ -161,7 +162,7 @@ describe("the quit hook (audit 2026-10-06 #28)", () => {
 
     it("sits inside upstream's Windows/Linux block, right after before-quit", () => {
         const out = carryMarkerOnHostUpdate(PINNED);
-        expect(out.indexOf("app.on(\"will-quit\"")).toBeGreaterThan(out.indexOf(BEFORE_QUIT_ANCHOR));
+        expect(out.indexOf("if (process.platform === \"win32\") app.on(\"will-quit\"")).toBeGreaterThan(out.indexOf(BEFORE_QUIT_ANCHOR));
         expect(out).toContain('import { spawn as sublineSpawn } from "child_process";');
         expect(out).toContain('if (process.platform === "win32") app.on("will-quit"');
     });

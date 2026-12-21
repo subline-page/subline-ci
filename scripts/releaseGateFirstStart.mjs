@@ -37,16 +37,19 @@ export const WORKFLOW = "discord-update-first-start.yml";
  * for exactly these trees decides: a newer red beats an older pass. PASS
  * needs it to have passed on both systems with both guards.
  */
+/** Every update path passed on both systems (since 0.2.19: a verdict without the cases, or with fewer, never passes). */
+export const GATE_CASES = ["cold", "running", "tray", "killed"];
+export const everyCase = v => GATE_CASES.every(c => Array.isArray(v?.cases) && v.cases.includes(c) && v.macCases?.[c] === "PASS" && v.winCases?.[c] === "PASS");
 export const isGateRun = v => !!v && !v.watchKey && v.channel === "stable" && Array.isArray(v.oses) && v.oses.includes("mac") && v.oses.includes("win");
 export function firstStartDecision(verdicts, want) {
     const mine = verdicts.filter(({ v }) => isGateRun(v) && v.installerTree === want.installerTree && v.srcTree === want.srcTree)
         .sort((a, b) => String(b.at ?? "").localeCompare(String(a.at ?? "")));
     if (mine.length === 0) return { ok: false, line: `first-start gate: STOP: no passing run of ${WORKFLOW} for this code (installer ${want.installerTree.slice(0, 10)}, src ${want.srcTree.slice(0, 10)})` };
     const { repo, run, v } = mine[0];
-    if (v.pass === true && v.channel === "stable" && v.mac === "PASS" && v.win === "PASS" && v.macGuard === "PASS" && v.winGuard === "PASS") {
+    if (v.pass === true && v.channel === "stable" && v.mac === "PASS" && v.win === "PASS" && v.macGuard === "PASS" && v.winGuard === "PASS" && everyCase(v)) {
         return { ok: true, line: `first-start gate: PASS (${repo} run ${run}, tested ${v.sha}; macOS ${v.macDetail?.from} -> ${v.macDetail?.to}, Windows ${v.winDetail?.from} -> ${v.winDetail?.to})` };
     }
-    return { ok: false, line: `first-start gate: STOP: ${repo} run ${run} (the newest for this code) tested it and did not pass: ${v.channel ?? "?"}, macOS ${v.mac} (guard ${v.macGuard ?? "not run"}), Windows ${v.win} (guard ${v.winGuard ?? "not run"})` };
+    return { ok: false, line: `first-start gate: STOP: ${repo} run ${run} (the newest for this code) tested it and did not pass: ${v.channel ?? "?"}, macOS ${v.mac} (guard ${v.macGuard ?? "not run"}), Windows ${v.win} (guard ${v.winGuard ?? "not run"})${everyCase(v) ? "" : `; every update path (${GATE_CASES.join(", ")}) must pass on both systems: macOS ${JSON.stringify(v.macCases ?? null)}, Windows ${JSON.stringify(v.winCases ?? null)}`}` };
 }
 
 async function main(argv) {
