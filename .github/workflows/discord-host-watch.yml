@@ -78,7 +78,7 @@ jobs:
           DRY: ${{ inputs.dry_run }}
         run: |
           if [ "$DRY" = true ]; then node .github/scripts/discordHostWatch.mjs --dry-run; else node .github/scripts/discordHostWatch.mjs; fi
-      - name: Tell the relay about hosts whose checks never reached a verdict
+      - name: Tell the relay about hosts given up on and manifests that could not be read
         if: inputs.dry_run != 'true'
         env:
           WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
@@ -93,23 +93,16 @@ jobs:
             echo "relay (event $n): HTTP $code"; [ "$code" = 200 ] || bad=$((bad + 1))
           done < "$EVENTS"
           [ "$bad" = 0 ]
-      - name: Tell the relay that the watch itself is broken (one mail a week at most)
+      - name: Tell the relay that the watch could not look (a mail only when it repeats)
         if: failure() && steps.watch.outcome == 'failure' && inputs.dry_run != 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
-          node -e '
-            const d = new Date(); const week = Math.floor((d - new Date(Date.UTC(d.getUTCFullYear(), 0, 1))) / 604800000);
-            console.log(JSON.stringify({ v: 1, kind: "human", track: "update", id: `update-unsure-watch-${d.getUTCFullYear()}-w${week}`, target: "main", runUrl: process.env.RUN_URL,
-              reason: "the host watch itself | The Discord host watch could not run, so new Discord versions are not being checked. See the run." }));
-          ' > "$RUNNER_TEMP/event.json"
-          tell() { printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --max-time 20 --retry 3 -o "$RUNNER_TEMP/answer.json" -w '%{http_code}' -H @- -H 'content-type: application/json' --data-binary @"$1" https://relay.subline.page/v1/watch/fix; }
-          code="$(tell "$RUNNER_TEMP/event.json")"
-          if [ "$code" = 400 ]; then
-            # A relay without track "update" yet: the same alarm on the patch track.
-            sed 's/"track":"update"/"track":"patch"/' "$RUNNER_TEMP/event.json" > "$RUNNER_TEMP/event-patch.json"
-            code="$(tell "$RUNNER_TEMP/event-patch.json")"
-          fi
+          node .github/scripts/hostWatchBroken.mjs > "$RUNNER_TEMP/event.json"
+          cat "$RUNNER_TEMP/event.json"
+          code="$(printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --max-time 20 --retry 3 -o /dev/null -w '%{http_code}' -H @- -H 'content-type: application/json' --data-binary @"$RUNNER_TEMP/event.json" https://relay.subline.page/v1/watch/fix)"
           echo "relay: HTTP $code"; [ "$code" = 200 ]

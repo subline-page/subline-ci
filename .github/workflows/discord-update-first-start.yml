@@ -192,7 +192,8 @@ jobs:
           CASE: ${{ matrix.case }}
         run: |
           O="$RUNNER_TEMP/out"; mkdir -p "$O"
-          NEW="${KEY##*-}"; [ -n "$KEY" ] || NEW=""
+          # The watch key is <channel>-<os>-<host>+<Subline version>: the host this run is for.
+          H="${KEY%%+*}"; NEW="${H##*-}"; [ -n "$KEY" ] || NEW=""
           GUARD=off; [ "$CASE" = cold ] && GUARD=on
           node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --case "$CASE" --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --base "$BASE" --guard "$GUARD" ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
           { echo "## macOS, case $CASE: Discord update, Subline in the first start"; echo ""; cat "$O/summary.md" 2>/dev/null || echo "No summary: the check crashed."; } >> "$GITHUB_STEP_SUMMARY"
@@ -233,7 +234,8 @@ jobs:
           CASE: ${{ matrix.case }}
         run: |
           O="$RUNNER_TEMP/out"; mkdir -p "$O"
-          NEW="${KEY##*-}"; [ -n "$KEY" ] || NEW=""
+          # The watch key is <channel>-<os>-<host>+<Subline version>: the host this run is for.
+          H="${KEY%%+*}"; NEW="${H##*-}"; [ -n "$KEY" ] || NEW=""
           GUARD=off; [ "$CASE" = cold ] && GUARD=on
           node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --case "$CASE" --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --guard "$GUARD" ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
           { echo "## Windows, case $CASE: Discord update, Subline in the first start"; echo ""; cat "$O/summary.md" 2>/dev/null || echo "No summary: the check crashed."; } >> "$GITHUB_STEP_SUMMARY"
@@ -295,11 +297,18 @@ jobs:
           read -r OLD NEW < <(node -e '
             const [ch, os, oldIn, key] = process.argv.slice(1);
             const p = os === "mac" ? "osx&arch=arm64" : "win&arch=x64";
-            fetch(`https://updates.discord.com/distributions/app/manifests/latest?channel=${ch}&platform=${p}`).then(r => r.json()).then(m => {
+            fetch(`https://updates.discord.com/distributions/app/manifests/latest?channel=${ch}&platform=${p}`).then(r => r.json()).then(async m => {
               const cmp = (a, b) => { const x = a.split(".").map(Number), y = b.split(".").map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
               const latest = m.full.host_version.join(".");
-              const old = oldIn && oldIn !== "auto" ? oldIn : (m.deltas ?? []).map(d => d.host_version.join(".")).sort(cmp).pop();
-              console.log(old, latest);
+              let old = oldIn && oldIn !== "auto" ? oldIn : (m.deltas ?? []).map(d => d.host_version.join(".")).sort(cmp).pop();
+              // No delta: the newest older host package on the CDN, as discordFirstStart.mjs --old auto picks it.
+              const cdn = `https://${ch}.dl2.discordapp.net/distro/app/${ch}/${os === "mac" ? "osx/universal" : "win/x64"}`;
+              const v = m.full.host_version;
+              for (let step = 1; !old && step <= 10 && v[2] - step >= 0; step++) {
+                const c = [v[0], v[1], v[2] - step].join(".");
+                if ((await fetch(`${cdn}/${c}/full.distro`, { method: "HEAD" })).ok) old = c;
+              }
+              console.log(old || "none", latest);
             });' "$CHANNEL" "$OS" "$OLD_IN" "$KEY")
           echo "old=$OLD" >> "$GITHUB_OUTPUT"; echo "new=$NEW" >> "$GITHUB_OUTPUT"
           node harness/scripts/discordHostCode.mjs collect --channel "$CHANNEL" --os "$OS" --old "$OLD" --new "$NEW" --dir "$GITHUB_WORKSPACE/judge" --esbuild "$RUNNER_TEMP/esb"
@@ -409,6 +418,7 @@ jobs:
             echo "### PROVEN: macOS launcher -> launcher ($CHANNEL $(node -p 'const d=require(process.argv[1]).macDetail; d.from+" -> "+d.to' "$RUNNER_TEMP/first-start-verdict.json")): Subline in the first start." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - name: Tell the relay when a watched update did not PASS
+        id: relay
         # Owner rule 2026-11-07: a check that found a problem tells the relay
         # and ends GREEN; the relay's one mail and owner-page row is the alarm.
         # One event per system that did not pass. The step fails only when the
@@ -421,7 +431,10 @@ jobs:
           BRANCH: ${{ inputs.code_ref }}
         run: |
           node .github/scripts/hostWatchEvent.mjs "$RUNNER_TEMP/first-start-verdict.json" "$RUN_URL" "$BRANCH" > "$RUNNER_TEMP/events.jsonl"
-          if [ ! -s "$RUNNER_TEMP/events.jsonl" ]; then echo "PASS: nothing to tell the relay." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          # The watch's memory (discordHostWatch.mjs): pass, fail (a break was told) or unsure (could not tell; retried).
+          outcome="$(node -e 'const ids = require("fs").readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l).id); console.log(ids.length === 0 ? "pass" : ids.some(i => i.startsWith("update-fail-")) ? "fail" : "unsure")' "$RUNNER_TEMP/events.jsonl")"
+          mkdir -p "$RUNNER_TEMP/told"; echo "$outcome" > "$RUNNER_TEMP/told/outcome.txt"
+          if [ ! -s "$RUNNER_TEMP/events.jsonl" ]; then echo "PASS: nothing to tell the relay." | tee -a "$GITHUB_STEP_SUMMARY"; echo "outcome=$outcome" >> "$GITHUB_OUTPUT"; exit 0; fi
           cat "$RUNNER_TEMP/events.jsonl"
           [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
           tell() { printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --max-time 20 --retry 3 -o "$RUNNER_TEMP/answer.json" -w '%{http_code}' -H @- -H 'content-type: application/json' --data-binary @"$1" https://relay.subline.page/v1/watch/fix; }
@@ -437,8 +450,19 @@ jobs:
             fi
             [ "$code" = 200 ] || bad=$((bad + 1))
           done < "$RUNNER_TEMP/events.jsonl"
-          [ "$bad" = 0 ] || { echo "::error::The relay was not told $bad of $n event(s)."; exit 1; }
-          echo "The relay was told: $n event(s), one owner-page row and one mail each." | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$bad" = 0 ] || { echo "::error::The relay was not told $bad of $n event(s): the watch checks this host again."; exit 1; }
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          echo "The relay was told: $n event(s), one owner-page row each (a break is mailed; a could-not-tell is mailed only when it repeats)." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The watch's memory (only once the relay was told)
+        # discordHostWatch.mjs counts a host as checked only with watch-told-pass
+        # or watch-told-fail; no artifact (the verdict script or the relay call
+        # failed) or watch-told-unsure means: check it again.
+        if: inputs.watch_key != '' && steps.relay.outputs.outcome != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: watch-told-${{ steps.relay.outputs.outcome }}
+          path: ${{ runner.temp }}/told/outcome.txt
+          retention-days: 90
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
