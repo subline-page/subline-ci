@@ -1,26 +1,46 @@
 # DISCORD UPDATE: SUBLINE IN THE FIRST START (real macOS and Windows runners).
 #
-# The owner's rule (2026-12-04): no Mac or Windows user may lose Subline
-# because of a Discord update; the FIRST start of the new Discord must already
-# have Subline. Each OS job performs one real Discord update with Discord's own
-# updater (scripts/discordFirstStart.mjs):
-#   old Discord (pinned with Discord's own pinned-manifest setting) -> Subline
-#   installed and patched with the product's own code -> unpinned cold start ->
-#   Discord installs the newer host into a new app-<v> folder and relaunches.
-# PASS only when the first process of the new Discord loaded Subline and
-# Discord is still running at the end.
+# The owner's rule (2026-12-04, 2026-12-21): no Mac or Windows user may lose
+# Subline because of a Discord update; the FIRST start of the new Discord must
+# already have Subline, on EVERY way a Discord update reaches a user. Each
+# system runs every case asked for (input cases), each on its own runner, with
+# Discord's own updater (scripts/discordFirstStart.mjs --case):
+#   cold     Discord not running: the splash finds the new host at a cold start.
+#   running  Discord running on the old host with Subline: its own update check
+#            installs the new host in the background ("host-updated"), then
+#            Discord's own "restart to update" (QUIT_AND_INSTALL).
+#   tray     the background update, minutes more running, app.quit() as the
+#            tray's Quit does, then the user's next start (their shortcut).
+#   killed   the background update, then Discord dies (no quit events), then the
+#            user's next start.
+# PASS for a case only when Subline's own code ran in the first main process of
+# the new host AND in its window (status.json launch record, tied to that
+# process), and Discord is still running at the end.
 #
-# The relay is never reached (hosts file). No login.
+# THE READING (job "reading", scripts/discordHostCode.mjs): the old and new
+# host's own code (app_bootstrap, desktop_core, the native updater pieces) from
+# Discord's CDN, diffed; a model (claude-code-action, read-only) says what the
+# update changed in how Discord updates, restarts, starts and loads, whether it
+# touches how Subline persists or loads, and which paths a run must exercise.
+# A path it names that no case covers makes the system NOT-COVERED (a failure);
+# a reading that could not be had is JUDGE-FAILED (never a pass).
+#
+# ONE VERDICT (scripts/firstStartVerdict.mjs): a system passes only when every
+# case passed and nothing is uncovered. The relay is never reached by Discord
+# (hosts file). No login.
 #
 # THE RELEASE GATE. scripts/releaseGateFirstStart.mjs reads the verdict
-# artifacts; publish-release.sh refuses to publish without a Stable PASS on
-# both OS for the release commit's installer/ and src/ trees.
+# artifacts; a release needs a Stable PASS on both systems (every case, both
+# guards) for the release commit's installer/ and src/ trees.
 #
 # THE HOST WATCH. discord-host-watch.yml starts this for every new Discord
-# host on Stable, PTB and Canary (one OS, watch_key set, macOS from an older
-# DMG so the update starts from Discord's launcher layout when the old host
-# has it). A result other than PASS goes to the relay (POST /v1/watch/fix,
-# track "update"): one owner-page row and one mail per watch_key.
+# host on Stable, PTB and Canary (one system, watch_key set, every case, the
+# live code). Any result other than PASS, on any system, goes to the relay
+# (POST /v1/watch/fix, track "update"): one owner-page row and one mail per
+# system and host. A build that failed is reported too (SETUP-FAILED).
+#
+# THE CHECK'S OWN SCRIPTS come from harness_ref (default main), the code under
+# test from code_ref: the live code is checked by today's harness.
 #
 # A run stays GREEN whatever happens (job-level continue-on-error on every
 # job; GitHub mails every red run, owner decision 2026-12-05). The verdict is
@@ -33,9 +53,9 @@ on:
   workflow_dispatch:
     inputs:
       code_ref:
-        description: "The Subline code to test (branch, tag or commit)"
+        description: "The Subline code to test (branch, tag or full commit)"
         required: true
-        default: next/release-0.2.15
+        default: main
       channel:
         description: "Discord channel: stable, ptb or canary"
         required: true
@@ -43,7 +63,7 @@ on:
       mac_old:
         description: "The old macOS Discord host to update from (auto: the one before the newest)"
         required: true
-        default: "0.0.424"
+        default: auto
       mac_base:
         description: "macOS DMG to install first: none (the old host's own DMG), auto (an older one) or a version"
         required: true
@@ -51,7 +71,7 @@ on:
       win_old:
         description: "The old Windows Discord host to update from (auto: the one before the newest)"
         required: true
-        default: "1.0.9270"
+        default: auto
       watch_key:
         description: "Set by discord-host-watch.yml (<channel>-<os>-<new host>). Empty when run by hand."
         required: false
@@ -60,6 +80,14 @@ on:
         description: 'JSON list: "mac", "win"'
         required: true
         default: '["mac","win"]'
+      cases:
+        description: 'JSON list of update paths: "cold", "running", "tray", "killed"'
+        required: true
+        default: '["cold","running","tray","killed"]'
+      harness_ref:
+        description: "The dev repo ref of this check's own scripts (scripts/discordFirstStart.mjs and friends)"
+        required: true
+        default: main
       strict:
         description: "true: a FAIL makes the run red"
         required: true
@@ -96,6 +124,17 @@ jobs:
           persist-credentials: false
       - name: Keep only the client code in the work tree (never relay/ or docs/)
         run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+      - name: Check out the check's own scripts (harness_ref)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          ref: ${{ inputs.harness_ref }}
+          path: harness
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        working-directory: harness
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
       - id: sha
         run: |
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -113,9 +152,10 @@ jobs:
           node_modules/.bin/tsc -p tsconfig.build.json --outDir "$RUNNER_TEMP/pack/dist" || exit 1
           node scripts/buildMod.mjs > "$RUNNER_TEMP/buildmod.log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/buildmod.log"; exit 1; }
           cp -R build/mod "$RUNNER_TEMP/pack/mod"
-          cp ../scripts/discordFirstStart.mjs ../scripts/firstStartProof.mjs "$RUNNER_TEMP/pack/"
-          grep -q "noteRendererStarted" "$RUNNER_TEMP/pack/mod/renderer.js" && echo "The mod stamps rendererAt from Discord's window (the gate needs it)." || { echo "The mod's renderer.js does not stamp rendererAt"; exit 1; }
-          grep -q "Gave Discord's desktop core Subline" "$RUNNER_TEMP/pack/mod/patcher.js" && grep -q "__sublineEntry" "$RUNNER_TEMP/pack/mod/patcher.js" && echo "The mod carries the macOS desktop_core hook and entry mode." || { echo "The mod lacks the macOS desktop_core hook"; exit 1; }
+          # The check's own scripts, from harness_ref. Whether the mod has what
+          # the check needs is decided by the real run (Subline's code stamping
+          # the first start), never by searching the built files.
+          for f in discordFirstStart.mjs firstStartProof.mjs firstStartCases.mjs discordUpdateEndpoint.mjs discordCdp.mjs; do cp "$GITHUB_WORKSPACE/harness/scripts/$f" "$RUNNER_TEMP/pack/" || exit 1; done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: subline-build
@@ -125,11 +165,16 @@ jobs:
         run: echo "built=true" >> "$GITHUB_OUTPUT"
 
   mac:
+    name: mac ${{ matrix.case }}
     needs: build
     if: needs.build.outputs.built == 'true' && contains(fromJSON(inputs.oses), 'mac')
     continue-on-error: ${{ inputs.strict != 'true' }}
     runs-on: macos-15
-    timeout-minutes: 55
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(inputs.cases) }}
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -138,33 +183,39 @@ jobs:
         with:
           name: subline-build
           path: ${{ runner.temp }}/pack
-      - name: Real Discord ${{ inputs.channel }} update ${{ inputs.mac_old }} -> latest
+      - name: Real Discord ${{ inputs.channel }} update ${{ inputs.mac_old }} -> latest (${{ matrix.case }})
         env:
           CHANNEL: ${{ inputs.channel }}
           OLD: ${{ inputs.mac_old }}
           BASE: ${{ inputs.mac_base }}
           KEY: ${{ inputs.watch_key }}
+          CASE: ${{ matrix.case }}
         run: |
           O="$RUNNER_TEMP/out"; mkdir -p "$O"
           NEW="${KEY##*-}"; [ -n "$KEY" ] || NEW=""
-          node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --base "$BASE" --guard on ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
-          { echo "## macOS: Discord update, Subline in the first start"; echo ""; cat "$O/summary.md" 2>/dev/null || echo "No summary: the check crashed."; } >> "$GITHUB_STEP_SUMMARY"
-          log show --last 40m --style compact --predicate '(process == "syspolicyd" OR process == "amfid" OR process == "taskgated") AND eventMessage CONTAINS[c] "discord"' 2>/dev/null | tail -n 400 > "$O/policy-log.txt" || true
-          echo "policy lines: $(wc -l < "$O/policy-log.txt")"
-          node -e 'const v=require(process.argv[1]); process.exit(v.result==="PASS"&&v.guardResult==="PASS"?0:1)' "$O/verdict.json"
+          GUARD=off; [ "$CASE" = cold ] && GUARD=on
+          node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --case "$CASE" --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --base "$BASE" --guard "$GUARD" ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
+          { echo "## macOS, case $CASE: Discord update, Subline in the first start"; echo ""; cat "$O/summary.md" 2>/dev/null || echo "No summary: the check crashed."; } >> "$GITHUB_STEP_SUMMARY"
+          log show --last 60m --style compact --predicate '(process == "syspolicyd" OR process == "amfid" OR process == "taskgated") AND eventMessage CONTAINS[c] "discord"' 2>/dev/null | tail -n 400 > "$O/policy-log.txt" || true
+          node -e 'const v=require(process.argv[1]); process.exit(v.result==="PASS"&&(v.case!=="cold"||v.guardResult==="PASS")?0:1)' "$O/verdict.json"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: first-start-mac
+          name: first-start-mac-${{ matrix.case }}
           path: ${{ runner.temp }}/out
           retention-days: 30
 
   win:
+    name: win ${{ matrix.case }}
     needs: build
     if: needs.build.outputs.built == 'true' && contains(fromJSON(inputs.oses), 'win')
     continue-on-error: ${{ inputs.strict != 'true' }}
     runs-on: windows-2022
-    timeout-minutes: 55
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(inputs.cases) }}
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -173,39 +224,161 @@ jobs:
         with:
           name: subline-build
           path: ${{ runner.temp }}/pack
-      - name: Real Discord ${{ inputs.channel }} update ${{ inputs.win_old }} -> latest
+      - name: Real Discord ${{ inputs.channel }} update ${{ inputs.win_old }} -> latest (${{ matrix.case }})
         shell: bash
         env:
           CHANNEL: ${{ inputs.channel }}
           OLD: ${{ inputs.win_old }}
           KEY: ${{ inputs.watch_key }}
+          CASE: ${{ matrix.case }}
         run: |
           O="$RUNNER_TEMP/out"; mkdir -p "$O"
           NEW="${KEY##*-}"; [ -n "$KEY" ] || NEW=""
-          node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --guard on ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
-          { echo "## Windows: Discord update, Subline in the first start"; echo ""; cat "$O/summary.md" 2>/dev/null || echo "No summary: the check crashed."; } >> "$GITHUB_STEP_SUMMARY"
-          node -e 'const v=require(process.argv[1]); process.exit(v.result==="PASS"&&v.guardResult==="PASS"?0:1)' "$O/verdict.json"
+          GUARD=off; [ "$CASE" = cold ] && GUARD=on
+          node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --case "$CASE" --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --guard "$GUARD" ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
+          { echo "## Windows, case $CASE: Discord update, Subline in the first start"; echo ""; cat "$O/summary.md" 2>/dev/null || echo "No summary: the check crashed."; } >> "$GITHUB_STEP_SUMMARY"
+          node -e 'const v=require(process.argv[1]); process.exit(v.result==="PASS"&&(v.case!=="cold"||v.guardResult==="PASS")?0:1)' "$O/verdict.json"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: first-start-win
+          name: first-start-win-${{ matrix.case }}
           path: ${{ runner.temp }}/out
           retention-days: 30
 
+  reading:
+    name: reading ${{ matrix.os }}
+    runs-on: ubuntu-24.04
+    # Always green; a reading that could not be had is JUDGE-FAILED in the verdict.
+    continue-on-error: true
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.oses) }}
+    steps:
+      - name: Check out the check's own scripts (harness_ref)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          ref: ${{ inputs.harness_ref }}
+          path: harness
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        working-directory: harness
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+      - name: Check out the code under test (Subline's persistence code, for the model)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          ref: ${{ inputs.code_ref }}
+          path: code
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        working-directory: code
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: The old and new host's own code from Discord's CDN, diffed
+        id: collect
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          OS: ${{ matrix.os }}
+          OLD_IN: ${{ matrix.os == 'mac' && inputs.mac_old || inputs.win_old }}
+          KEY: ${{ inputs.watch_key }}
+          CASES: ${{ inputs.cases }}
+        run: |
+          npm install --silent --no-save --prefix "$RUNNER_TEMP/esb" esbuild@0.25.0 > /dev/null 2>&1 || echo "esbuild not installed: the code is read as Discord ships it"
+          # The same hosts the cases use: new = the newest (the watch's key), old = the input or the newest's delta source.
+          read -r OLD NEW < <(node -e '
+            const [ch, os, oldIn, key] = process.argv.slice(1);
+            const p = os === "mac" ? "osx&arch=arm64" : "win&arch=x64";
+            fetch(`https://updates.discord.com/distributions/app/manifests/latest?channel=${ch}&platform=${p}`).then(r => r.json()).then(m => {
+              const cmp = (a, b) => { const x = a.split(".").map(Number), y = b.split(".").map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
+              const latest = m.full.host_version.join(".");
+              const old = oldIn && oldIn !== "auto" ? oldIn : (m.deltas ?? []).map(d => d.host_version.join(".")).sort(cmp).pop();
+              console.log(old, latest);
+            });' "$CHANNEL" "$OS" "$OLD_IN" "$KEY")
+          echo "old=$OLD" >> "$GITHUB_OUTPUT"; echo "new=$NEW" >> "$GITHUB_OUTPUT"
+          node harness/scripts/discordHostCode.mjs collect --channel "$CHANNEL" --os "$OS" --old "$OLD" --new "$NEW" --dir "$GITHUB_WORKSPACE/judge" --esbuild "$RUNNER_TEMP/esb"
+          node harness/scripts/discordHostCode.mjs brief --dir "$GITHUB_WORKSPACE/judge" --channel "$CHANNEL" --os "$OS" --old "$OLD" --new "$NEW" --code code --cases "$CASES"
+          {
+            echo 'brief<<SUBLINE_BRIEF_EOF'
+            # The model reads from the workspace: judge/ (Discord's code) and code/ (Subline's).
+            sed 's#^- diff/#- judge/diff/#; s#^- old/ and new/#- judge/old/ and judge/new/#' judge/brief.md
+            echo 'SUBLINE_BRIEF_EOF'
+          } >> "$GITHUB_OUTPUT"
+          echo "schema=$(node -e 'import(process.argv[1]).then(m => console.log(JSON.stringify(m.ANSWER_SCHEMA)))' "$GITHUB_WORKSPACE/harness/scripts/discordHostCode.mjs")" >> "$GITHUB_OUTPUT"
+      - name: The model reads the update (Claude Code, read-only)
+        id: judge1
+        if: steps.collect.outcome == 'success'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Started by the host watch (actor github-actions): the action refuses bots unless listed.
+          allowed_bots: github-actions
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.collect.outputs.brief }}
+          claude_args: |
+            --model sonnet
+            --max-turns 40
+            --allowedTools "Read,Grep,Glob"
+            --json-schema '${{ steps.collect.outputs.schema }}'
+      - name: The model reads the update, second try (the first gave no answer)
+        id: judge2
+        if: steps.collect.outcome == 'success' && steps.judge1.outputs.structured_output == ''
+        continue-on-error: true
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          allowed_bots: github-actions
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.collect.outputs.brief }}
+          claude_args: |
+            --model sonnet
+            --max-turns 40
+            --allowedTools "Read,Grep,Glob"
+            --json-schema '${{ steps.collect.outputs.schema }}'
+      - name: The reading (a failed judge is JUDGE-FAILED, never a pass)
+        if: always()
+        env:
+          A1: ${{ steps.judge1.outputs.structured_output }}
+          A2: ${{ steps.judge2.outputs.structured_output }}
+          OLD: ${{ steps.collect.outputs.old }}
+          NEW: ${{ steps.collect.outputs.new }}
+          OS: ${{ matrix.os }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/reading"
+          if [ -n "$A1" ]; then printf '%s' "$A1" > "$RUNNER_TEMP/answer.json"; else printf '%s' "$A2" > "$RUNNER_TEMP/answer.json"; fi
+          node harness/scripts/discordHostCode.mjs decide --answer "$RUNNER_TEMP/answer.json" --out "$RUNNER_TEMP/reading/reading.json" --old "$OLD" --new "$NEW"
+          cp judge/brief.md judge/diff/files.txt "$RUNNER_TEMP/reading/" 2>/dev/null || true
+          { echo "## The model's reading ($OS ${OLD:-?} -> ${NEW:-?})"; echo '```'; cat "$RUNNER_TEMP/reading/reading.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: host-reading-${{ matrix.os }}
+          path: ${{ runner.temp }}/reading
+          retention-days: 30
+
   verdict:
-    needs: [build, mac, win]
-    if: always() && needs.build.outputs.built == 'true'
+    needs: [build, mac, win, reading]
+    # Always, a failed build included: every non-PASS reaches the relay.
+    if: always()
     runs-on: ubuntu-24.04
     # Always green: GitHub mails the owner every red run (owner decision
     # 2026-12-05). A failed step still shows red in the run and its summary.
     continue-on-error: true
     timeout-minutes: 5
     steps:
-      - name: Check out this workflow's helper scripts
+      - name: Check out this workflow's helper scripts (harness_ref)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: surfer05/subline-dev
           token: ${{ secrets.DEV_PUSH_TOKEN }}
+          ref: ${{ inputs.harness_ref }}
           persist-credentials: false
       - name: Keep only the client code in the work tree (never relay/ or docs/)
         run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
@@ -213,67 +386,62 @@ jobs:
         with:
           pattern: first-start-*
           path: ${{ runner.temp }}/v
-      - name: One verdict for the release gate
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: host-reading-*
+          path: ${{ runner.temp }}/v
+      - name: One verdict (every case, the reading)
         env:
           SHA: ${{ needs.build.outputs.sha }}
           INSTALLER_TREE: ${{ needs.build.outputs.installer_tree }}
           SRC_TREE: ${{ needs.build.outputs.src_tree }}
+          BUILT: ${{ needs.build.outputs.built }}
           REF: ${{ inputs.code_ref }}
           CHANNEL: ${{ inputs.channel }}
           OSES: ${{ inputs.oses }}
+          CASES: ${{ inputs.cases }}
           WATCH_KEY: ${{ inputs.watch_key }}
         run: |
-          node -e '
-            const fs = require("fs"), path = require("path");
-            const dir = process.argv[1];
-            const read = os => { try { return JSON.parse(fs.readFileSync(path.join(dir, "first-start-" + os, "verdict.json"), "utf8")); } catch { return null; } };
-            const mac = read("mac"), win = read("win");
-            const ran = JSON.parse(process.env.OSES);
-            const detail = x => x ? { from: x.old, to: x.firstNew && x.firstNew.version, base: x.base, path: x.path || null, notes: x.notes || [] } : null;
-            const v = { sha: process.env.SHA, installerTree: process.env.INSTALLER_TREE, srcTree: process.env.SRC_TREE, ref: process.env.REF, at: new Date().toISOString(),
-              channel: process.env.CHANNEL, watchKey: process.env.WATCH_KEY || null, oses: ran,
-              mac: mac ? mac.result : (ran.includes("mac") ? "MISSING" : "NOT-RUN"), win: win ? win.result : (ran.includes("win") ? "MISSING" : "NOT-RUN"),
-              macDetail: detail(mac), winDetail: detail(win),
-              macGuard: mac ? (mac.guardResult || "MISSING") : "NOT-RUN", winGuard: win ? (win.guardResult || "MISSING") : "NOT-RUN" };
-            v.launcherToLauncher = !!(mac && mac.result === "PASS" && mac.path === "launcher->launcher");
-            // The release gate: Stable, both systems.
-            // 0.2.15: and the guard repaired a real update and a fresh install on both.
-            v.pass = v.channel === "stable" && v.mac === "PASS" && v.win === "PASS" && v.macGuard === "PASS" && v.winGuard === "PASS";
-            fs.writeFileSync(path.join(dir, "first-start-verdict.json"), JSON.stringify(v, null, 2));
-            console.log(JSON.stringify(v));
-          ' "$RUNNER_TEMP/v"
-          { echo "## Verdict for ${{ inputs.code_ref }} (${{ needs.build.outputs.sha }})"; echo '```'; cat "$RUNNER_TEMP/v/first-start-verdict.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          if node -e 'process.exit(require(process.argv[1]).launcherToLauncher ? 0 : 1)' "$RUNNER_TEMP/v/first-start-verdict.json"; then
-            echo "### PROVEN: macOS launcher -> launcher ($CHANNEL $(node -p 'const d=require(process.argv[1]).macDetail; d.from+" -> "+d.to' "$RUNNER_TEMP/v/first-start-verdict.json")): Subline in the first start." | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/v"
+          node scripts/firstStartVerdict.mjs "$RUNNER_TEMP/v" > "$RUNNER_TEMP/first-start-verdict.json"
+          { echo "## Verdict for ${{ inputs.code_ref }} (${{ needs.build.outputs.sha }})"; echo '```'; cat "$RUNNER_TEMP/first-start-verdict.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if node -e 'process.exit(require(process.argv[1]).launcherToLauncher ? 0 : 1)' "$RUNNER_TEMP/first-start-verdict.json"; then
+            echo "### PROVEN: macOS launcher -> launcher ($CHANNEL $(node -p 'const d=require(process.argv[1]).macDetail; d.from+" -> "+d.to' "$RUNNER_TEMP/first-start-verdict.json")): Subline in the first start." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - name: Tell the relay when a watched update did not PASS
         # Owner rule 2026-11-07: a check that found a problem tells the relay
         # and ends GREEN; the relay's one mail and owner-page row is the alarm.
-        # The step fails only when the relay could not be told (the run stays
-        # green, job-level continue-on-error). Secret on stdin, never argv.
+        # One event per system that did not pass. The step fails only when the
+        # relay could not be told (the run stays green, job-level
+        # continue-on-error). Secret on stdin, never argv.
         if: inputs.watch_key != ''
         env:
           WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           BRANCH: ${{ inputs.code_ref }}
         run: |
-          node "$GITHUB_WORKSPACE/.github/scripts/hostWatchEvent.mjs" "$RUNNER_TEMP/v/first-start-verdict.json" "$RUN_URL" "$BRANCH" > "$RUNNER_TEMP/event.json"
-          if [ ! -s "$RUNNER_TEMP/event.json" ]; then echo "PASS: nothing to tell the relay." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
-          cat "$RUNNER_TEMP/event.json"
+          node .github/scripts/hostWatchEvent.mjs "$RUNNER_TEMP/first-start-verdict.json" "$RUN_URL" "$BRANCH" > "$RUNNER_TEMP/events.jsonl"
+          if [ ! -s "$RUNNER_TEMP/events.jsonl" ]; then echo "PASS: nothing to tell the relay." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          cat "$RUNNER_TEMP/events.jsonl"
           [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
           tell() { printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --max-time 20 --retry 3 -o "$RUNNER_TEMP/answer.json" -w '%{http_code}' -H @- -H 'content-type: application/json' --data-binary @"$1" https://relay.subline.page/v1/watch/fix; }
-          code="$(tell "$RUNNER_TEMP/event.json")"; echo "relay: HTTP $code $(cat "$RUNNER_TEMP/answer.json" 2>/dev/null)"
-          if [ "$code" = 400 ]; then
-            # A relay deployed before track "update" (relay/src/fixes.ts) refuses it:
-            # the same alarm on the existing patch track, so the owner still gets it.
-            node -e 'const fs=require("fs"); const e=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); e.track="patch"; fs.writeFileSync(process.argv[2], JSON.stringify(e));' "$RUNNER_TEMP/event.json" "$RUNNER_TEMP/event-patch.json"
-            code="$(tell "$RUNNER_TEMP/event-patch.json")"; echo "relay (patch track): HTTP $code $(cat "$RUNNER_TEMP/answer.json" 2>/dev/null)"
-            echo "Note: the relay does not know track \"update\" yet (deploy relay/ from next/release-0.2.15); the alarm went on the patch track." | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-          [ "$code" = 200 ] || { echo "::error::The relay was not told (HTTP $code)."; exit 1; }
-          echo "The relay was told: one mail and one owner-page row." | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          bad=0; n=0
+          while IFS= read -r line; do
+            n=$((n + 1)); printf '%s' "$line" > "$RUNNER_TEMP/event-$n.json"
+            code="$(tell "$RUNNER_TEMP/event-$n.json")"; echo "relay (event $n): HTTP $code $(cat "$RUNNER_TEMP/answer.json" 2>/dev/null)"
+            if [ "$code" = 400 ]; then
+              # A relay deployed before track "update" (relay/src/fixes.ts) refuses it:
+              # the same alarm on the existing patch track, so the owner still gets it.
+              node -e 'const fs=require("fs"); const e=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); e.track="patch"; fs.writeFileSync(process.argv[2], JSON.stringify(e));' "$RUNNER_TEMP/event-$n.json" "$RUNNER_TEMP/event-$n-patch.json"
+              code="$(tell "$RUNNER_TEMP/event-$n-patch.json")"; echo "relay (event $n, patch track): HTTP $code"
+            fi
+            [ "$code" = 200 ] || bad=$((bad + 1))
+          done < "$RUNNER_TEMP/events.jsonl"
+          [ "$bad" = 0 ] || { echo "::error::The relay was not told $bad of $n event(s)."; exit 1; }
+          echo "The relay was told: $n event(s), one owner-page row and one mail each." | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: first-start-verdict
-          path: ${{ runner.temp }}/v/first-start-verdict.json
+          path: ${{ runner.temp }}/first-start-verdict.json
           retention-days: 90
