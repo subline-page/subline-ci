@@ -312,7 +312,7 @@ jobs:
         run: |
           # Never fails the run: the feed is out. The mail says what the store did.
           node scripts/cwsPublish.mjs --zip "$FILES/subline-chromium-$VERSION.zip" --version "$VERSION" --item "$STORE_ID" --out cws.json \
-            || echo '{"line":"Chrome Web Store: the upload step crashed. Dispatch store-upload.yml with this version."}' > cws.json
+            || echo '{"line":"Chrome Web Store: the upload step crashed. store-upload.yml tries again by itself every hour."}' > cws.json
           echo "line=$(node -p 'require("./cws.json").line')" >> "$GITHUB_OUTPUT"
 
       - name: main's version follows (its next release must be higher)

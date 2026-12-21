@@ -182,7 +182,7 @@ describe("Chrome Web Store upload", () => {
         expect(cwsLine(r, "0.2.12")).toContain("waiting for the secrets");
         // Never a manual upload (owner, 2026-12-19): the retry is a workflow dispatch.
         expect(cwsLine(r, "0.2.12")).toContain("dispatch store-upload.yml with version 0.2.12");
-        expect(cwsLine({ state: "failed", why: "x" }, "0.2.12")).toContain("Dispatch store-upload.yml with version 0.2.12");
+        expect(cwsLine({ state: "failed", why: "x" }, "0.2.12")).toContain("store-upload.yml tries again by itself every hour");
         expect(cwsLine(r, "0.2.12") + cwsLine({ state: "failed", why: "x" }, "0.2.12")).not.toMatch(/by hand/);
     });
     it("uploads, waits for the upload, checks the version, publishes", async () => {

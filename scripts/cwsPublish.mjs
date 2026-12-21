@@ -78,6 +78,11 @@ export async function cwsEnsure({ zip, version, item, env, fetchFn = fetch, slee
         const submitted = revisionVersion(st.json?.submittedItemRevisionStatus);
         if (published && cmpVersion(published, version) >= 0) return { state: "already", why: null, where: "published", crxVersion: published };
         if (submitted && cmpVersion(submitted, version) >= 0) return { state: "already", why: null, where: "in review", crxVersion: submitted, itemState: st.json?.submittedItemRevisionStatus?.state ?? null };
+        // An older version is still in Google's review: the store refuses any
+        // upload until that review ends. Nothing is sent; store-upload.yml's
+        // hourly run sends this version once the review is over.
+        const reviewState = st.json?.submittedItemRevisionStatus?.state ?? null;
+        if (submitted && reviewState === "PENDING_REVIEW") return { state: "queued", why: `${submitted} is in review`, crxVersion: submitted, itemState: reviewState };
     } catch (e) {
         return { state: "failed", why: `network: ${clip(e?.message ?? e)}` };
     }
@@ -122,7 +127,8 @@ export function cwsLine(r, version) {
     if (r.state === "already") return `Chrome Web Store: ${r.crxVersion} is ${r.where} already (nothing sent).`;
     if (r.state === "submitted") return `Chrome Web Store: add-on ${version} uploaded and submitted (${r.itemState ?? "in review"}). Google reviews it; users get it after that.`;
     if (r.state === "waiting") return `Chrome Web Store: waiting for the secrets, nothing was sent (${r.why} in subline-page/subline-ci). Then dispatch store-upload.yml with version ${version}.`;
-    return `Chrome Web Store: the upload FAILED (${r.why}). Dispatch store-upload.yml with version ${version} to try again.`;
+    if (r.state === "queued") return `Chrome Web Store: ${r.crxVersion} is still in Google's review, so ${version} waits. store-upload.yml sends it by itself within an hour after that review ends.`;
+    return `Chrome Web Store: the upload FAILED (${r.why}). store-upload.yml tries again by itself every hour.`;
 }
 
 async function main(argv) {

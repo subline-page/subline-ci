@@ -229,7 +229,7 @@ describe("the workflow: every check before the first public change", () => {
         expect(step("cws").if).toContain("steps.publish.outcome == 'success'");
         expect(Object.keys(step("cws").env)).toEqual(expect.arrayContaining(["CWS_CLIENT_ID", "CWS_CLIENT_SECRET", "CWS_REFRESH_TOKEN", "CWS_PUBLISHER_ID"]));
         expect(SOURCE.match(/secrets\.CWS_/g)).toHaveLength(4);
-        expect(step("cws").run).toContain("Dispatch store-upload.yml");
+        expect(step("cws").run).toContain("store-upload.yml tries again by itself every hour");
     });
     it("the publish is publish-hotfix.sh, labelled a release from main; a dry run publishes nothing", () => {
         expect(step("publish").env.RELEASE_KIND).toBe("release from main");
@@ -477,6 +477,18 @@ describe("R2 a re-dispatch after the release went out finishes the store and the
         const r = await cwsEnsure({ zip, version: "0.2.17", item: "i", env, fetchFn: s.fetchFn });
         expect(r).toMatchObject({ state: "already", where: "in review" });
         expect(s.calls.some(c => c.includes(":upload"))).toBe(false);
+    });
+    it("an OLDER version is still in review: nothing is sent, queued for the hourly run", async () => {
+        const s = store({ publishedItemRevisionStatus: ch("0.2.16"), submittedItemRevisionStatus: { state: "PENDING_REVIEW", ...ch("0.2.17") } });
+        const r = await cwsEnsure({ zip, version: "0.2.18", item: "i", env, fetchFn: s.fetchFn });
+        expect(r).toMatchObject({ state: "queued", crxVersion: "0.2.17" });
+        expect(s.calls.some(c => c.includes(":upload") || c.includes(":publish"))).toBe(false);
+        expect(cwsLine(r, "0.2.18")).toContain("0.2.17 is still in Google's review, so 0.2.18 waits");
+    });
+    it("an older version was rejected (no longer in review): it uploads", async () => {
+        const s = store({ publishedItemRevisionStatus: ch("0.2.16"), submittedItemRevisionStatus: { state: "REJECTED", ...ch("0.2.16") } });
+        const r = await cwsEnsure({ zip, version: "0.2.17", item: "i", env, fetchFn: s.fetchFn, sleep: async () => {} });
+        expect(r.state).toBe("submitted");
     });
     it("the store is behind (a run cut off before its store step): it uploads", async () => {
         const s = store({ publishedItemRevisionStatus: ch("0.2.16") });

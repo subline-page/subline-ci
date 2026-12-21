@@ -1,18 +1,26 @@
-# Uploads one released add-on zip to the Chrome Web Store and submits it for
-# review (scripts/cwsPublish.mjs, the same step patch-fix-publish.yml and
-# release-publish.yml run after the feed). Dispatch it with the version after
-# a release from the owner's Mac (scripts/publish-release.sh has no store
-# step), or to retry a store step that failed. Nothing else is done by hand.
+# Keeps the Chrome Web Store on the live release's add-on (scripts/cwsPublish.mjs
+# --ensure, the same step release-publish.yml runs after the feed).
+# EVERY HOUR BY ITSELF (2026-12-21): it reads the latest release's version and
+# sends that add-on only when the store is behind. A store step that failed, or
+# that waited because an older version was still in Google's review, is
+# finished by the next hourly run. Nobody dispatches it by hand; a dispatch
+# with a version still works.
 # The CWS_* secrets are set in this repo (since 2026-12-11).
 # The zip comes from the public release subline-page/subline v<version>.
 # Never prints a secret; the run stays green, the RESULT line says what happened.
 name: store-upload
 on:
+  schedule:
+    - cron: "41 * * * *"
   workflow_dispatch:
     inputs:
       version:
-        description: "Subline version whose add-on zip goes to the store, e.g. 0.2.15"
-        required: true
+        description: "Subline version whose add-on zip goes to the store, e.g. 0.2.15 (empty: the latest release)"
+        required: false
+        default: ""
+concurrency:
+  group: store-upload
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -20,7 +28,7 @@ jobs:
     continue-on-error: true
     runs-on: ubuntu-latest
     env:
-      VERSION: ${{ inputs.version }}
+      INPUT_VERSION: ${{ inputs.version }}
       STORE_ID: eenbmffpbhjoadmigpnhidcoafmcncaa
     steps:
       # This public repo itself: scripts/cwsPublish.mjs needs only Node.
@@ -32,6 +40,12 @@ jobs:
           node-version: 22
       - name: The add-on zip from the release
         run: |
+          VERSION="$INPUT_VERSION"
+          if [ -z "$VERSION" ]; then
+            VERSION=$(curl -sSfL https://github.com/subline-page/subline/releases/latest/download/subline-release.json | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const v=JSON.parse(d).pluginVersion;if(typeof v!=="string")process.exit(1);console.log(v)})') \
+              || { echo "RESULT: FAIL. The latest release's version could not be read; the next hourly run tries again."; exit 1; }
+          fi
+          export VERSION; echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           case "$VERSION" in [0-9]*.[0-9]*.[0-9]*) ;; *) echo "RESULT: FAIL. Not a version: $VERSION"; exit 1;; esac
           curl -sSfL -o "$RUNNER_TEMP/addon.zip" "https://github.com/subline-page/subline/releases/download/v$VERSION/subline-chromium-$VERSION.zip" \
             || { echo "RESULT: FAIL. No subline-chromium-$VERSION.zip on release v$VERSION."; exit 1; }
@@ -43,8 +57,8 @@ jobs:
           CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
           CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
         run: |
-          node scripts/cwsPublish.mjs --zip "$RUNNER_TEMP/addon.zip" --version "$VERSION" --item "$STORE_ID" --out cws.json || true
+          node scripts/cwsPublish.mjs --ensure --zip "$RUNNER_TEMP/addon.zip" --version "$VERSION" --item "$STORE_ID" --out cws.json || true
           [ -s cws.json ] || { echo "RESULT: FAIL. The upload step wrote no result."; exit 1; }
           state=$(node -p 'require("./cws.json").state')
           echo "RESULT: $state. $(node -p 'require("./cws.json").line')"
-          [ "$state" = submitted ]
+          case "$state" in submitted|already|queued) ;; *) exit 1;; esac
