@@ -1,6 +1,6 @@
 {
     "name": "@subline/installer",
-    "version": "0.2.20",
+    "version": "0.2.22",
     "private": true,
     "type": "module",
     "description": "Subline, the one-click Discord translation installer",

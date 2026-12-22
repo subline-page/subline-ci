@@ -315,24 +315,48 @@ jobs:
             || echo '{"line":"Chrome Web Store: the upload step crashed. store-upload.yml tries again by itself every hour."}' > cws.json
           echo "line=$(node -p 'require("./cws.json").line')" >> "$GITHUB_OUTPUT"
 
-      - name: main's version follows (its next release must be higher)
+      # THE FIX GOES TO MAIN TOO (2026-12-21: 0.2.21 bumped main's version but
+      # left its Canary fix out, so main's next release would have dropped it).
+      # The fix commits (base..fix of the draft) are cherry-picked onto main
+      # first, then main's version follows. A fix main has already (a re-run)
+      # is not picked twice. A conflict leaves main as it was and says so loud;
+      # the release gate's patch check would still refuse a main without it.
+      - name: main gets the fix, and its version follows (its next release must be higher)
         if: env.DRILL != 'true' && steps.draft.outcome == 'success' && steps.live.outcome == 'success' && (steps.live.outputs.already == 'true' || steps.publish.outcome == 'success')
         env:
           PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
           VERSION: ${{ steps.draft.outputs.version }}
+          BASE: ${{ steps.draft.outputs.base }}
+          FIX: ${{ steps.draft.outputs.fix }}
         run: |
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
           git checkout --quiet -B main origin/main
+          who=(-c user.name="Subline patch fix" -c user.email="patch-fix@users.noreply.github.com")
+          changed=0
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --quiet "https://github.com/$DEV_REPO.git" "$FIX" || true
+          out=$(bash scripts/fixToMain.sh "$BASE" "$FIX") && rc=0 || rc=$?  # the step runs with bash -e
+          case "$rc" in
+            0) echo "main: $out"; [ "$out" = "picked 0" ] || changed=1 ;;
+            3) echo "::error::The patch fix does not apply to main ($out): main does NOT have it. Cherry-pick $BASE..$FIX onto main by hand before the next release." ;;
+            *) echo "::error::The fix commit $FIX could not be read: main does NOT have this patch fix. Cherry-pick $BASE..$FIX onto main before the next release." ;;
+          esac
           cur=$(node -p 'require("./package.json").version')
           higher=$(node -e 'const p=v=>v.split(".").map(Number);const [a,b]=process.argv.slice(1).map(p);console.log(a[0]-b[0]||a[1]-b[1]||a[2]-b[2])' "$VERSION" "$cur")
           if [ "$higher" -gt 0 ]; then
             node scripts/compat.mjs bump --version "$VERSION"
             node scripts/stampBuild.mjs
             git add package.json installer/package.json installer/scripts/webManifest.mjs src/userplugins/vcTranslate/buildStamp.ts
-            git -c user.name="Subline patch fix" -c user.email="patch-fix@users.noreply.github.com" commit --quiet -m "Version $VERSION: the patch fix went out; main's next release must be higher"
-            auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
-            echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
+            git "${who[@]}" commit --quiet -m "Version $VERSION: the patch fix went out; main's next release must be higher"
+            changed=1
+          elif [ "$changed" = 1 ]; then
+            node scripts/stampBuild.mjs
+            git add src/userplugins/vcTranslate/buildStamp.ts
+            git diff --cached --quiet || git "${who[@]}" commit --quiet -m "Stamp after the patch fix $FIX"
+          fi
+          if [ "$changed" = 1 ]; then
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet "https://github.com/$DEV_REPO.git" "HEAD:refs/heads/main" \
-              || echo "::warning::main moved meanwhile; bump its version to $VERSION or higher by hand before the next release."
+              || echo "::error::main moved meanwhile: main does NOT have the patch fix $BASE..$FIX or the version $VERSION. Do both before the next release."
           fi
 
       - name: Tidy up and check again

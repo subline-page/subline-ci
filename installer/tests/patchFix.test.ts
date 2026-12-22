@@ -366,7 +366,7 @@ describe("the drill (patch-fix.yml target drill; patch-fix-publish.yml drill-* i
         expect(pub.wf.jobs.publish.env.DRILL).toBe("${{ startsWith(inputs.candidate, 'drill-') }}");
         expect(s.find(x => x.id === "publish")!.run).toContain("DRY_RUN=1 bash scripts/publish-hotfix.sh");
         expect(s.find(x => x.id === "cws")!.if).toContain("env.DRILL != 'true'");
-        expect(s.find(x => x.name?.startsWith("main's version follows"))!.if).toContain("env.DRILL != 'true'");
+        expect(s.find(x => x.name?.startsWith("main gets the fix"))!.if).toContain("env.DRILL != 'true'");
         const tidy = s.find(x => x.name === "Tidy up and check again")!.run as string;
         expect(tidy.indexOf("exit 0")).toBeLessThan(tidy.indexOf("gh workflow run patch-check.yml"));
     });

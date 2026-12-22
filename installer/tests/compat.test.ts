@@ -644,7 +644,7 @@ describe("the workflows of the compatibility track", () => {
             const pub = String(steps.find(s => s.id === "publish")!.if);
             for (const id of checks.slice(0, -1)) expect(pub, id).toContain(`steps.${id}.outcome == 'success'`);
             expect(String(steps.find(s => s.id === "cws")!.if)).toContain("steps.publish.outcome == 'success'");
-            for (const n of ["main's version follows (its next release must be higher)", "Tidy up and check again"]) expect(String(steps.find(s => s.name === n)!.if), n).toContain("steps.publish.outcome == 'success'");
+            for (const n of ["main gets the fix, and its version follows (its next release must be higher)", "Tidy up and check again"]) expect(String(steps.find(s => s.name === n)!.if), n).toContain("steps.publish.outcome == 'success'");
             expect(steps.find(s => s.name === "Tell the relay")!["continue-on-error"]).toBeUndefined();
         });
         it("the store after the feed, its secrets in its step only, and it never fails the run", () => {

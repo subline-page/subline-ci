@@ -207,6 +207,7 @@ export function makeStubTransport(o) {
             return { ok: true, results, quotaLimitPerMinute: 60, serverNow: now() };
         },
         async relayStatus() { note("relayStatus", {}); return status(); },
+        async relayCause() { note("relayCause", {}); return "later"; },
         async relayLink() { note("relayLink", {}); return unavailable(); },
         async relayLinkPoll() { note("relayLinkPoll", {}); return unavailable(); },
         async relayMoveStart() { note("relayMoveStart", {}); return unavailable(); },
