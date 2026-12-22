@@ -44,6 +44,17 @@ describe("scripts/fixToMain.sh: an auto-fix lands on main too (0.2.21 left main 
         expect(r.g("rev-parse", "HEAD")).toBe(r.mainHead);
         expect(r.g("status", "--porcelain")).toBe("");
     });
+    it("main has the same change already without the -x line (a fix reused from main): nothing picked, no conflict", () => {
+        const r = repo();
+        writeFileSync(join(r.d, "rewrites.mjs"), "a\nb\nc\nFIX\n");
+        r.g("commit", "-qam", "same change on main");
+        const head = r.g("rev-parse", "HEAD");
+        const res = r.run();
+        expect(res.status).toBe(0);
+        expect(res.stdout.trim()).toBe("picked 0");
+        expect(r.g("rev-parse", "HEAD")).toBe(head);
+        expect(r.g("status", "--porcelain")).toBe("");
+    });
     it("an unreadable commit exits 4 and touches nothing", () => {
         const r = repo();
         const res = spawnSync("bash", [SCRIPT, r.base, "0".repeat(40)], { cwd: r.d, encoding: "utf8" });

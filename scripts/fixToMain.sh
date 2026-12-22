@@ -14,6 +14,9 @@ for c in $(git rev-list --reverse "$BASE..$FIX"); do
   if git log --format=%B "$start" | grep -q "cherry picked from commit $c"; then continue; fi
   if git -c user.name="Subline patch fix" -c user.email="patch-fix@users.noreply.github.com" cherry-pick -x "$c" >/dev/null 2>&1; then
     picked=$((picked + 1))
+  elif git diff --quiet && git diff --cached --quiet; then
+    # Empty: main has this change already without the -x line (a fix reused from main).
+    git cherry-pick --skip >/dev/null 2>&1 || git cherry-pick --abort >/dev/null 2>&1 || true
   else
     git cherry-pick --abort >/dev/null 2>&1 || true
     git reset --quiet --hard "$start"

@@ -136,6 +136,15 @@ const HELPER_UPGRADE_STUB = `
 export const upgradeHelper = async () => "no-helper";
 `;
 
+/**
+ * causeSources.ts (0.2.20) reads the desktop helper's files beside the app
+ * (node:crypto, node:fs) for the cause report. A browser has no helper and no
+ * such files: the report says so (no sections), as on a computer without them.
+ */
+const CAUSE_SOURCES_STUB = `
+export const readCauseSourcesSync = () => ({ os: "other", host: { running: null, newest: null }, sections: {} });
+`;
+
 /** Plain, unminified: a store reviewer can read every line of it. */
 async function bundleBackground(outfile) {
     const esbuild = await import(pathToFileURL(join(VENCORD_DIR, "node_modules", "esbuild", "lib", "main.js")).href);
@@ -147,11 +156,13 @@ async function bundleBackground(outfile) {
             build.onResolve({ filter: /^\.\/engines\/(claude|gemini|groq)$/ }, args => ({ path: "key-engine", namespace: "subline-stub" }));
             build.onResolve({ filter: /^\.\/helperKick$/ }, () => ({ path: "helper-kick", namespace: "subline-stub" }));
             build.onResolve({ filter: /^\.\/helperUpgrade$/ }, () => ({ path: "helper-upgrade", namespace: "subline-stub" }));
+            build.onResolve({ filter: /^\.\/causeSources$/ }, () => ({ path: "cause-sources", namespace: "subline-stub" }));
             build.onLoad({ filter: /.*/, namespace: "subline-stub" }, args => ({
                 contents: args.path === "@utils/Logger" ? LOGGER_STUB
                     : args.path === "key-engine" ? keyEngineStub()
                         : args.path === "helper-kick" ? HELPER_KICK_STUB
                             : args.path === "helper-upgrade" ? HELPER_UPGRADE_STUB
+                            : args.path === "cause-sources" ? CAUSE_SOURCES_STUB
                             : NODE_STUB,
                 loader: "js"
             }));
