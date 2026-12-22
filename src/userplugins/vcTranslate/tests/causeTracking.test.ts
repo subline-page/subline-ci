@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { validateCauseReport } from "../../../../relay/src/causeChain";
 import { buildCauseJson, createCauseReporter, type CauseReportDeps, ERROR_DELAY_MS, ERROR_GAP_MS, MAX_JSON, START_DELAY_MS } from "../causeReport";
 import { factOf, readCauseSourcesSync } from "../causeSources";
+import { causeFixture } from "./causeFixture";
 import {
     __decisionState, __resetDecisionLog, cleanFields, closeCounts, count, DECISION_STORE_KEY, type DecisionLogDeps, idTag, LOG_MAX, markDecisionsSent,
     pendingDecisions, startDecisionLog, track
@@ -89,30 +90,7 @@ describe("decision log: only codes and counts", () => {
 });
 
 describe("cause sources: the local records, no name and no path", () => {
-    function fixture(): string {
-        const dir = mkdtempSync(join(tmpdir(), "subline-cause-"));
-        mkdirSync(join(dir, "mod"));
-        const guardId = "0123456789abcdef0123456789abcdef";
-        writeFileSync(join(dir, "helper-state.json"), JSON.stringify({
-            format: 1, lastRunAt: NOW - 60_000, lastUpdateCheckAt: NOW - 120_000, lastReleaseBuildId: "09608a459420d954", lastReleasePluginVersion: "0.2.19",
-            updateFailures: 2, lastDeferralKey: "C:\\Users\\alice\\AppData\\Local\\Discord|1.0.9275", released: ["C:\\Users\\alice"],
-            restartPending: { since: NOW - 3_600_000, why: "repair-waiting", stableId: "C:\\Users\\alice\\AppData\\Local\\Discord" },
-            installs: { "C:\\Users\\alice\\AppData\\Local\\Discord": { discordVersion: "1.0.9274", buildId: "aaaa", patchedAt: NOW - 86_400_000, failures: 0, blockedByRunningSince: NOW - 3_600_000 } },
-            alerts: { "quit-required": { firstAt: NOW - 1000, lastNotifiedAt: NOW - 1000, count: 1, key: "C:\\Users\\alice" } },
-            guard: { state: "waiting", why: "discord-running", since: NOW - 3_600_000, brokenSince: NOW - 3_600_000, guardId, seen: ["C:\\Users\\alice"], lastSentKey: "x" },
-            appUpdate: { version: "0.2.15", failures: 0, lastError: "spawn EPERM C:\\Users\\alice\\x.exe" }
-        }));
-        writeFileSync(join(dir, "alerts.json"), JSON.stringify({ format: 1, alerts: [{ code: "restart-required", message: "Restart Discord, alice", firstAt: NOW, count: 1 }] }));
-        writeFileSync(join(dir, "win-host-patch.json"), JSON.stringify({
-            format: 1, at: "2026-12-20T20:00:05.000Z", pid: 4242, running: "C:\\Users\\alice\\AppData\\Local\\Discord\\app-1.0.9274\\Discord.exe",
-            last: { why: "host-updated", target: "C:\\Users\\alice\\AppData\\Local\\Discord\\app-1.0.9275", outcome: "retry" },
-            attempts: [{ at: "2026-12-20T20:00:05.000Z", why: "host-updated", target: "C:\\Users\\alice\\AppData\\Local\\Discord\\app-1.0.9275", step: "rename", ok: false, code: "EBUSY", message: "EBUSY: resource busy, rename 'C:\\Users\\alice\\...'", path: "C:\\Users\\alice\\x" }]
-        }));
-        writeFileSync(join(dir, "mod", "subline-mod.json"), JSON.stringify({ format: 1, buildId: "09608a459420d954", pluginVersion: "0.2.19", entries: ["patcher.js"] }));
-        writeFileSync(join(dir, "status.json"), JSON.stringify({ format: 2, pluginVersion: "0.2.15", loadedAt: "2026-12-20T19:00:00.000Z", exe: "C:\\Users\\alice\\AppData\\Local\\Discord\\app-1.0.9274\\Discord.exe", lastError: { code: "rate-limited", at: "2026-12-20T19:10:00.000Z", status: 429 } }));
-        writeFileSync(join(dir, "app-version.json"), JSON.stringify({ version: "0.2.15" }));
-        return dir;
-    }
+    const fixture = () => causeFixture(NOW);
     it("a path keeps only an app-<version> folder; a sentence is dropped", () => {
         expect(factOf("C:\\Users\\alice\\AppData\\Local\\Discord\\app-1.0.9275")).toBe("app-1.0.9275");
         expect(factOf("/Users/alice/Library")).toBeUndefined();
@@ -150,19 +128,6 @@ describe("cause sources: the local records, no name and no path", () => {
         expect(src.sections.helper).toBeUndefined();
         expect(src.sections.files).toMatchObject({ helperState: false, alerts: false });
         expect(readCauseSourcesSync({ platform: "linux", dir: null, appVersion: null, execPath: "" }).sections.files).toEqual({ dir: false });
-    });
-    it("the report built from them is taken by the relay's own validator, and stays under the size limit", async () => {
-        await startDecisionLog(logDeps(new Map()));
-        for (let i = 0; i < 300; i++) track("summary.state", { reason: "below-30", unread: i, source: "discord-estimated", kind: "text", placed: "none", plan: "paid" });
-        const src = readCauseSourcesSync({ platform: "win32", dir: fixture(), appVersion: "1.0.9274", execPath: "C:\\x\\app-1.0.9274\\Discord.exe", list: () => ["app-1.0.9275"] });
-        const { json, sentUpTo } = buildCauseJson("start", { pluginVersion: "0.2.20", buildId: "09608a459420d954", channel: () => "stable", os: () => "other" }, src, pendingDecisions(60), { aiOn: true, level: "ai" });
-        expect(json.length).toBeLessThanOrEqual(MAX_JSON);
-        const parsed = JSON.parse(json);
-        expect(validateCauseReport(parsed, NOW)).not.toBeNull();
-        expect(parsed.events.length).toBeGreaterThan(0);
-        expect(sentUpTo).toBe(parsed.events.at(-1).s);
-        expect(parsed.host).toEqual({ ch: "stable", running: "1.0.9274", newest: "1.0.9275" });
-        expect(parsed.sections.plugin).toEqual({ aiOn: true, level: "ai" });
     });
 });
 
@@ -262,5 +227,36 @@ describe("cause sources: a grown helper-state.json still fits the relay's sectio
         expect(Object.keys(src.sections.helper as object).length).toBeLessThanOrEqual(32);
         expect((src.sections.helper as any).gid).toMatch(/^[0-9a-f]{16}$/);
         expect(src.host).toEqual({ running: "0.0.425", newest: null });
+    });
+});
+
+/**
+ * THE RELAY'S OWN VALIDATOR TAKES THE REPORT. relay/ is never checked out on
+ * the public CI runner (release-publish.yml sparse set), so this part runs
+ * wherever the relay source is: the dev machine and the relay deploy. Loaded
+ * by path at run time: a static import of a missing file stops the whole file
+ * (release 0.2.22 stopped on it).
+ */
+const RELAY_CAUSE_CHAIN = join(import.meta.dirname, "..", "..", "..", "..", "relay", "src", "causeChain.ts");
+describe.skipIf(!existsSync(RELAY_CAUSE_CHAIN))("cause report: the relay's validator takes it", () => {
+    it("a full Windows report with a flood of decisions is accepted, has no name, and stays under the size limit", async () => {
+        const { validateCauseReport } = await import(pathToFileURL(RELAY_CAUSE_CHAIN).href);
+        await startDecisionLog(logDeps(new Map()));
+        for (let i = 0; i < 300; i++) track("summary.state", { reason: "below-30", unread: i, source: "discord-estimated", kind: "text", placed: "none", plan: "paid" });
+        const src = readCauseSourcesSync({ platform: "win32", dir: causeFixture(NOW), appVersion: "1.0.9274", execPath: "C:\\x\\app-1.0.9274\\Discord.exe", list: () => ["app-1.0.9275"] });
+        const { json, sentUpTo } = buildCauseJson("start", { pluginVersion: "0.2.20", buildId: "09608a459420d954", channel: () => "stable", os: () => "other" }, src, pendingDecisions(60), { aiOn: true, level: "ai" });
+        expect(json.length).toBeLessThanOrEqual(MAX_JSON);
+        const parsed = JSON.parse(json);
+        expect(validateCauseReport(parsed, NOW)).not.toBeNull();
+        expect(parsed.events.length).toBeGreaterThan(0);
+        expect(sentUpTo).toBe(parsed.events.at(-1).s);
+        expect(parsed.host).toEqual({ ch: "stable", running: "1.0.9274", newest: "1.0.9275" });
+        expect(parsed.sections.plugin).toEqual({ aiOn: true, level: "ai" });
+        expect(json).not.toContain("alice");
+    });
+    it("the browser add-on's report (no desktop records: buildWeb.mjs stub) is accepted too", async () => {
+        const { validateCauseReport } = await import(pathToFileURL(RELAY_CAUSE_CHAIN).href);
+        const { json } = buildCauseJson("start", { pluginVersion: "0.2.22", buildId: "09608a459420d954", channel: () => "stable", os: () => "other" }, { os: "other", host: { running: null, newest: null }, sections: {} }, [], { aiOn: false, level: "free" });
+        expect(validateCauseReport(JSON.parse(json), NOW)).not.toBeNull();
     });
 });
