@@ -15,6 +15,16 @@
  * other trees never counts. The NEWEST verdict for these trees decides: a red
  * or "could not tell" one newer than a pass is named in the STOP.
  *
+ * RE-RUN ATTEMPTS (release-publish.yml re-runs the case jobs that never got a
+ * runner, scripts/firstStartRetry.mjs): a run can then hold one
+ * first-start-verdict per attempt (actions/toolkit#1592: re-runs keep
+ * artifacts of the same name; the workflow uploads with overwrite: true, so
+ * normally only the newest is left). The newest artifact by created_at is
+ * read, never by id (artifact ids of one run are not in time order). When the
+ * run's newest attempt left no verdict of its own (the newest one is older
+ * than that attempt's start), the run counts as NOT passed for its trees: an
+ * earlier attempt's verdict never speaks for a later one.
+ *
  * Used by scripts/publish-release.sh (the owner's Mac) and by
  * ci/public/workflows/release-publish.yml (a release whose app does not
  * change; there FIRST_START_REPO is the CI repo itself and its own token reads it).
@@ -35,7 +45,8 @@ export const WORKFLOW = "discord-update-first-start.yml";
  * checks one system, often on PTB or Canary, and its pass is always false),
  * channel stable, and both mac and win in oses. Of those, the NEWEST verdict
  * for exactly these trees decides: a newer red beats an older pass. PASS
- * needs it to have passed on both systems with both guards.
+ * needs it to have passed on both systems with both guards. A verdict marked
+ * staleAttempt (readRunVerdict) never passes.
  */
 /** Every update path passed on both systems (since 0.2.19: a verdict without the cases, or with fewer, never passes). */
 export const GATE_CASES = ["cold", "running", "tray", "killed"];
@@ -46,10 +57,52 @@ export function firstStartDecision(verdicts, want) {
         .sort((a, b) => String(b.at ?? "").localeCompare(String(a.at ?? "")));
     if (mine.length === 0) return { ok: false, line: `first-start gate: STOP: no passing run of ${WORKFLOW} for this code (installer ${want.installerTree.slice(0, 10)}, src ${want.srcTree.slice(0, 10)})` };
     const { repo, run, v } = mine[0];
-    if (v.pass === true && v.channel === "stable" && v.mac === "PASS" && v.win === "PASS" && v.macGuard === "PASS" && v.winGuard === "PASS" && everyCase(v)) {
+    if (v.staleAttempt !== true && v.pass === true && v.channel === "stable" && v.mac === "PASS" && v.win === "PASS" && v.macGuard === "PASS" && v.winGuard === "PASS" && everyCase(v)) {
         return { ok: true, line: `first-start gate: PASS (${repo} run ${run}, tested ${v.sha}; macOS ${v.macDetail?.from} -> ${v.macDetail?.to}, Windows ${v.winDetail?.from} -> ${v.winDetail?.to})` };
     }
-    return { ok: false, line: `first-start gate: STOP: ${repo} run ${run} (the newest for this code) tested it and did not pass: ${v.channel ?? "?"}, macOS ${v.mac} (guard ${v.macGuard ?? "not run"}), Windows ${v.win} (guard ${v.winGuard ?? "not run"})${everyCase(v) ? "" : `; every update path (${GATE_CASES.join(", ")}) must pass on both systems: macOS ${JSON.stringify(v.macCases ?? null)}, Windows ${JSON.stringify(v.winCases ?? null)}`}` };
+    return { ok: false, line: `first-start gate: STOP: ${repo} run ${run} (the newest for this code) tested it and did not pass${v.staleAttempt === true ? ` (its newest attempt, ${v.runAttempt ?? "?"}, left no verdict; the one read is from an earlier attempt)` : ""}: ${v.channel ?? "?"}, macOS ${v.mac} (guard ${v.macGuard ?? "not run"}), Windows ${v.win} (guard ${v.winGuard ?? "not run"})${everyCase(v) ? "" : `; every update path (${GATE_CASES.join(", ")}) must pass on both systems: macOS ${JSON.stringify(v.macCases ?? null)}, Windows ${JSON.stringify(v.winCases ?? null)}`}` };
+}
+
+export const VERDICT_ARTIFACT = "first-start-verdict";
+
+/**
+ * The verdict artifact of one run (REST artifact objects, run object), pure:
+ * the newest by created_at (the id breaks ties only), and whether it is stale,
+ * i.e. older than the start of the run's newest attempt (run_started_at
+ * resets on a re-run). null when the run has none.
+ */
+export function newestVerdictArtifact(artifacts, run) {
+    const all = (artifacts ?? []).filter(a => a?.name === VERDICT_ARTIFACT && !a.expired)
+        .sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")) || Number(b.id) - Number(a.id));
+    if (all.length === 0) return null;
+    const art = all[0];
+    const attempt = Number(run?.run_attempt ?? 1);
+    const stale = attempt > 1 && !!run?.run_started_at && !(Date.parse(art.created_at ?? "") >= Date.parse(run.run_started_at));
+    return { art, stale, attempt };
+}
+
+/** GitHub REST through curl (it follows the system proxy); the token goes in on stdin (-H @-), never on the command line. */
+export function ghApi(token) {
+    return (path, repo, raw = false) => {
+        const body = execFileSync("curl", ["-sSfL", "--retry", "2", "-H", "@-", "-H", "Accept: application/vnd.github+json", `https://api.github.com/repos/${repo}/${path}`],
+            { input: `Authorization: Bearer ${token}\n`, maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
+        return raw ? body : JSON.parse(body.toString("utf8"));
+    };
+}
+
+/**
+ * One run's verdict: { at, v } or null (no verdict artifact). A stale one
+ * (the run's newest attempt left none) comes back with pass false,
+ * staleAttempt true and that attempt's number, dated at the attempt's start.
+ */
+export function readRunVerdict(api, repo, run, work) {
+    const found = newestVerdictArtifact(api(`actions/runs/${run.id}/artifacts?per_page=100`, repo).artifacts, run);
+    if (!found) return null;
+    const zip = join(work, `${run.id}-${found.art.id}.zip`);
+    writeFileSync(zip, api(`actions/artifacts/${found.art.id}/zip`, repo, true));
+    const v = JSON.parse(execFileSync("unzip", ["-p", zip, "first-start-verdict.json"], { encoding: "utf8" }));
+    if (found.stale) return { at: run.run_started_at, v: { ...v, pass: false, staleAttempt: true, runAttempt: found.attempt } };
+    return { at: found.art.created_at ?? run.created_at, v };
 }
 
 async function main(argv) {
@@ -70,13 +123,7 @@ async function main(argv) {
     if (!token) {
         try { token = execFileSync("gh", ["auth", "token"], { encoding: "utf8" }).trim(); } catch { return stop("no GitHub token (set GH_TOKEN or log in with gh)"); }
     }
-    // curl, not fetch: it follows the system proxy, and the token goes in on
-    // stdin (-H @-), never on the command line.
-    const api = (path, repo, raw = false) => {
-        const body = execFileSync("curl", ["-sSfL", "--retry", "2", "-H", "@-", "-H", "Accept: application/vnd.github+json", `https://api.github.com/repos/${repo}/${path}`],
-            { input: `Authorization: Bearer ${token}\n`, maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
-        return raw ? body : JSON.parse(body.toString("utf8"));
-    };
+    const api = ghApi(token);
     const work = mkdtempSync(join(tmpdir(), "first-start-gate-"));
     const verdicts = [];
     try {
@@ -87,11 +134,9 @@ async function main(argv) {
             }
             for (const run of runs) {
                 try {
-                    const art = (api(`actions/runs/${run.id}/artifacts`, repo).artifacts ?? []).find(a => a.name === "first-start-verdict" && !a.expired);
-                    if (!art) continue;
-                    const zip = join(work, `${run.id}.zip`);
-                    writeFileSync(zip, api(`actions/artifacts/${art.id}/zip`, repo, true));
-                    verdicts.push({ repo, run: run.id, at: run.created_at, v: JSON.parse(execFileSync("unzip", ["-p", zip, "first-start-verdict.json"], { encoding: "utf8" })) });
+                    // The newest attempt's verdict (newestVerdictArtifact), dated when it was made.
+                    const got = readRunVerdict(api, repo, run, work);
+                    if (got) verdicts.push({ repo, run: run.id, ...got });
                 } catch { /* an unreadable artifact counts as none */ }
             }
         }

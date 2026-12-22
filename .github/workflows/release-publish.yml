@@ -52,7 +52,12 @@
 #      a passing run this run starts discord-update-first-start.yml for the
 #      ref at step 2 and waits for its verdict here (at most 60 minutes).
 #      The newest verdict for these trees decides. Missing, red, "could not
-#      tell" or for other trees: stop.
+#      tell" or for other trees: stop. ONE EXCEPTION, never a pass: when
+#      every case that is not PASS is a job GitHub never gave a runner
+#      (cancelled, runner 0, no step; macOS capacity), the failed jobs of
+#      that run are re-run (scripts/firstStartRetry.mjs, at most 3 times,
+#      60 minutes each) and the newest attempt's verdict decides. A case
+#      that ran and did not pass stops at once.
 #   9. (job publish, under the lock) the live release is still the one the
 #      check built on (scripts/releasePublish.mjs recheck).
 #  10. (job publish) every shipped patch again, on Discord's bundles of now.
@@ -111,11 +116,13 @@ jobs:
     # 2026-12-05). A failed step still shows red in the run and its summary.
     continue-on-error: true
     # The build, the tests, the boot check, and the desktop first-start run
-    # (14 to 16 minutes, in parallel; its wait is at most 60 minutes).
-    timeout-minutes: 120
+    # (14 to 16 minutes, in parallel; its wait is at most 60 minutes, plus at
+    # most 3 re-runs of 5 + 60 minutes for case jobs that got no runner).
+    timeout-minutes: 300
     permissions:
       contents: read
-      # Starts discord-update-first-start.yml in this repo and reads its runs.
+      # Starts discord-update-first-start.yml in this repo, reads its runs, and
+      # re-runs the case jobs of one that GitHub never gave a runner.
       actions: write
     env:
       REF: ${{ inputs.ref }}
@@ -348,6 +355,37 @@ jobs:
               case "$state" in *" completed") echo "first start run ${state% *} completed"; break;; esac
               [ "$(date +%s)" -lt "$deadline" ] || why "The desktop first-start run for $SHA did not finish within 60 minutes (state: $state): could not tell. Nothing was published; dispatch again."
               sleep 60
+            done
+            run="${state% *}"
+            # GitHub sometimes gives a macOS case job no runner at all (cancelled, runner 0, no step): that case
+            # is MISSING, never a pass. Only when EVERY case that is not PASS is such a job
+            # (scripts/firstStartRetry.mjs) are the failed jobs of that run re-run (the verdict job with them),
+            # at most 3 times (MAX_RERUNS), 5 minutes after the last attempt and 60 minutes each; the gate then
+            # reads the newest attempt's verdict. A case that ran and did not pass stops here at once.
+            # The run's own GITHUB_TOKEN re-runs it (this job has actions: write).
+            # RERUN_WAIT_S, RERUN_MAX_S and POLL_S are never set in CI (only the tests shorten them).
+            reruns=0
+            while :; do
+              out=$(node scripts/releaseGateFirstStart.mjs --ref "$SHA" 2>&1) && { echo "$out"; exit 0; }
+              echo "$out"
+              gate=$(printf '%s' "$out" | grep 'first-start gate' | tail -n 1 | tr '\n' ' ' | cut -c1-400)
+              retry=$(node scripts/firstStartRetry.mjs --run "$run" --reruns "$reruns" 2>&1) || why "$gate ($(printf '%s' "$retry" | tail -n 1 | tr '\n' ' ' | cut -c1-300))"
+              echo "$retry"
+              attempt=$(gh api "repos/$GH_REPO/actions/runs/$run" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const n=Number(JSON.parse(d).run_attempt);if(!(n>=1))process.exit(1);console.log(n)})') \
+                || why "First-start run $run could not be read before its re-run. Nothing was published; dispatch again."
+              sleep "${RERUN_WAIT_S:-300}"
+              gh api -X POST "repos/$GH_REPO/actions/runs/$run/rerun-failed-jobs" > /dev/null \
+                || why "The jobs of first-start run $run that got no runner could not be re-run ($gate). Nothing was published; dispatch again."
+              reruns=$((reruns + 1))
+              echo "Re-run $reruns of first-start run $run started (it was attempt $attempt)."
+              deadline=$(( $(date +%s) + ${RERUN_MAX_S:-3600} ))
+              while :; do
+                st=$(gh api "repos/$GH_REPO/actions/runs/$run" 2>/dev/null | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d);console.log(`${Number(j.run_attempt)} ${j.status}`)})' 2>/dev/null) || st="? unreadable"
+                # Done only when a NEWER attempt has completed (right after the POST the old one still shows).
+                case "$st" in *" completed") [ "${st% *}" -gt "$attempt" ] 2>/dev/null && { echo "first start run $run attempt ${st% *} completed"; break; };; esac
+                [ "$(date +%s)" -lt "$deadline" ] || why "Re-run $reruns of first-start run $run did not finish within 60 minutes (attempt and state: $st): could not tell. Nothing was published; dispatch again."
+                sleep "${POLL_S:-60}"
+              done
             done
           fi
           out=$(node scripts/releaseGateFirstStart.mjs --ref "$SHA" 2>&1) || { echo "$out"; why "$(printf '%s' "$out" | grep 'first-start gate' | tail -n 1 | tr '\n' ' ' | cut -c1-400)"; }

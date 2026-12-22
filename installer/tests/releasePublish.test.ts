@@ -326,6 +326,12 @@ echo "gh $*" >> "${d}/gh.log"
 case "$1 $2" in
   "workflow run") exit \${FAKE_DISPATCH_RC:-0};;
   "run list") cat "${d}/runs.json" 2>/dev/null || echo '[]'; exit 0;;
+  "api -X") rc=\${FAKE_RERUN_RC:-0}; [ "$rc" = 0 ] && echo x >> "${d}/posts"; exit $rc;;
+  "api "*) node -e 'const fs = require("fs"); const [f, posts] = process.argv.slice(1);
+    // api.json: a list of run objects answered in turn (the last one stays); without it: attempt 1 + the re-runs posted, completed.
+    let l = null; try { l = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
+    if (Array.isArray(l)) { const r = l.length > 1 ? l.shift() : l[0]; fs.writeFileSync(f, JSON.stringify(l)); console.log(JSON.stringify(r)); }
+    else { let n = 0; try { n = fs.readFileSync(posts, "utf8").split("\\n").filter(Boolean).length; } catch {} console.log(JSON.stringify({ run_attempt: 1 + n, status: "completed" })); }' "${d}/api.json" "${d}/posts"; exit $?;;
   "release view") cat "${d}/latest.txt"; exit $?;;
 esac
 exit 9
@@ -340,6 +346,12 @@ const FAKE_GATE = (d: string) => `import fs from "node:fs";
 const f = ${JSON.stringify(join(d, "gate.json"))}; const l = JSON.parse(fs.readFileSync(f, "utf8")); const r = l.shift(); fs.writeFileSync(f, JSON.stringify(l));
 if (r === "pass") { console.log("first-start gate: PASS (x run 1)"); process.exit(0); }
 console.error("first-start gate: STOP: " + r); process.exit(1);`;
+/** A fake firstStartRetry.mjs: "retry" or "stop: why" per call, from retry.json (none left: stop). */
+const FAKE_RETRY = (d: string) => `import fs from "node:fs";
+const f = ${JSON.stringify(join(d, "retry.json"))}; let l = []; try { l = JSON.parse(fs.readFileSync(f, "utf8")); } catch {} const r = l.shift() ?? "stop: nothing to re-run"; fs.writeFileSync(f, JSON.stringify(l));
+fs.appendFileSync(${JSON.stringify(join(d, "retry.log"))}, process.argv.slice(2).join(" ") + "\\n");
+if (r === "retry") { console.log("first-start retry: run 5 (attempt 1): mac tray never got a runner (cancelled, runner 0, no step): re-run"); process.exit(0); }
+console.error("first-start retry: run 5: " + r.replace(/^stop: ?/, "")); process.exit(1);`;
 
 /** Every update path passed on both systems (since 0.2.19 the gate needs them all). */
 const EVERY_CASE = {
@@ -388,6 +400,17 @@ describe("R1 the desktop first start: the same gate as a release from the owner'
         expect(step("first_start_start").env.FIRST_START_REPO).toBe("${{ github.repository }}");
         expect(WF.jobs.check.permissions.actions).toBe("write");
     });
+    it("8: the re-run of case jobs that got no runner: the pure decision decides, the run's own token re-runs, the job has time for it", () => {
+        const run = step("first_start").run as string;
+        expect(run).toContain('node scripts/firstStartRetry.mjs --run "$run" --reruns "$reruns"');
+        expect(run).toContain('gh api -X POST "repos/$GH_REPO/actions/runs/$run/rerun-failed-jobs"');
+        // The gate is asked again after every re-run, and its STOP is the reason when no re-run is allowed.
+        expect(run.indexOf("node scripts/firstStartRetry.mjs")).toBeGreaterThan(run.indexOf("node scripts/releaseGateFirstStart.mjs"));
+        expect(step("first_start").env.GH_TOKEN).toBe("${{ github.token }}");
+        // The first wait (60), then 3 re-runs of 5 + 60 minutes, and the other checks before it.
+        expect(WF.jobs.check["timeout-minutes"]).toBeGreaterThanOrEqual(60 + 3 * 65 + 30);
+        expect(WF.jobs.check["timeout-minutes"]).toBeLessThanOrEqual(360);
+    });
 
     const start = (gate: string[], env: Record<string, string> = {}) => {
         const b = bench();
@@ -414,12 +437,17 @@ describe("R1 the desktop first start: the same gate as a release from the owner'
         expect(r.outputs.why).toContain("could not be started");
     });
 
-    const wait = (gate: string[], runs: unknown[], since: string) => {
+    const wait = (gate: string[], runs: unknown[], since: string, more: { retry?: string[]; api?: unknown[]; env?: Record<string, string> } = {}) => {
         const b = bench();
         writeFileSync(join(b.d, "scripts", "releaseGateFirstStart.mjs"), FAKE_GATE(b.d));
+        writeFileSync(join(b.d, "scripts", "firstStartRetry.mjs"), FAKE_RETRY(b.d));
         writeFileSync(join(b.d, "gate.json"), JSON.stringify(gate));
         writeFileSync(join(b.d, "runs.json"), JSON.stringify(runs));
-        return runStep(step("first_start").run, b.d, { ...b.env, SHA: "a".repeat(40), HAVE: "false", SINCE: since });
+        if (more.retry) writeFileSync(join(b.d, "retry.json"), JSON.stringify(more.retry));
+        if (more.api) writeFileSync(join(b.d, "api.json"), JSON.stringify(more.api));
+        const r = runStep(step("first_start").run, b.d, { ...b.env, SHA: "a".repeat(40), HAVE: "false", SINCE: since, GH_REPO: "o/r", RERUN_WAIT_S: "0", POLL_S: "0", ...more.env });
+        const read = (f: string) => { try { return readFileSync(join(b.d, f), "utf8"); } catch { return ""; } };
+        return { ...r, gh: b.ghLog(), posts: read("posts").split("\n").filter(Boolean).length, retryCalls: read("retry.log").trim().split("\n").filter(Boolean) };
     };
     const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
     const done = { databaseId: 5, displayTitle: `first start stable ${"a".repeat(40)}`, status: "completed", createdAt: now };
@@ -430,6 +458,53 @@ describe("R1 the desktop first start: the same gate as a release from the owner'
         const r = wait(["github run 5 tested this code and did not pass: stable, macOS PASS (guard PASS), Windows MISSING (guard MISSING)"], [done], now);
         expect(r.status).not.toBe(0);
         expect(r.outputs.why).toContain("Windows MISSING");
+    });
+    const MISSING = "o/r run 5 (the newest for this code) tested it and did not pass: stable, macOS MISSING (guard PASS), Windows PASS (guard PASS)";
+    it("8: a macOS case job got no runner: only the failed jobs of that run are re-run, then the newest attempt passes: go", () => {
+        // Right after the POST the old attempt still shows as completed: that is not the re-run finishing.
+        const api = [{ run_attempt: 1, status: "completed" }, { run_attempt: 1, status: "completed" }, { run_attempt: 2, status: "queued" }, { run_attempt: 2, status: "completed" }];
+        const r = wait([MISSING, "pass"], [done], now, { retry: ["retry"], api });
+        expect(r.status).toBe(0);
+        expect(r.gh).toContain("gh api -X POST repos/o/r/actions/runs/5/rerun-failed-jobs");
+        expect(r.posts).toBe(1);
+        expect(r.retryCalls).toEqual(["--run 5 --reruns 0"]);
+        expect(r.stdout).toContain("first start run 5 attempt 2 completed");
+    });
+    it("8: a case that ran and did not pass stops at once: no re-run", () => {
+        const r = wait(["o/r run 5 (the newest for this code) tested it and did not pass: stable, macOS FAIL (guard PASS), Windows PASS (guard PASS)"], [done], now,
+            { retry: ["stop: a real result, not re-run: mac tray: FAIL"] });
+        expect(r.status).not.toBe(0);
+        expect(r.posts).toBe(0);
+        expect(r.gh).not.toContain("rerun-failed-jobs");
+        expect(r.outputs.why).toContain("macOS FAIL");
+        expect(r.outputs.why).toContain("a real result, not re-run: mac tray: FAIL");
+    });
+    it("8: no runner again and again: at most the re-runs the decision allows, then stop with 'could not tell'", () => {
+        const r = wait([MISSING, MISSING, MISSING, MISSING], [done], now, { retry: ["retry", "retry", "retry", "stop: mac tray got no runner after 3 re-run(s): could not tell"] });
+        expect(r.status).not.toBe(0);
+        expect(r.posts).toBe(3);
+        expect(r.retryCalls).toEqual(["--run 5 --reruns 0", "--run 5 --reruns 1", "--run 5 --reruns 2", "--run 5 --reruns 3"]);
+        expect(r.outputs.why).toContain("macOS MISSING");
+        expect(r.outputs.why).toContain("got no runner after 3 re-run(s): could not tell");
+    });
+    it("8: a re-run that turns red stops (the newest attempt decides)", () => {
+        const red = "o/r run 5 (the newest for this code) tested it and did not pass: stable, macOS FAIL (guard PASS), Windows PASS (guard PASS)";
+        const r = wait([MISSING, red], [done], now, { retry: ["retry", "stop: a real result, not re-run: mac tray: FAIL"] });
+        expect(r.status).not.toBe(0);
+        expect(r.posts).toBe(1);
+        expect(r.outputs.why).toContain("macOS FAIL");
+    });
+    it("8: the re-run is refused, or never finishes: stop, nothing published", () => {
+        const refused = wait([MISSING, "pass"], [done], now, { retry: ["retry"], env: { FAKE_RERUN_RC: "1" } });
+        expect(refused.status).not.toBe(0);
+        expect(refused.outputs.why).toContain("could not be re-run");
+        const stuck = wait([MISSING, "pass"], [done], now, { retry: ["retry"], api: [{ run_attempt: 1, status: "completed" }, { run_attempt: 2, status: "in_progress" }], env: { RERUN_MAX_S: "0" } });
+        expect(stuck.status).not.toBe(0);
+        expect(stuck.outputs.why).toContain("Re-run 1 of first-start run 5 did not finish within 60 minutes");
+        // The old attempt that still shows completed never counts as the re-run.
+        const old = wait([MISSING, "pass"], [done], now, { retry: ["retry"], api: [{ run_attempt: 1, status: "completed" }], env: { RERUN_MAX_S: "0" } });
+        expect(old.status).not.toBe(0);
+        expect(old.outputs.why).toContain("did not finish within 60 minutes");
     });
     it("8: the run never finished in time, or never appeared: stop, 'could not tell'", () => {
         const old = "2026-01-01T00:00:00Z";

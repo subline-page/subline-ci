@@ -121,6 +121,11 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
         expect(source).toContain("m.HARNESS_FORMAT >= " + HARNESS_FORMAT);
         // The watch key carries the Subline version after "+": the host is the part before it.
         expect(source).toContain('H="${KEY%%+*}"; NEW="${H##*-}"');
+        // A re-run attempt (release-publish.yml re-runs case jobs that got no runner) replaces every artifact:
+        // the newest attempt wins (actions/toolkit#1592: re-runs keep same-name artifacts; ids are not in time order).
+        const uploads = Object.values(wf.jobs as Record<string, any>).flatMap((j: any) => j.steps as Array<Record<string, any>>).filter(s => String(s.uses ?? "").startsWith("actions/upload-artifact@"));
+        expect(uploads.length).toBe(6);
+        for (const u of uploads) expect(u.with.overwrite, u.with.name).toBe(true);
     });
 
     it("the host watch: every 15 minutes, no budget, the live code", () => {

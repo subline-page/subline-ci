@@ -100,7 +100,7 @@ import { accessFrom, NEW_DAYS_FALLBACK } from "./planAccess";
 import {
     closePanel, type CodeSubmitResult, openCodeEntry, openEndedPanel, openPlanPanel, openUpdatePanel
 } from "./upgradePanel";
-import { createUpdateWatch, isReleaseNotesUrl, releaseNotesUrl, UPDATE_CHECK_INTERVAL_MS, UPDATE_NOTICE_COPY, type UpdateWatch } from "./updateNotice";
+import { type BreakProbe, createBreakProbe, createUpdateWatch, discordChannel, isReleaseNotesUrl, releaseNotesUrl, UPDATE_CHECK_INTERVAL_MS, UPDATE_NOTICE_COPY, type UpdateWatch } from "./updateNotice";
 import { buildNumberFromVencord, createPatchHealthWatch, HEALTH_STORE_KEY, patchInDiscord, runPatchHealthCheck, scanFromVencord, type PatchHealthWatch } from "./patchHealth";
 import { APP_DOCK_NOTICE_COPY, APP_DOWNLOAD_URL, APP_NOTICE_COPY, type AppNoticeKind, checkAppNotice } from "./appNotice";
 import { SurfaceBudget } from "./surfaces/budget";
@@ -144,7 +144,10 @@ let qualityBatcher: Batcher | null = null;
 /** start() ran and stop() has not: what used to be "the fast batcher exists". */
 let running = false;
 // Watches for a Subline update staged on disk but not yet loaded (updateNotice.ts).
+// Quiet unless this Subline is broken here or the build's restartFor names this channel.
 let updateWatch: UpdateWatch | null = null;
+/** Is this running Subline broken here? The update notice's net (updateNotice.ts createBreakProbe). */
+let breakProbe: BreakProbe | null = null;
 /** helperKick.ts: first ask a minute after start, then every 5 minutes while Discord is open. */
 const ASK_FOR_UPDATE_FIRST_MS = 60_000;
 const ASK_FOR_UPDATE_EVERY_MS = 5 * 60_000;
@@ -163,18 +166,27 @@ let unsubscribeAddonGone: (() => void) | null = null;
 function startPatchHealth(): void {
     patchHealthWatch?.stop();
     patchHealthWatch = createPatchHealthWatch({
-        run: messagesSeen => runPatchHealthCheck({
-            now: () => Date.now(),
-            pluginVersion: PLUGIN_VERSION,
-            buildId: BUILD_ID,
-            channel: () => (globalThis as any).GLOBAL_ENV?.RELEASE_CHANNEL,
-            buildNumber: () => buildNumberFromVencord((globalThis as any).Vencord),
-            load: () => DataStore.get(HEALTH_STORE_KEY),
-            save: value => DataStore.set(HEALTH_STORE_KEY, value),
-            scan: seen => scanFromVencord((globalThis as any).Vencord, seen),
-            send: async report => transport.relayPatchHealth(tasteBearer(await installIdOnce()), JSON.stringify(report)),
-            log: (message, detail) => logger.warn(message, detail)
-        }, messagesSeen),
+        run: messagesSeen => {
+            // Patch health's moment is also when the update notice may scan for
+            // a break (only if a build is staged; updateNotice.ts createBreakProbe).
+            breakProbe?.arm(messagesSeen);
+            return runPatchHealthCheck({
+                now: () => Date.now(),
+                pluginVersion: PLUGIN_VERSION,
+                buildId: BUILD_ID,
+                channel: () => (globalThis as any).GLOBAL_ENV?.RELEASE_CHANNEL,
+                buildNumber: () => buildNumberFromVencord((globalThis as any).Vencord),
+                load: () => DataStore.get(HEALTH_STORE_KEY),
+                save: value => DataStore.set(HEALTH_STORE_KEY, value),
+                scan: async seen => {
+                    const failed = await scanFromVencord((globalThis as any).Vencord, seen);
+                    breakProbe?.record(failed.length);
+                    return failed;
+                },
+                send: async report => transport.relayPatchHealth(tasteBearer(await installIdOnce()), JSON.stringify(report)),
+                log: (message, detail) => logger.warn(message, detail)
+            }, messagesSeen);
+        },
         setTimeout: (fn, ms) => setTimeout(fn, ms),
         clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>)
     });
@@ -2047,15 +2059,18 @@ function showAppNotice(kind: AppNoticeKind = "old"): void {
 }
 
 /**
- * "Subline updated, restart Discord" (updateNotice.ts). Restart stays the one
- * button; "What's new" is an inline link, as "Later" is above, to the release
- * page of the version on disk. It does not take the notice down: the restart
- * is still due. No version we can name, no link.
+ * "Subline updated, restart Discord" (updateNotice.ts). Shown ONLY when this
+ * running Subline is broken here and the staged build fixes it (the build's
+ * restartFor names this channel, or patch health / a crash guard found a
+ * break): every other update is quiet and loads at the next Discord start.
+ * Restart stays the one button; "What's new" is an inline link, as "Later"
+ * is above, to the release page of the version on disk. It does not take the
+ * notice down: the restart is still due. No version we can name, no link.
  */
-function showUpdateNotice(version: string | null): void {
+function showUpdateNotice(version: string | null, why: "restart-channel" | "restart-broken"): void {
     const url = releaseNotesUrl(version);
     // Shown; a restart or the notes link are logged when clicked. Shown with no click this session = ignored.
-    track("notice.update", { act: "shown", version: version ?? null });
+    track("notice.update", { act: "shown", version: version ?? null, why });
     const display = url === null ? UPDATE_NOTICE_COPY.text : (
         <span>
             {UPDATE_NOTICE_COPY.text}{" "}
@@ -8867,14 +8882,22 @@ export default definePlugin({
         recordPluginLoaded();
 
         // Watch for a Subline update the helper has staged on disk but that this
-        // running Discord has not loaded yet, and offer a one-click restart
-        // (updateNotice.ts). Independent of everything below and best-effort:
-        // an absent or unreadable manifest simply never prompts.
+        // running Discord has not loaded yet (updateNotice.ts). QUIET by default:
+        // the one-click restart shows only when this Subline is broken here and
+        // the staged build fixes it. Independent of everything below and
+        // best-effort: an absent or unreadable manifest simply never prompts.
+        breakProbe = createBreakProbe({
+            scan: async seen => (await scanFromVencord((globalThis as any).Vencord, seen)).length,
+            guardCatches: () => guardCatchesSoFar().length
+        });
         updateWatch = createUpdateWatch({
             runningBuildId: BUILD_ID,
-            readStagedBuildId: () => transport.readStagedBuildId(),
-            readStagedVersion: () => transport.readStagedVersion(),
+            runningVersion: PLUGIN_VERSION,
+            channel: () => discordChannel((globalThis as any).GLOBAL_ENV?.RELEASE_CHANNEL, (globalThis as any).location?.hostname),
+            isBroken: () => breakProbe?.broken() ?? false,
+            readStagedUpdate: () => transport.readStagedUpdate(),
             onUpdateStaged: showUpdateNotice,
+            onQuiet: version => track("notice.update", { act: "quiet", version: version ?? null }),
             intervalMs: UPDATE_CHECK_INTERVAL_MS,
             setInterval: (fn, ms) => setInterval(fn, ms),
             clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>)
@@ -9106,6 +9129,7 @@ export default definePlugin({
         // fire into a torn-down module (same reasoning as the timers below).
         updateWatch?.stop();
         updateWatch = null;
+        breakProbe = null;
         if (updateAskStart !== null) clearTimeout(updateAskStart);
         if (updateAskTimer !== null) clearInterval(updateAskTimer);
         updateAskStart = null;

@@ -478,6 +478,8 @@ export interface ModBundleOptions {
     vencordCommit?: string;
     vencordRepository?: string;
     vencordVersion?: string;
+    /** Quiet updates: the manifest's restartFor (src/bundle/spec.ts). Absent: no field. */
+    restartFor?: Record<string, unknown>;
 }
 
 export interface ModBundleFixture {
@@ -537,7 +539,8 @@ function writeBundleManifest(dir: string, buildId: string, options: ModBundleOpt
                 version: options.vencordVersion ?? FIXTURE_VENCORD_VERSION
             },
             builtAt: "2026-08-06T12:00:00.000Z",
-            entries: digestEntries(dir)
+            entries: digestEntries(dir),
+            ...(options.restartFor === undefined ? {} : { restartFor: options.restartFor as never })
         }),
         "utf8"
     );

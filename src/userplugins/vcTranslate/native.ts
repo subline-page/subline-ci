@@ -15,7 +15,8 @@ import type { ProviderRateLimit } from "./rateHint";
 import { withRetry } from "./retry";
 import { askHelperForUpdate as askHelper, type AskResult } from "./helperKick";
 import { upgradeHelper } from "./helperUpgrade";
-import { readStagedBuildIdSync, readStagedVersionSync } from "./stagedBuild";
+import { readStagedBuildIdSync, readStagedUpdateSync, readStagedVersionSync } from "./stagedBuild";
+import type { StagedUpdate } from "./updateNotice";
 import { isBuildId } from "./statusShape";
 import { type LaunchApp, noteLaunchWhenPrimary, noteRendererStarted as noteRendererStartedOnDisk, writeStatusBeacon } from "./statusFile";
 import type { BatchRequest, EngineId, Result } from "./types";
@@ -660,6 +661,15 @@ export async function readStagedBuildId(_: IpcMainInvokeEvent): Promise<string |
  */
 export async function readStagedVersion(_: IpcMainInvokeEvent): Promise<string | null> {
     return readStagedVersionSync();
+}
+
+/**
+ * The staged bundle's build id, version and restartFor in one read (see
+ * stagedBuild.ts), or null. What the restart decision reads (updateNotice.ts:
+ * quiet unless this Subline is broken here). Never throws.
+ */
+export async function readStagedUpdate(_: IpcMainInvokeEvent): Promise<StagedUpdate | null> {
+    return readStagedUpdateSync();
 }
 
 /**

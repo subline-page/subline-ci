@@ -82,7 +82,7 @@ describe("router: who may call", () => {
 describe("router: what may be called", () => {
     it("refuses an unknown method, and never touches native for it", async () => {
         const { native, calls } = fakeNative();
-        for (const method of ["reportStatus", "readStagedBuildId", "readAppSignals", "constructor", "__proto__", "toString", 7]) {
+        for (const method of ["reportStatus", "readStagedBuildId", "readStagedUpdate", "readAppSignals", "constructor", "__proto__", "toString", 7]) {
             const reply = await route(native, { tag: CALL_TAG, method, args: [] }, DISCORD, OWN_ID);
             expect(reply).toEqual({ ok: false, refused: "unknown method" });
         }

@@ -5,10 +5,13 @@
  * every channel and system checked in parallel, the live code, and a memory
  * that never loops and never counts a check that did not judge as checked.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { brokenEvent, REPEATS } from "../../.github/scripts/hostWatchBroken.mjs";
-import { CASES, gaveUpEvent, hostsOf, hostStatus, inputsFor, keyOf, MAX_ATTEMPTS, outcomeOf, titleOf } from "../../.github/scripts/discordHostWatch.mjs";
+import { CASES, gaveUpEvent, hostsOf, hostStatus, inputsFor, keyOf, MAX_ATTEMPTS, outcomeOf, releaseRunActive, titleOf } from "../../.github/scripts/discordHostWatch.mjs";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const run = (id: number, key: string, over: Record<string, any> = {}) => ({ id, display_title: titleOf(key), status: "completed", created_at: new Date(NOW - 3_600_000).toISOString(), updated_at: new Date(NOW - 3_000_000).toISOString(), ...over });
@@ -56,6 +59,29 @@ describe("hostStatus", () => {
         const runs = Array.from({ length: MAX_ATTEMPTS }, (_, i) => run(10 + i, KEY));
         expect(hostStatus(KEY, runs, told({ 10: "unsure", 11: null, 12: "unsure" }), NOW)).toMatchObject({ state: "gave-up", attempts: MAX_ATTEMPTS, unsure: 2 });
         expect(hostStatus(KEY, [run(20, KEY, { display_title: `x ${titleOf(KEY)}` })], told({ 20: "pass" }), NOW)).toEqual({ state: "new", attempt: 1 });
+    });
+});
+
+describe("releaseRunActive: macOS hosts wait while a release first-start run needs the macOS runners (2026-12-22)", () => {
+    const rel = (over: Record<string, any> = {}) => ({ id: 9, display_title: `first start stable ${"a".repeat(40)}`, status: "in_progress", created_at: new Date(NOW - 1_800_000).toISOString(), run_started_at: new Date(NOW - 1_800_000).toISOString(), ...over });
+    it("a release run queued or in progress (a re-run attempt too) holds the macOS dispatch", () => {
+        expect(releaseRunActive([rel()], NOW)?.id).toBe(9);
+        expect(releaseRunActive([rel({ status: "queued" })], NOW)?.id).toBe(9);
+        // A re-run attempt of a day-old run counts from its newest attempt's start.
+        expect(releaseRunActive([rel({ created_at: new Date(NOW - 86_400_000).toISOString() })], NOW)?.id).toBe(9);
+    });
+    it("never held by: a completed release run, a host-watch run, a run by hand with other inputs in its title, or one stuck past 6 hours", () => {
+        expect(releaseRunActive([rel({ status: "completed" })], NOW)).toBeNull();
+        expect(releaseRunActive([run(1, KEY, { status: "in_progress" })], NOW)).toBeNull();
+        expect(releaseRunActive([rel({ display_title: "first start stable main" })], NOW)).toBeNull();
+        expect(releaseRunActive([rel({ display_title: `first start canary ${"a".repeat(40)}` })], NOW)).toBeNull();
+        expect(releaseRunActive([rel({ run_started_at: new Date(NOW - 7 * 3_600_000).toISOString() })], NOW)).toBeNull();
+        expect(releaseRunActive([], NOW)).toBeNull();
+    });
+    it("a deferred host counts no attempt: it is still NEW on the next watch run", () => {
+        const script = readFileSync(join(import.meta.dirname, "..", "..", ".github", "scripts", "discordHostWatch.mjs"), "utf8");
+        expect(script).toContain('else if (h.os === "mac" && release) h.state = `DEFERRED');
+        expect(hostStatus(keyOf("canary", "mac", "0.0.900", "0.2.21"), [], told({}), NOW)).toEqual({ state: "new", attempt: 1 });
     });
 });
 

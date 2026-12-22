@@ -31,7 +31,16 @@
 #
 # THE RELEASE GATE. scripts/releaseGateFirstStart.mjs reads the verdict
 # artifacts; a release needs a Stable PASS on both systems (every case, both
-# guards) for the release commit's installer/ and src/ trees.
+# guards) for the release commit's installer/ and src/ trees. A case job that
+# GitHub never gave a runner (cancelled, runner 0, no step: macOS capacity)
+# is MISSING, never a pass; release-publish.yml then re-runs only the failed
+# jobs of this run (scripts/firstStartRetry.mjs; the verdict job re-runs with
+# them, and the jobs that passed keep their outputs and artifacts). Every
+# upload has overwrite: true, so a re-run attempt replaces its artifact, and
+# the gate reads the newest first-start-verdict by created_at: the newest
+# attempt wins (actions/toolkit#1592: re-runs keep same-name artifacts;
+# download-artifact takes the highest id per name, and ids are not in time
+# order, so each name is kept once).
 #
 # THE HOST WATCH. discord-host-watch.yml starts this for every new Discord
 # host on Stable, PTB and Canary (one system, watch_key set, every case, the
@@ -164,6 +173,8 @@ jobs:
           name: subline-build
           path: ${{ runner.temp }}/pack
           retention-days: 3
+          # A re-run attempt replaces it: the newest attempt wins (THE RELEASE GATE above).
+          overwrite: true
       - id: built
         run: echo "built=true" >> "$GITHUB_OUTPUT"
 
@@ -209,6 +220,8 @@ jobs:
           name: first-start-mac-${{ matrix.case }}
           path: ${{ runner.temp }}/out
           retention-days: 30
+          # A re-run attempt replaces it: the newest attempt wins (THE RELEASE GATE above).
+          overwrite: true
 
   win:
     name: win ${{ matrix.case }}
@@ -251,6 +264,8 @@ jobs:
           name: first-start-win-${{ matrix.case }}
           path: ${{ runner.temp }}/out
           retention-days: 30
+          # A re-run attempt replaces it: the newest attempt wins (THE RELEASE GATE above).
+          overwrite: true
 
   reading:
     name: reading ${{ matrix.os }}
@@ -376,6 +391,8 @@ jobs:
           name: host-reading-${{ matrix.os }}
           path: ${{ runner.temp }}/reading
           retention-days: 30
+          # A re-run attempt replaces it: the newest attempt wins (THE RELEASE GATE above).
+          overwrite: true
 
   verdict:
     needs: [build, mac, win, reading]
@@ -475,9 +492,13 @@ jobs:
           name: watch-told-${{ steps.relay.outputs.outcome }}
           path: ${{ runner.temp }}/told/outcome.txt
           retention-days: 90
+          # A re-run attempt replaces it: the newest attempt wins (THE RELEASE GATE above).
+          overwrite: true
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: first-start-verdict
           path: ${{ runner.temp }}/first-start-verdict.json
           retention-days: 90
+          # A re-run attempt replaces it: the newest attempt wins (THE RELEASE GATE above).
+          overwrite: true

@@ -6,6 +6,11 @@
  * update path: cold, running, tray, killed, and the model's reading of what
  * the update changed). All new hosts are started at once, in parallel. No
  * budget (owner 2026-12-21: the public CI repo's runners have no minute cap).
+ * ONE WAIT: while a release's first-start run (release-publish.yml, titled
+ * "first start stable <full sha>") is queued or running, a macOS host is not
+ * started yet (DEFERRED, no attempt counted); the next watch run after it
+ * starts it. GitHub gave release case jobs no macOS runner on 2026-12-22, and
+ * every macOS host check asks for 4 more. Windows hosts start as always.
  *
  *   node discordHostWatch.mjs [--dry-run]
  *   env: GH_TOKEN (actions read/write on this repo), REPO, WORKFLOW_REF,
@@ -101,6 +106,12 @@ export function hostStatus(key, runs, outcomes, now = Date.now()) {
     const attempts = mine.length;
     if (attempts >= MAX_ATTEMPTS) return { state: "gave-up", attempts, runs: mine.map(r => r.id), unsure: mine.filter(r => outcomes.get(r.id) === "unsure").length };
     return { state: attempts === 0 ? "new" : "retry", attempt: attempts + 1 };
+}
+
+/** A release first-start run (release-publish.yml step 8a) queued or running, younger than RUNNING_MAX_MS since its newest attempt started. */
+export const RELEASE_TITLE = /^first start stable [0-9a-f]{40}$/;
+export function releaseRunActive(runs, now = Date.now()) {
+    return runs.find(r => RELEASE_TITLE.test(r.display_title ?? "") && r.status !== "completed" && now - Date.parse(r.run_started_at ?? r.created_at) < RUNNING_MAX_MS) ?? null;
 }
 
 /** The dispatch inputs for one host check (one system, every case, the live code). */
@@ -212,12 +223,14 @@ async function main() {
     const lines = [`Live code: Subline ${liveVersion} (${codeRef}). Check scripts: ${harnessRef}. Workflow: ${workflowRef}.`, ""];
     const events = [];
     const plan = [];
+    const release = releaseRunActive(runs);
     for (const h of hosts) {
         if (h.error) { h.state = `MANIFEST UNREADABLE after 3 tries: ${h.error} (the watch step fails after starting the others, so the relay hears it)`; continue; }
         const st = hostStatus(h.key, runs, outcomes);
         if (st.state === "checked") h.state = `checked (run ${st.run.id}: ${st.outcome})`;
         else if (st.state === "running") h.state = `being checked (run ${st.run.id}, ${st.run.status})`;
         else if (st.state === "gave-up") { h.state = `GIVEN UP: ${st.attempts} runs never judged it (${st.runs.join(", ")}; told to the relay)`; events.push(gaveUpEvent(h, st, runUrl)); }
+        else if (h.os === "mac" && release) h.state = `DEFERRED: release first-start run ${release.id} (${release.status}) needs the macOS runners; the next watch run after it starts this`;
         else { h.state = st.state === "new" ? `NEW${h.old ? "" : " (no delta in the manifest: the check finds the old host)"}` : `RETRY (attempt ${st.attempt} of ${MAX_ATTEMPTS}: earlier runs did not judge it or did not reach the relay)`; plan.push(h); }
     }
     for (const h of hosts) lines.push(`- ${h.channel} ${h.os}: newest ${h.latest ?? "?"}, previous ${h.old ?? "?"}: ${plan.includes(h) ? `DISPATCH (${h.state})` : h.state}`);

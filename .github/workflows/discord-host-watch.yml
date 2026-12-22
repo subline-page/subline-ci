@@ -5,7 +5,11 @@
 # update"; tray quit; killed), and a model's reading of what the update changed.
 # Every new host is started at once, in parallel. No budget: this public
 # repo's runners have no minute cap. Canary and PTB give the early warning
-# before Stable users get a host.
+# before Stable users get a host. One wait: while a release's first-start
+# run ("first start stable <full sha>", release-publish.yml) is queued or
+# running, a macOS host is DEFERRED to the next watch run after it (no
+# attempt counted), so the release's 4 macOS case jobs do not compete with 4
+# more (GitHub gave them no runner on 2026-12-22). Windows hosts start as always.
 #
 # Every 15 minutes this job reads six small Discord manifests and this
 # repository's runs (.github/scripts/discordHostWatch.mjs): a run titled

@@ -11,3 +11,5 @@ export declare function outcomeOf(names: string[]): "pass" | "fail" | "unsure" |
 export declare function hostStatus(key: string, runs: Array<Record<string, any>>, outcomes: Map<number, string | null>, now?: number): Record<string, any>;
 export declare function inputsFor(h: Record<string, any>, codeRef: string, harnessRef: string): Record<string, string>;
 export declare function gaveUpEvent(h: Record<string, any>, status: Record<string, any>, runUrl: string): Record<string, any>;
+export declare const RELEASE_TITLE: RegExp;
+export declare function releaseRunActive(runs: Array<Record<string, any>>, now?: number): Record<string, any> | null;

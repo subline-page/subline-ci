@@ -6,6 +6,7 @@ import type {
     NativeResponse, RelayCheckoutResponse, RelayLinkPollResponse, RelayMoveStartResponse, RelayRedeemResponse, RelayStatusResponse
 } from "./native";
 import type { EngineId } from "./types";
+import type { StagedUpdate } from "./updateNotice";
 
 /**
  * EVERY NETWORK CALL THE PLUGIN MAKES, AND THE ONE PLACE THAT KNOWS HOW.
@@ -87,6 +88,8 @@ export interface DesktopOnly {
     noteRendererStarted(): Promise<boolean>;
     readStagedBuildId(): Promise<string | null>;
     readStagedVersion(): Promise<string | null>;
+    /** Build id, version and restartFor of the staged bundle in one read (updateNotice.ts). */
+    readStagedUpdate(): Promise<StagedUpdate | null>;
     readAppSignals(): Promise<AppSignals>;
     askHelperForUpdate(buildId: string, pluginVersion: string): Promise<AskResult>;
     /** The local cause records (causeSources.ts); null in a browser or an older main process. */
@@ -231,6 +234,7 @@ export const transport: SublineTransport & DesktopOnly = {
     noteRendererStarted: (...args) => desktopCall("noteRendererStarted", args, false),
     readStagedBuildId: (...args) => desktopCall("readStagedBuildId", args, null),
     readStagedVersion: (...args) => desktopCall("readStagedVersion", args, null),
+    readStagedUpdate: (...args) => desktopCall("readStagedUpdate", args, null),
     readAppSignals: (...args) => desktopCall("readAppSignals", args, NO_APP_SIGNALS),
     askHelperForUpdate: (...args) => desktopCall("askHelperForUpdate", args, "no-helper"),
     readCauseSources: (...args) => desktopCall("readCauseSources", args, null),

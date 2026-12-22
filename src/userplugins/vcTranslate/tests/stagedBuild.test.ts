@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { parseStagedBuildId, parseStagedVersion, readStagedBuildIdSync, readStagedVersionSync } from "../stagedBuild";
+import { parseStagedBuildId, parseStagedUpdate, parseStagedVersion, readStagedBuildIdSync, readStagedUpdateSync, readStagedVersionSync } from "../stagedBuild";
 
 const VALID = "76241bd61131b98c";
 
@@ -130,5 +130,48 @@ describe("readStagedVersionSync", () => {
     it("is null when the manifest is missing, never throwing", () => {
         expect(readStagedVersionSync({ path: join(root, "none.json") })).toBeNull();
         expect(readStagedVersionSync({ platform: "freebsd" as NodeJS.Platform })).toBeNull();
+    });
+});
+
+/** Quiet updates: build id, version and restartFor from ONE read (updateNotice.ts). */
+describe("parseStagedUpdate", () => {
+    it("reads all three from a well-formed manifest", () => {
+        expect(parseStagedUpdate(manifest({ pluginVersion: "0.2.23", restartFor: { canary: "0.2.23" } })))
+            .toEqual({ buildId: VALID, version: "0.2.23", restartFor: { canary: "0.2.23" } });
+    });
+
+    it("an old manifest without the field: restartFor {} (nobody restarts)", () => {
+        expect(parseStagedUpdate(manifest())).toEqual({ buildId: VALID, version: "0.1.0", restartFor: {} });
+    });
+
+    it("a malformed field reads entry by entry; a bad version is null", () => {
+        expect(parseStagedUpdate(manifest({ pluginVersion: "v1", restartFor: { canary: "soon", ptb: "0.2.23", beta: "0.2.23" } })))
+            .toEqual({ buildId: VALID, version: null, restartFor: { ptb: "0.2.23" } });
+        for (const restartFor of [["canary"], "canary", 7, null]) {
+            expect(parseStagedUpdate(manifest({ restartFor }))?.restartFor).toEqual({});
+        }
+    });
+
+    it("is null for a corrupt manifest or one without a valid build id", () => {
+        for (const text of ["", "{ half", "null", "[]", manifest({ buildId: "NOPE" }), manifest({ buildId: undefined })]) {
+            expect(parseStagedUpdate(text)).toBeNull();
+        }
+    });
+});
+
+describe("readStagedUpdateSync", () => {
+    let root: string;
+    beforeEach(() => { root = mkdtempSync(join(tmpdir(), "subline-staged-u-")); });
+    afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+
+    it("reads the manifest on disk; missing or corrupt is null, never a throw", () => {
+        const path = join(root, "subline-mod.json");
+        expect(readStagedUpdateSync({ path })).toBeNull();
+        writeFileSync(path, manifest({ pluginVersion: "0.2.24", restartFor: { canary: "0.2.23" } }));
+        expect(readStagedUpdateSync({ path })).toEqual({ buildId: VALID, version: "0.2.24", restartFor: { canary: "0.2.23" } });
+        writeFileSync(path, "{ torn wri");
+        expect(readStagedUpdateSync({ path })).toBeNull();
+        mkdirSync(join(root, "dir.json"));
+        expect(readStagedUpdateSync({ path: join(root, "dir.json") })).toBeNull();
     });
 });

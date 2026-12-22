@@ -702,7 +702,10 @@ jobs:
             git -c user.name="Subline patch fix" -c user.email="patch-fix@users.noreply.github.com" commit --quiet -m "Subline $V: patch fix (release commit)"
             node installer/scripts/buildMod.mjs > build2.log 2>&1 || { tail -n 30 build2.log; fail "The release commit did not build."; }
             D="$RUNNER_TEMP/draft"
-            node installer/scripts/modRelease.mjs --out "$D" || fail "modRelease.mjs failed."
+            # Quiet updates: only users on a channel this fix repairs (TOKENS, the
+            # failing builds) are asked to restart; everyone else loads it at their
+            # next Discord start (restartFor, installer/src/bundle/spec.ts).
+            node installer/scripts/modRelease.mjs --out "$D" --restart-for "$TOKENS" || fail "modRelease.mjs failed."
             # The browser add-on of the same build: the release carries it, the publish run uploads it to the store.
             (cd installer && node scripts/buildWeb.mjs > ../build-web.log 2>&1) || { tail -n 30 build-web.log; fail "The add-on did not build."; }
             cp "installer/build/web/subline-chromium-$V.zip" "$D/" || fail "No add-on zip subline-chromium-$V.zip."
