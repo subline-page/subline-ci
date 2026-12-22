@@ -50,7 +50,12 @@
 # real Mac, a clean machine per case, the same check. Its artifact has the
 # case's usual name, so the verdict reads it as that case; runner.txt in the
 # artifact names the machine. A case counts as never run only when neither
-# queue gave it a machine; only then is the run re-run. mac_runner "none"
+# queue gave it a machine; only then is the run re-run. The second queue is
+# the Intel one (macos-15-intel): drills of 2026-12-22 gave all four cases an
+# Intel machine within 10 minutes and all passed (run 51123894248), while
+# macos-26, the other Apple Silicon image, starved three of four like
+# macos-15 (run 51123880211): the shortage is the Apple Silicon machines,
+# not one image. mac_runner "none"
 # (by hand only) skips the main queue, so every case runs on the second: the
 # drill of this path.
 #
@@ -112,7 +117,7 @@ on:
       mac_fallback_runner:
         description: "GitHub runner image for a macOS case whose own job got no runner (the second queue)"
         required: true
-        default: macos-26
+        default: macos-15-intel
       harness_ref:
         description: "The dev repo ref of this check's own scripts (scripts/discordFirstStart.mjs and friends)"
         required: true
