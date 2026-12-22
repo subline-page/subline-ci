@@ -11,6 +11,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { HARNESS_FORMAT } from "../../scripts/firstStartCases.mjs";
+import { FALLBACK_SUFFIX } from "../../scripts/firstStartRetry.mjs";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const DIR = join(ROOT, "ci", "public", "workflows");
@@ -87,7 +88,12 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
         });
         for (const f of files) for (const [name, job] of Object.entries(load(f).wf.jobs as Record<string, any>)) {
             const os = String(job["runs-on"]);
-            if (f === "discord-update-first-start.yml" && (name === "mac" || name === "win")) expect(os).toMatch(/^(macos|windows)-/);
+            // The macOS cases take their runner image from an input (the main queue and the second one).
+            const macInput = { mac: "mac_runner", mac_fallback: "mac_fallback_runner" }[name];
+            if (f === "discord-update-first-start.yml" && macInput) {
+                expect(os).toBe(`\${{ inputs.${macInput} }}`);
+                expect((load(f).wf.on ?? load(f).wf[true as any]).workflow_dispatch.inputs[macInput].default).toMatch(/^macos-/);
+            } else if (f === "discord-update-first-start.yml" && name === "win") expect(os).toMatch(/^windows-/);
             else expect(os, `${f} ${name}`).toMatch(/^ubuntu-/);
         }
     });
@@ -95,8 +101,8 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
     it("the Discord update check: every update path on its own runner, the model's reading, one verdict that always runs; no verdict from searching files", () => {
         const { source, wf } = load("discord-update-first-start.yml");
         const inputs = (wf.on ?? wf[true as any]).workflow_dispatch.inputs;
-        // GitHub allows at most 10 workflow_dispatch inputs.
-        expect(Object.keys(inputs).length).toBeLessThanOrEqual(10);
+        // GitHub allows at most 25 workflow_dispatch inputs (10 until its change of 2025-12-04).
+        expect(Object.keys(inputs).length).toBeLessThanOrEqual(25);
         expect(JSON.parse(inputs.cases.default)).toEqual(["cold", "running", "tray", "killed"]);
         for (const os of ["mac", "win"]) {
             expect(wf.jobs[os].strategy.matrix.case).toBe("${{ fromJSON(inputs.cases) }}");
@@ -106,7 +112,22 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
         expect(source).toContain("anthropics/claude-code-action@");
         // A failed build still reaches the verdict and the relay.
         expect(wf.jobs.verdict.if).toBe("always()");
-        expect(wf.jobs.verdict.needs).toEqual(["build", "mac", "win", "reading"]);
+        expect(wf.jobs.verdict.needs).toEqual(["build", "mac", "mac_fallback", "win", "reading"]);
+        // The second macOS queue: a case whose job got no runner runs at once on another runner image.
+        // Its job has the name the re-run decision looks for, runs only the starved cases, and is the
+        // same check as job mac (the same steps; only the image named in runner.txt differs).
+        expect(wf.jobs.mac_fallback.name).toBe("mac ${{ matrix.case }}" + FALLBACK_SUFFIX);
+        expect(wf.jobs.mac_fallback.strategy.matrix.case).toBe("${{ fromJSON(needs.mac_starved.outputs.cases) }}");
+        expect(wf.jobs.mac_fallback.needs).toEqual(["build", "mac_starved"]);
+        expect(wf.jobs.mac_fallback.if).toContain("needs.mac_starved.outputs.cases != '[]'");
+        expect(JSON.parse(JSON.stringify(wf.jobs.mac_fallback.steps).replaceAll("inputs.mac_fallback_runner", "inputs.mac_runner"))).toEqual(wf.jobs.mac.steps);
+        expect(inputs.mac_fallback_runner.default).not.toBe(inputs.mac_runner.default);
+        expect(wf.jobs.mac_starved.needs).toEqual(["build", "mac"]);
+        expect(wf.jobs.mac_starved.if).toMatch(/^always\(\) && /);
+        expect(wf.jobs.mac_starved.permissions).toEqual({ contents: "read", actions: "read" });
+        expect(source).toContain('node scripts/firstStartRetry.mjs starved --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --os mac --cases "$CASES"');
+        // The drill (mac_runner none) skips the main queue.
+        expect(wf.jobs.mac.if).toContain("inputs.mac_runner != 'none'");
         expect(source).toContain("node scripts/firstStartVerdict.mjs");
         // Owner order 2026-12-21: no grep verdict on the built mod.
         expect(source).not.toMatch(/grep -q/);
@@ -124,7 +145,7 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
         // A re-run attempt (release-publish.yml re-runs case jobs that got no runner) replaces every artifact:
         // the newest attempt wins (actions/toolkit#1592: re-runs keep same-name artifacts; ids are not in time order).
         const uploads = Object.values(wf.jobs as Record<string, any>).flatMap((j: any) => j.steps as Array<Record<string, any>>).filter(s => String(s.uses ?? "").startsWith("actions/upload-artifact@"));
-        expect(uploads.length).toBe(6);
+        expect(uploads.length).toBe(7);
         for (const u of uploads) expect(u.with.overwrite, u.with.name).toBe(true);
     });
 

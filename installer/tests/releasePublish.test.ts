@@ -407,8 +407,8 @@ describe("R1 the desktop first start: the same gate as a release from the owner'
         // The gate is asked again after every re-run, and its STOP is the reason when no re-run is allowed.
         expect(run.indexOf("node scripts/firstStartRetry.mjs")).toBeGreaterThan(run.indexOf("node scripts/releaseGateFirstStart.mjs"));
         expect(step("first_start").env.GH_TOKEN).toBe("${{ github.token }}");
-        // The first wait (60), then 3 re-runs of 5 + 60 minutes, and the other checks before it.
-        expect(WF.jobs.check["timeout-minutes"]).toBeGreaterThanOrEqual(60 + 3 * 65 + 30);
+        // The first wait (90), then 2 re-runs of 5 + 90 minutes, and the other checks before it.
+        expect(WF.jobs.check["timeout-minutes"]).toBeGreaterThanOrEqual(90 + 2 * 95 + 30);
         expect(WF.jobs.check["timeout-minutes"]).toBeLessThanOrEqual(360);
     });
 
@@ -500,17 +500,17 @@ describe("R1 the desktop first start: the same gate as a release from the owner'
         expect(refused.outputs.why).toContain("could not be re-run");
         const stuck = wait([MISSING, "pass"], [done], now, { retry: ["retry"], api: [{ run_attempt: 1, status: "completed" }, { run_attempt: 2, status: "in_progress" }], env: { RERUN_MAX_S: "0" } });
         expect(stuck.status).not.toBe(0);
-        expect(stuck.outputs.why).toContain("Re-run 1 of first-start run 5 did not finish within 60 minutes");
+        expect(stuck.outputs.why).toContain("Re-run 1 of first-start run 5 did not finish within 90 minutes");
         // The old attempt that still shows completed never counts as the re-run.
         const old = wait([MISSING, "pass"], [done], now, { retry: ["retry"], api: [{ run_attempt: 1, status: "completed" }], env: { RERUN_MAX_S: "0" } });
         expect(old.status).not.toBe(0);
-        expect(old.outputs.why).toContain("did not finish within 60 minutes");
+        expect(old.outputs.why).toContain("did not finish within 90 minutes");
     });
     it("8: the run never finished in time, or never appeared: stop, 'could not tell'", () => {
         const old = "2026-01-01T00:00:00Z";
         const r = wait(["pass"], [{ ...done, status: "in_progress", createdAt: old }], old);
         expect(r.status).not.toBe(0);
-        expect(r.outputs.why).toContain("did not finish within 60 minutes");
+        expect(r.outputs.why).toContain("did not finish within 90 minutes");
         // A run of another ref is not this one.
         const r2 = wait(["pass"], [{ ...done, displayTitle: "first start stable bbbb", createdAt: old }], old);
         expect(r2.outputs.why).toContain("state: none");

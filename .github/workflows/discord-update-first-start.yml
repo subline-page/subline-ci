@@ -42,6 +42,18 @@
 # download-artifact takes the highest id per name, and ids are not in time
 # order, so each name is kept once).
 #
+# THE SECOND macOS QUEUE (2026-12-22: on one day six release runs had a macOS
+# case job that GitHub gave no runner, once all four). Job mac_starved reads
+# this attempt's jobs (scripts/firstStartRetry.mjs starved) and job
+# mac_fallback runs each case whose own job never started, at once and in the
+# same attempt, on another GitHub runner image (input mac_fallback_runner): a
+# real Mac, a clean machine per case, the same check. Its artifact has the
+# case's usual name, so the verdict reads it as that case; runner.txt in the
+# artifact names the machine. A case counts as never run only when neither
+# queue gave it a machine; only then is the run re-run. mac_runner "none"
+# (by hand only) skips the main queue, so every case runs on the second: the
+# drill of this path.
+#
 # THE HOST WATCH. discord-host-watch.yml starts this for every new Discord
 # host on Stable, PTB and Canary (one system, watch_key set, every case, the
 # live code). Any result other than PASS, on any system, goes to the relay
@@ -93,6 +105,14 @@ on:
         description: 'JSON list of update paths: "cold", "running", "tray", "killed"'
         required: true
         default: '["cold","running","tray","killed"]'
+      mac_runner:
+        description: "GitHub runner image of the macOS cases. none: skip it, every case runs on mac_fallback_runner (a drill, by hand only)"
+        required: true
+        default: macos-15
+      mac_fallback_runner:
+        description: "GitHub runner image for a macOS case whose own job got no runner (the second queue)"
+        required: true
+        default: macos-26
       harness_ref:
         description: "The dev repo ref of this check's own scripts (scripts/discordFirstStart.mjs and friends)"
         required: true
@@ -181,9 +201,9 @@ jobs:
   mac:
     name: mac ${{ matrix.case }}
     needs: build
-    if: needs.build.outputs.built == 'true' && contains(fromJSON(inputs.oses), 'mac')
+    if: needs.build.outputs.built == 'true' && contains(fromJSON(inputs.oses), 'mac') && inputs.mac_runner != 'none'
     continue-on-error: ${{ inputs.strict != 'true' }}
-    runs-on: macos-15
+    runs-on: ${{ inputs.mac_runner }}
     timeout-minutes: 80
     strategy:
       fail-fast: false
@@ -204,14 +224,111 @@ jobs:
           BASE: ${{ inputs.mac_base }}
           KEY: ${{ inputs.watch_key }}
           CASE: ${{ matrix.case }}
+          IMAGE: ${{ inputs.mac_runner }}
         run: |
           O="$RUNNER_TEMP/out"; mkdir -p "$O"
+          # The machine this case ran on (the main queue or the second one), kept with its verdict.
+          echo "$IMAGE $(uname -m) macOS $(sw_vers -productVersion)" | tee "$O/runner.txt"
           # The watch key is <channel>-<os>-<host>+<Subline version>: the host this run is for.
           # KEEP THIS LINE AS IT IS: discordHostWatch.mjs refuses to dispatch unless this file contains it (its order guard); renamed, the watch goes blind.
           H="${KEY%%+*}"; NEW="${H##*-}"; [ -n "$KEY" ] || NEW=""
           GUARD=off; [ "$CASE" = cold ] && GUARD=on
           node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --case "$CASE" --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --base "$BASE" --guard "$GUARD" ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
-          { echo "## macOS, case $CASE: Discord update, Subline in the first start"; echo ""; cat "$O/summary.md" 2>/dev/null || echo "No summary: the check crashed."; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## macOS, case $CASE: Discord update, Subline in the first start"; echo ""; echo "Machine: $(cat "$O/runner.txt")"; echo ""; cat "$O/summary.md" 2>/dev/null || echo "No summary: the check crashed."; } >> "$GITHUB_STEP_SUMMARY"
+          log show --last 60m --style compact --predicate '(process == "syspolicyd" OR process == "amfid" OR process == "taskgated") AND eventMessage CONTAINS[c] "discord"' 2>/dev/null | tail -n 400 > "$O/policy-log.txt" || true
+          node -e 'const v=require(process.argv[1]); process.exit(v.result==="PASS"&&(v.case!=="cold"||v.guardResult==="PASS")?0:1)' "$O/verdict.json"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: first-start-mac-${{ matrix.case }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+          # A re-run attempt replaces it: the newest attempt wins (THE RELEASE GATE above).
+          overwrite: true
+
+  mac_starved:
+    name: mac second queue
+    # After the macOS case jobs, whatever became of them: which cases did GitHub give no runner?
+    needs: [build, mac]
+    if: always() && needs.build.outputs.built == 'true' && contains(fromJSON(inputs.oses), 'mac')
+    runs-on: ubuntu-24.04
+    # Always green. Without an answer the second queue is not used, and the
+    # case stays MISSING (the release's re-run then takes it, as before).
+    continue-on-error: true
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      cases: ${{ steps.starved.outputs.cases }}
+    steps:
+      - name: Check out this workflow's helper scripts (harness_ref)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          ref: ${{ inputs.harness_ref }}
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+      - name: The macOS cases whose job never got a runner
+        id: starved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIRST_START_REPO: ${{ github.repository }}
+          CASES: ${{ inputs.cases }}
+          MAC_RUNNER: ${{ inputs.mac_runner }}
+          FALLBACK: ${{ inputs.mac_fallback_runner }}
+        run: |
+          if [ "$MAC_RUNNER" = none ]; then
+            # The drill: the main queue was skipped on purpose, every case goes to the second.
+            LIST="$(node -e 'console.log(JSON.stringify(JSON.parse(process.argv[1])))' "$CASES")" || exit 1
+          else
+            LIST="$(node scripts/firstStartRetry.mjs starved --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --os mac --cases "$CASES")" || exit 1
+          fi
+          echo "cases=$LIST" >> "$GITHUB_OUTPUT"
+          if [ "$LIST" = "[]" ]; then echo "Every macOS case job got a runner ($MAC_RUNNER): the second queue is not needed." | tee -a "$GITHUB_STEP_SUMMARY"
+          else echo "No $MAC_RUNNER runner for $LIST: these cases run on $FALLBACK now." | tee -a "$GITHUB_STEP_SUMMARY"; fi
+
+  mac_fallback:
+    # The name scripts/firstStartRetry.mjs looks for: "mac <case>" + FALLBACK_SUFFIX.
+    name: mac ${{ matrix.case }} (fallback)
+    needs: [build, mac_starved]
+    if: always() && needs.build.outputs.built == 'true' && needs.mac_starved.outputs.cases != '' && needs.mac_starved.outputs.cases != '[]'
+    continue-on-error: ${{ inputs.strict != 'true' }}
+    runs-on: ${{ inputs.mac_fallback_runner }}
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.mac_starved.outputs.cases) }}
+    # The same steps as job mac (keep the two alike): the same check on another runner image.
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: subline-build
+          path: ${{ runner.temp }}/pack
+      - name: Real Discord ${{ inputs.channel }} update ${{ inputs.mac_old }} -> latest (${{ matrix.case }})
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          OLD: ${{ inputs.mac_old }}
+          BASE: ${{ inputs.mac_base }}
+          KEY: ${{ inputs.watch_key }}
+          CASE: ${{ matrix.case }}
+          IMAGE: ${{ inputs.mac_fallback_runner }}
+        run: |
+          O="$RUNNER_TEMP/out"; mkdir -p "$O"
+          # The machine this case ran on (the main queue or the second one), kept with its verdict.
+          echo "$IMAGE $(uname -m) macOS $(sw_vers -productVersion)" | tee "$O/runner.txt"
+          # The watch key is <channel>-<os>-<host>+<Subline version>: the host this run is for.
+          # KEEP THIS LINE AS IT IS: discordHostWatch.mjs refuses to dispatch unless this file contains it (its order guard); renamed, the watch goes blind.
+          H="${KEY%%+*}"; NEW="${H##*-}"; [ -n "$KEY" ] || NEW=""
+          GUARD=off; [ "$CASE" = cold ] && GUARD=on
+          node "$RUNNER_TEMP/pack/discordFirstStart.mjs" run --case "$CASE" --dist "$RUNNER_TEMP/pack/dist" --mod "$RUNNER_TEMP/pack/mod" --out "$O" --channel "$CHANNEL" --old "$OLD" --base "$BASE" --guard "$GUARD" ${NEW:+--expect-new "$NEW"} || echo "The check crashed: exit $?"
+          { echo "## macOS, case $CASE: Discord update, Subline in the first start"; echo ""; echo "Machine: $(cat "$O/runner.txt")"; echo ""; cat "$O/summary.md" 2>/dev/null || echo "No summary: the check crashed."; } >> "$GITHUB_STEP_SUMMARY"
           log show --last 60m --style compact --predicate '(process == "syspolicyd" OR process == "amfid" OR process == "taskgated") AND eventMessage CONTAINS[c] "discord"' 2>/dev/null | tail -n 400 > "$O/policy-log.txt" || true
           node -e 'const v=require(process.argv[1]); process.exit(v.result==="PASS"&&(v.case!=="cold"||v.guardResult==="PASS")?0:1)' "$O/verdict.json"
       - if: always()
@@ -395,7 +512,7 @@ jobs:
           overwrite: true
 
   verdict:
-    needs: [build, mac, win, reading]
+    needs: [build, mac, mac_fallback, win, reading]
     # Always, a failed build included: every non-PASS reaches the relay.
     if: always()
     runs-on: ubuntu-24.04

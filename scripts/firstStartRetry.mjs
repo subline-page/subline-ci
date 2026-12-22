@@ -12,6 +12,11 @@
  *   exit 0 + a line: re-run the failed jobs of that run (POST .../rerun-failed-jobs);
  *   exit 1 + a line: do not; the release stops with the gate's STOP.
  *
+ *   node scripts/firstStartRetry.mjs starved --run <run id> --attempt <n> --os mac --cases '<JSON list>'
+ *   prints the JSON list of those cases whose job never got a runner in that
+ *   attempt (the first-start workflow's own job mac_starved: they run on the
+ *   second runner queue at once, before any re-run). Exit 1 when it cannot tell.
+ *
  * A case that never ran NEVER counts as passed: a re-run only gives it its
  * runner; the gate (scripts/releaseGateFirstStart.mjs) then reads the newest
  * attempt's verdict as before. Anything else that is not PASS (a case that ran
@@ -25,11 +30,21 @@ import { fileURLToPath } from "node:url";
 
 import { GATE_CASES, ghApi, isGateRun, readRunVerdict } from "./releaseGateFirstStart.mjs";
 
-/** Re-runs of one first-start run at most (each waits for macOS runners again). */
-export const MAX_RERUNS = 3;
+/** Re-runs of one first-start run at most (each attempt waits for macOS runners again, on both queues). */
+export const MAX_RERUNS = 2;
 
 /** A job GitHub never gave a runner: cancelled, runner_id 0 (or none), no step ran. */
 export const neverStarted = job => !!job && job.conclusion === "cancelled" && !job.runner_id && (job.steps ?? []).length === 0;
+
+/**
+ * The second runner queue (discord-update-first-start.yml, jobs mac_starved and
+ * mac_fallback): a case whose own job never started runs once more in the same
+ * attempt, on another GitHub runner image, as "<os> <case> (fallback)".
+ */
+export const FALLBACK_SUFFIX = " (fallback)";
+
+/** The asked cases of one system whose own job never got a runner (pure; `jobs`: the jobs of ONE run attempt). */
+export const starvedCases = ({ jobs, os, cases }) => (cases ?? []).filter(c => neverStarted((jobs ?? []).find(j => j?.name === `${os} ${c}`)));
 
 /**
  * The decision, pure. `verdict`: the run's newest first-start-verdict.json
@@ -57,8 +72,11 @@ export function retryDecision({ verdict, jobs, reruns = 0, max = MAX_RERUNS }) {
             const result = verdict[`${os}Cases`]?.[c];
             if (result === "PASS") continue;
             const job = (jobs ?? []).find(j => j?.name === `${os} ${c}`);
-            if (neverStarted(job)) mine.push(c);
-            else ran.push(`${os} ${c}: ${result ?? "no result"}${job ? "" : " (no such job)"}`);
+            // The second queue's job for this case, when that queue was started for it.
+            const fallback = (jobs ?? []).find(j => j?.name === `${os} ${c}${FALLBACK_SUFFIX}`);
+            // Starved only when no machine ran the case: a fallback job that ran gave a real result.
+            if (neverStarted(job) && (!fallback || neverStarted(fallback))) mine.push(c);
+            else ran.push(`${os} ${c}: ${result ?? "no result"}${job ? "" : " (no such job)"}${fallback && !neverStarted(fallback) ? " (on the fallback runner)" : ""}`);
         }
         starved.push(...mine.map(c => `${os} ${c}`));
         const reading = verdict[`${os}Reading`]?.result;
@@ -73,7 +91,36 @@ export function retryDecision({ verdict, jobs, reruns = 0, max = MAX_RERUNS }) {
     return { retry: true, starved, line: `${starved.join(", ")} never got a runner (cancelled, runner 0, no step): re-run ${reruns + 1} of ${max}` };
 }
 
+/** The `starved` mode: which asked cases of one system never got a runner in one attempt of a run. */
+function starvedMain(argv) {
+    const arg = name => (argv.indexOf(name) === -1 ? undefined : argv[argv.indexOf(name) + 1]);
+    const [runId, attempt, os] = [arg("--run"), arg("--attempt"), arg("--os")];
+    const repo = process.env.FIRST_START_REPO || process.env.GH_REPO;
+    const token = process.env.GH_TOKEN;
+    const stop = line => { console.error(`first-start starved: ${line}`); return 1; };
+    let cases;
+    try { cases = JSON.parse(arg("--cases") ?? ""); } catch { cases = null; }
+    if (!/^\d+$/.test(String(runId)) || !/^\d+$/.test(String(attempt)) || !["mac", "win"].includes(os) || !Array.isArray(cases)) return stop("usage: starved --run <id> --attempt <n> --os mac|win --cases '<JSON list>'");
+    if (!repo || !token) return stop("GH_TOKEN and FIRST_START_REPO (or GH_REPO) must be set");
+    try {
+        // The case jobs have ended when this is asked (the workflow's "needs"); the
+        // API can lag behind that, so a job it still shows unfinished is read again.
+        const api = ghApi(token);
+        let jobs = [];
+        for (let i = 0; i < 6; i++) {
+            jobs = api(`actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`, repo).jobs ?? [];
+            if (cases.every(c => (jobs.find(j => j?.name === `${os} ${c}`)?.status ?? "completed") === "completed")) break;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);
+        }
+        console.log(JSON.stringify(starvedCases({ jobs, os, cases })));
+        return 0;
+    } catch (e) {
+        return stop(`could not read the jobs of run ${runId}, attempt ${attempt}: ${String(e?.stderr ?? e?.message ?? e).trim().slice(0, 200)}`);
+    }
+}
+
 async function main(argv) {
+    if (argv[0] === "starved") return starvedMain(argv.slice(1));
     const arg = name => (argv.indexOf(name) === -1 ? undefined : argv[argv.indexOf(name) + 1]);
     const runId = arg("--run");
     const reruns = Number(arg("--reruns") ?? 0);

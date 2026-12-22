@@ -50,14 +50,17 @@
 #      Windows, Stable, with Subline in the new Discord's first start and the
 #      guard's repair, for exactly the ref's installer/ and src/ trees. Without
 #      a passing run this run starts discord-update-first-start.yml for the
-#      ref at step 2 and waits for its verdict here (at most 60 minutes).
+#      ref at step 2 and waits for its verdict here (at most 90 minutes).
 #      The newest verdict for these trees decides. Missing, red, "could not
 #      tell" or for other trees: stop. ONE EXCEPTION, never a pass: when
 #      every case that is not PASS is a job GitHub never gave a runner
 #      (cancelled, runner 0, no step; macOS capacity), the failed jobs of
-#      that run are re-run (scripts/firstStartRetry.mjs, at most 3 times,
-#      60 minutes each) and the newest attempt's verdict decides. A case
-#      that ran and did not pass stops at once.
+#      that run are re-run (scripts/firstStartRetry.mjs, at most 2 times,
+#      90 minutes each) and the newest attempt's verdict decides. A case
+#      that ran and did not pass stops at once. Before any re-run the
+#      first-start run itself gives such a macOS case a second runner
+#      queue (its jobs mac_starved and mac_fallback): a case is MISSING
+#      only when neither queue gave it a machine.
 #   9. (job publish, under the lock) the live release is still the one the
 #      check built on (scripts/releasePublish.mjs recheck).
 #  10. (job publish) every shipped patch again, on Discord's bundles of now.
@@ -116,9 +119,11 @@ jobs:
     # 2026-12-05). A failed step still shows red in the run and its summary.
     continue-on-error: true
     # The build, the tests, the boot check, and the desktop first-start run
-    # (14 to 16 minutes, in parallel; its wait is at most 60 minutes, plus at
-    # most 3 re-runs of 5 + 60 minutes for case jobs that got no runner).
-    timeout-minutes: 300
+    # (14 to 16 minutes, in parallel; its wait is at most 90 minutes, plus at
+    # most 2 re-runs of 5 + 90 minutes for case jobs that got no runner; 90
+    # because a case with no runner waits about 20 minutes, then runs on the
+    # second queue of the first-start run).
+    timeout-minutes: 320
     permissions:
       contents: read
       # Starts discord-update-first-start.yml in this repo, reads its runs, and
@@ -347,20 +352,20 @@ jobs:
           why() { echo "why=$1" >> "$GITHUB_OUTPUT"; exit 1; }
           if [ "$HAVE" != true ]; then
             # Wait for the run step 8a started: its title names the exact full sha. A real run takes 14 to 16
-            # minutes; at most 60 minutes. The newest such run must have completed.
-            deadline=$(node -e 'console.log(Math.floor(Date.parse(process.argv[1]) / 1000) + 60 * 60)' "$SINCE")
+            # minutes; at most 90 minutes (a case on the second macOS queue starts about 20 minutes late). The newest such run must have completed.
+            deadline=$(node -e 'console.log(Math.floor(Date.parse(process.argv[1]) / 1000) + 90 * 60)' "$SINCE")
             while :; do
               j=$(gh run list --workflow discord-update-first-start.yml --limit 40 --json databaseId,displayTitle,status,createdAt 2>/dev/null || echo '[]')
               state=$(printf '%s' "$j" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const r=JSON.parse(d).filter(x=>x.displayTitle===`first start stable ${process.env.SHA}`&&x.createdAt>=process.env.SINCE).sort((a,b)=>a.createdAt<b.createdAt?1:-1)[0];console.log(r?`${r.databaseId} ${r.status}`:"none")})')
               case "$state" in *" completed") echo "first start run ${state% *} completed"; break;; esac
-              [ "$(date +%s)" -lt "$deadline" ] || why "The desktop first-start run for $SHA did not finish within 60 minutes (state: $state): could not tell. Nothing was published; dispatch again."
+              [ "$(date +%s)" -lt "$deadline" ] || why "The desktop first-start run for $SHA did not finish within 90 minutes (state: $state): could not tell. Nothing was published; dispatch again."
               sleep 60
             done
             run="${state% *}"
             # GitHub sometimes gives a macOS case job no runner at all (cancelled, runner 0, no step): that case
             # is MISSING, never a pass. Only when EVERY case that is not PASS is such a job
             # (scripts/firstStartRetry.mjs) are the failed jobs of that run re-run (the verdict job with them),
-            # at most 3 times (MAX_RERUNS), 5 minutes after the last attempt and 60 minutes each; the gate then
+            # at most 2 times (MAX_RERUNS), 5 minutes after the last attempt and 90 minutes each; the gate then
             # reads the newest attempt's verdict. A case that ran and did not pass stops here at once.
             # The run's own GITHUB_TOKEN re-runs it (this job has actions: write).
             # RERUN_WAIT_S, RERUN_MAX_S and POLL_S are never set in CI (only the tests shorten them).
@@ -378,12 +383,12 @@ jobs:
                 || why "The jobs of first-start run $run that got no runner could not be re-run ($gate). Nothing was published; dispatch again."
               reruns=$((reruns + 1))
               echo "Re-run $reruns of first-start run $run started (it was attempt $attempt)."
-              deadline=$(( $(date +%s) + ${RERUN_MAX_S:-3600} ))
+              deadline=$(( $(date +%s) + ${RERUN_MAX_S:-5400} ))
               while :; do
                 st=$(gh api "repos/$GH_REPO/actions/runs/$run" 2>/dev/null | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d);console.log(`${Number(j.run_attempt)} ${j.status}`)})' 2>/dev/null) || st="? unreadable"
                 # Done only when a NEWER attempt has completed (right after the POST the old one still shows).
                 case "$st" in *" completed") [ "${st% *}" -gt "$attempt" ] 2>/dev/null && { echo "first start run $run attempt ${st% *} completed"; break; };; esac
-                [ "$(date +%s)" -lt "$deadline" ] || why "Re-run $reruns of first-start run $run did not finish within 60 minutes (attempt and state: $st): could not tell. Nothing was published; dispatch again."
+                [ "$(date +%s)" -lt "$deadline" ] || why "Re-run $reruns of first-start run $run did not finish within 90 minutes (attempt and state: $st): could not tell. Nothing was published; dispatch again."
                 sleep "${POLL_S:-60}"
               done
             done

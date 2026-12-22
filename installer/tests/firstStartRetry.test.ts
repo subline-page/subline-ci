@@ -11,7 +11,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { MAX_RERUNS, neverStarted, retryDecision } from "../../scripts/firstStartRetry.mjs";
+import { FALLBACK_SUFFIX, MAX_RERUNS, neverStarted, retryDecision, starvedCases } from "../../scripts/firstStartRetry.mjs";
 import { firstStartDecision, newestVerdictArtifact } from "../../scripts/releaseGateFirstStart.mjs";
 
 const CASES = ["cold", "running", "tray", "killed"] as const;
@@ -52,7 +52,7 @@ describe("retryDecision: all non-pass cases never started -> re-run; a ran-and-f
     it("run 51040795670 / 51050916531: macOS tray never got a runner: re-run", () => {
         const d = retryDecision({ verdict: VERDICT, jobs: JOBS(), reruns: 0 });
         expect(d).toMatchObject({ retry: true, starved: ["mac tray"] });
-        expect(d.line).toContain("re-run 1 of 3");
+        expect(d.line).toContain("re-run 1 of 2");
     });
     it("run 51044416021: three macOS cases never got a runner (the cold one takes the guard with it): re-run", () => {
         const v = { ...VERDICT, macGuard: "MISSING", macCases: { cold: "MISSING", running: "MISSING", tray: "MISSING", killed: "PASS" } };
@@ -72,6 +72,35 @@ describe("retryDecision: all non-pass cases never started -> re-run; a ran-and-f
             expect(d.retry, JSON.stringify(v.macCases) + JSON.stringify(v.winCases)).toBe(false);
             expect(d.line).toContain("a real result, not re-run");
         }
+    });
+    it("the second queue: a case whose own job starved and whose fallback job RAN has a real result", () => {
+        const fb = (c: string, ran: boolean) => (ran ? RAN(`mac ${c}${FALLBACK_SUFFIX}`) : STARVED(`mac ${c}${FALLBACK_SUFFIX}`));
+        // The fallback ran and failed, or ran and left no verdict: stop at once, never a re-run.
+        for (const result of ["FAIL", "MISSING", "CRASHED"]) {
+            const d = retryDecision({ verdict: { ...VERDICT, mac: result, macCases: { ...PASS4, tray: result } }, jobs: [...JOBS(["mac tray"]), fb("tray", true)] });
+            expect(d.retry, result).toBe(false);
+            expect(d.line).toContain(`mac tray: ${result} (on the fallback runner)`);
+        }
+        // Neither queue gave it a machine: the case never ran, re-run.
+        const both = retryDecision({ verdict: VERDICT, jobs: [...JOBS(["mac tray"]), fb("tray", false)] });
+        expect(both).toMatchObject({ retry: true, starved: ["mac tray"] });
+        // The fallback passed the case: the verdict has no non-PASS case left, nothing to re-run.
+        const passed = { ...VERDICT, pass: true, mac: "PASS", macCases: { ...PASS4 } };
+        expect(retryDecision({ verdict: passed, jobs: [...JOBS(["mac tray"]), fb("tray", true)] }).retry).toBe(false);
+        // One case passed on the fallback, another got no machine on either queue: only that one is starved.
+        const mixed = retryDecision({ verdict: { ...VERDICT, macCases: { ...PASS4, killed: "MISSING" } }, jobs: [...JOBS(["mac tray", "mac killed"]), fb("tray", true), fb("killed", false)] });
+        expect(mixed).toMatchObject({ retry: true, starved: ["mac killed"] });
+    });
+    it("starvedCases: the asked cases of one system whose own job never got a runner (the second queue's list)", () => {
+        expect(starvedCases({ jobs: JOBS(["mac tray", "mac killed", "win cold"]), os: "mac", cases: [...CASES] })).toEqual(["tray", "killed"]);
+        expect(starvedCases({ jobs: JOBS([]), os: "mac", cases: [...CASES] })).toEqual([]);
+        // Run 51078811504: all four macOS case jobs got no runner.
+        expect(starvedCases({ jobs: JOBS(CASES.map(c => `mac ${c}`)), os: "mac", cases: [...CASES] })).toEqual([...CASES]);
+        // Only the cases asked for; a job that is missing, skipped or ran is not starved; a fallback job is not the case's own job.
+        expect(starvedCases({ jobs: JOBS(["mac tray"]), os: "mac", cases: ["cold"] })).toEqual([]);
+        expect(starvedCases({ jobs: [{ name: "mac ${{ matrix.case }}", status: "completed", conclusion: "skipped", runner_id: null, steps: [] }], os: "mac", cases: [...CASES] })).toEqual([]);
+        expect(starvedCases({ jobs: [STARVED(`mac tray${FALLBACK_SUFFIX}`)], os: "mac", cases: [...CASES] })).toEqual([]);
+        expect(starvedCases({ jobs: [{ ...STARVED("mac tray"), steps: [{}] }, { ...STARVED("mac cold"), runner_id: 7 }, { ...STARVED("mac killed"), conclusion: "failure" }], os: "mac", cases: [...CASES] })).toEqual([]);
     });
     it("a case that RAN and left no verdict (MISSING, CRASHED) stops: MISSING alone is not 'no runner'", () => {
         expect(retryDecision({ verdict: VERDICT, jobs: JOBS([]) })).toMatchObject({ retry: false });
@@ -103,11 +132,11 @@ describe("retryDecision: all non-pass cases never started -> re-run; a ran-and-f
         expect(retryDecision({ verdict: { ...VERDICT, staleAttempt: true }, jobs: JOBS() }).retry).toBe(false);
     });
     it("at most MAX_RERUNS re-runs, then 'could not tell' (never a pass)", () => {
-        expect(MAX_RERUNS).toBe(3);
-        expect(retryDecision({ verdict: VERDICT, jobs: JOBS(), reruns: 2 }).retry).toBe(true);
-        const d = retryDecision({ verdict: VERDICT, jobs: JOBS(), reruns: 3 });
+        expect(MAX_RERUNS).toBe(2);
+        expect(retryDecision({ verdict: VERDICT, jobs: JOBS(), reruns: 1 }).retry).toBe(true);
+        const d = retryDecision({ verdict: VERDICT, jobs: JOBS(), reruns: 2 });
         expect(d.retry).toBe(false);
-        expect(d.line).toContain("got no runner after 3 re-run(s): could not tell");
+        expect(d.line).toContain("got no runner after 2 re-run(s): could not tell");
     });
     it("a case that never ran never passes the gate, whatever the re-run decides", () => {
         const want = { installerTree: VERDICT.installerTree, srcTree: VERDICT.srcTree };
