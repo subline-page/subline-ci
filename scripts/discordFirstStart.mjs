@@ -640,6 +640,13 @@ async function installSubline(modSrc, old) {
     const r = patch.patchInstall(install, { modBundleDir: modDir, productVersion: "0.2.15" });
     if (!r.ok) throw new Error(`patchInstall ${install.rootPath}: ${r.error.code} ${r.error.message}`);
     log(`SUBLINE patched ${install.rootPath} (Discord ${r.value.discordVersion}, ${r.value.previousState} -> ${install.target === "core" ? `desktop_core ${install.resourcesPath}` : "stub"})`);
+    // As the installer does (app/flow.ts rememberPatchedInstall): the record
+    // the helper reads to find a PTB or Canary Discord. Without it the helper
+    // searches Stable only, and every PTB and Canary guard check said
+    // "no-discord" for a Discord that was there (2026-12-21 to 12-24).
+    const [{ rememberPatchedInstall }, { productDirFor }] = await Promise.all(["app/patchedInstalls.js", "bundle/layout.js"].map(rel => import(pathToFileURL(join(dist, rel)).href)));
+    const remembered = rememberPatchedInstall(productDirFor(), install);
+    log(`SUBLINE install recorded (${install.branch}, ${install.stableId}): ${remembered.ok ? remembered.value : remembered.error.code + " " + remembered.error.message}`);
     if (MAC) {
         // As the installer does (main/ports.ts installHelperFor -> ensureCoreGuardFor): the core guard agent.
         const { coreGuard } = await product();
