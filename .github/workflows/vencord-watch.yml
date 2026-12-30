@@ -41,7 +41,8 @@
 #     urgent fixes the live pin (the update feed's version) lacks
 #     (scripts/compat.mjs urgent-plan): on the newest Vencord tag when it has
 #     them all, else on the Vencord main commit of the newest one (0.2.12
-#     shipped so, pin a846785). Once per (live release, tag or commit).
+#     shipped so, pin a846785). Once per (live release, tag or commit); again
+#     when the last one ended in a pipeline defect, not in a verdict.
 #   - but never while the next release is being prepared (branch
 #     next/release-<live + 1 patch>, not yet tagged on subline-page/subline):
 #     a candidate takes that same number (2026-11-17). The mail says whether
@@ -337,9 +338,14 @@ jobs:
             *) echo "compat.mjs prepared printed an unknown state: '$state'." >&2; exit 1 ;;
           esac
           if [ "$DRY_RUN" = true ]; then echo "Dry run: a candidate on Vencord $name would start." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
-          # Once per live release and tag or commit: a run since this release went out counts.
-          n=$(gh api "repos/$GH_REPO/actions/workflows/compat-candidate.yml/runs?per_page=100&created=>=$since" --jq "[.workflow_runs[] | select(.display_title | contains(\"(vencord-urgent) $key\"))] | length")
-          if [ "$n" != 0 ]; then echo "A candidate for Subline $V on Vencord $name was already started."; echo "started=already" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # Once per live release and tag or commit: a run since this release went out counts, with its repair tries.
+          # When the newest of them ended in a pipeline defect (its marker step, NOT_A_TRY_STEP), nothing was decided: it starts again.
+          last=$(gh api "repos/$GH_REPO/actions/workflows/compat-candidate.yml/runs?per_page=100&created=>=$since" --jq "[.workflow_runs[] | select(.display_title | contains(\"(vencord-urgent) $key\"))] | sort_by(.created_at) | last | .id // empty")
+          if [ -n "$last" ]; then
+            broke=$(gh api "repos/$GH_REPO/actions/runs/$last/jobs" --jq '[.jobs[].steps[]? | select(.name == "Not a try (Claude login refused, or a pipeline defect)" and .conclusion == "success")] | length')
+            [ "$broke" = 0 ] || { echo "The last candidate (run $last) ended in a pipeline defect: started again."; last=""; }
+          fi
+          if [ -n "$last" ]; then echo "A candidate for Subline $V on Vencord $name was already started."; echo "started=already" >> "$GITHUB_OUTPUT"; exit 0; fi
           gh workflow run compat-candidate.yml -f reason=vencord-urgent "${want[@]}"
           echo "started=$name" >> "$GITHUB_OUTPUT"
           echo "Started a candidate: Subline $V on Vencord $name." | tee -a "$GITHUB_STEP_SUMMARY"

@@ -528,7 +528,7 @@ describe("the workflows of the compatibility track", () => {
             expect(body).toContain('contents/package.json?ref=$WANT_COMMIT');
             // Then the same path as a tag: newer than the live pin, not waiting already, every gate.
             expect(at).toBeLessThan(v.indexOf('gh api "repos/Vendicated/Vencord/compare/$commit...$fromc" --jq .status'));
-            expect(String(step("commits").run)).toContain('-m "Compat: Vencord $FROM -> $LABEL (the pin, and the live fixes it already has skipped)"');
+            expect(String(step("commits").run)).toContain('-m "Compat: Vencord $FROM -> $LABEL ($how)"');
             expect(String(step("commits").run)).toContain('pin --file installer/vencord.pin.json --version "$TO" --commit "$COMMIT"');
         });
         it("the fix commit: the pin, and the live Vencord fixes the new Vencord already has skipped by main's fit-rewrites (row 31), nothing else", () => {
@@ -553,17 +553,20 @@ describe("the workflows of the compatibility track", () => {
             const r = step("patches").run as string;
             expect(r).toContain('node --max-old-space-size=6144 "$TRUSTED/scripts/patchFixGate.mjs" compat --base-vencord "$B/installer/build/vencord" --head-vencord "$N/installer/build/vencord"');
             for (const ch of ["stable", "ptb", "canary"]) expect(r).toContain(`--bundle "${ch}=$RUNNER_TEMP/b/${ch}"`);
-            expect(r).toContain('git worktree add --quiet --detach "$B" "$BASE"');
+            // $B: the live release, built as it is (live_builds).
+            expect(r.indexOf("live_builds buildMod.mjs")).toBeLessThan(r.indexOf('B="$RUNNER_TEMP/base"'));
+            const helpers = steps.find(st => st.name === "Keep main's scripts apart from the code being built")!.run as string;
+            expect(helpers).toContain('git worktree add --quiet --detach "$RUNNER_TEMP/base" "$BASE"');
             expect(r.indexOf("patchFixGate.mjs\" compat")).toBeLessThan(r.indexOf("modRelease.mjs"));
             expect(step("boot").run).toContain('--translate "${relay[@]}"');
         });
         it("a boot that only could not be checked (Discord down, the real relay down) is a pipeline row, never a compat failure mail", () => {
             const b = step("boot").run as string;
             expect(b).toContain('[ "$code" = 1 ] && failed="$failed $name"');
-            expect(b).toContain('if [ -n "$bad" ] && [ -z "$failed" ]; then echo "defect=true" >> "$GITHUB_OUTPUT"; fi');
+            expect(b).toContain('[ -z "$failed" ] || fix "');
+            expect(b.indexOf('[ -z "$failed" ] || fix')).toBeLessThan(b.indexOf('[ -z "$bad" ] || stop'));
             const relay = steps.find(s => s.name === "Tell the relay")!;
-            expect(relay.env.BOOT_DEFECT).toBe("${{ steps.boot.outputs.defect }}");
-            expect(relay.run).toContain('track=compat; [ "$BOOT_DEFECT" = true ] && [ "$FAILED_AT" = boot ] && track=pipeline');
+            expect(relay.run).toContain('[ "$OUTCOME" = pipeline ] && [ "$REASON" != boot-fail ] && { track=pipeline;');
             expect(relay.run).toContain('--track "$track"');
         });
         it("checks everything before the draft: patches on 3 channels, boot with the built zip on 3, tests, release gate", () => {
@@ -586,8 +589,14 @@ describe("the workflows of the compatibility track", () => {
             // DEV_PUSH_TOKEN (2026-11-08): GitHub refuses the run's own token a branch whose workflow files differ from main.
             // Since 2026-12-11 the run is in the public CI repo: the same token checks out the dev repo, reads its drafts
             // and tag names (vencord, commits) and pushes the branch and the draft there (draft).
-            expect(steps.filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN")).map(st => st.id ?? st.name)).toEqual(["Check out main (the trusted scripts)", "vencord", "commits", "draft"]);
-            expect(new Set(source.match(/secrets\.([A-Z_]+)/g))).toEqual(new Set(["secrets.WATCH_REPORT_SECRET", "secrets.DEV_PUSH_TOKEN", "secrets.SUBLINE_CI_INSTALL", "secrets.SUBLINE_CI_CODE"]));
+            expect(steps.filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN")).map(st => st.id ?? st.name)).toEqual(["Check out main (the trusted scripts)", "vencord", "commits", "save", "draft"]);
+            expect(new Set(source.match(/secrets\.([A-Z_]+)/g))).toEqual(new Set(["secrets.WATCH_REPORT_SECRET", "secrets.DEV_PUSH_TOKEN", "secrets.SUBLINE_CI_INSTALL", "secrets.SUBLINE_CI_CODE", "secrets.CLAUDE_CODE_OAUTH_TOKEN"]));
+            // Claude runs in the repair job, which holds no other secret but the checkout's; the checks run in the other job.
+            const repair = wf.jobs.repair.steps as Array<Record<string, any>>;
+            expect(repair.filter(st => JSON.stringify(st).includes("CLAUDE_CODE_OAUTH_TOKEN")).map(st => st.id)).toEqual(["agent"]);
+            expect(repair.filter(st => JSON.stringify(st).includes("DEV_PUSH_TOKEN")).map(st => st.name)).toEqual(["Check out main (the trusted scripts)"]);
+            expect(JSON.stringify(steps)).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+            pinned(repair); noInputsInRun(repair);
             // The CI relay credential (bootCheck.mjs THE REAL RELAY) reaches the boot step only, as env.
             expect(secretSteps(steps, "SUBLINE_CI_INSTALL")).toEqual([step("boot").name]);
             expect(secretSteps(steps, "SUBLINE_CI_CODE")).toEqual([step("boot").name]);
@@ -595,14 +604,17 @@ describe("the workflows of the compatibility track", () => {
             pinned(steps); noInputsInRun(steps);
         });
         it("a failed check is a result: it may fail without failing the run, and every later check is skipped", () => {
-            const checks = ["cap", "base", "vencord", "commits", "patches", "boot", "tests", "release_gate", "draft"];
+            const checks = ["cap", "base", "vencord", "repair", "commits", "patches", "boot", "tests", "release_gate", "save", "draft"];
             for (const id of checks) expect(step(id)["continue-on-error"], id).toBe(true);
             for (const id of checks.slice(1)) expect(String(step(id).if), id).toContain("!contains(steps.*.outcome, 'failure')");
             const relay = steps.find(s => s.name === "Tell the relay")!;
             expect(relay["continue-on-error"]).toBeUndefined();
-            expect(relay.env.OK).toBe("${{ job.status == 'success' && !contains(steps.*.outcome, 'failure') }}");
-            // One mail per live version, Vencord tag (or main commit) and failing step: never per run.
-            expect(relay.run).toContain('id="compat-failed-$BASE_VERSION-v$TO_ID-$FAILED_AT"');
+            expect(step("decide").env.OK).toBe("${{ job.status == 'success' && !contains(steps.*.outcome, 'failure') }}");
+            // One event per live version, Vencord tag (or main commit) and failing step: never per run.
+            // A pipeline row has another id: the relay takes an id once, so a row must never hide the mail.
+            expect(relay.run).toContain('id="compat-$name-$BASE_VERSION-v$TO_ID-$FAILED_AT"');
+            expect(relay.run).toContain("track=compat; name=failed;");
+            expect(relay.run).toContain("track=pipeline; name=pipeline;");
             expect(relay.env.TO_ID).toBe("${{ steps.vencord.outputs.toid }}");
             expect(relay.run).not.toContain("compat-failed-$GITHUB_RUN_ID");
             // A run by hand and a dry run mail no failure.
@@ -620,10 +632,13 @@ describe("the workflows of the compatibility track", () => {
             expect(order.indexOf("Release gate (feed version = add-on version = build id)")).toBeLessThan(order.indexOf("Publish"));
             expect(steps.find(s => s.id === "release_gate")!.run).toContain("scripts/compat.mjs release-gate");
         });
-        it("the compat track: the fix commit is the pin only, or the pin and exactly the proven machine block (made again here), and patches pass on all channels", () => {
+        it("the compat track: the fix commit is the pin and rewrites only; anything but the pin and the proven machine block (made again here) needs a passed real Discord update; patches pass on all channels", () => {
             const g = steps.find(s => s.id === "gates")!.run as string;
             expect(g).toContain('if [ "$changed" = "installer/scripts/vencordRewrites.mjs installer/vencord.pin.json" ]; then');
-            expect(g).toContain('elif [ "$changed" != installer/vencord.pin.json ]; then');
+            const files = g.indexOf('node scripts/compatRepair.mjs files --repo . --base "$BASE" --head "$FIX"');
+            expect(files).toBeGreaterThan(-1);
+            expect(files).toBeLessThan(g.indexOf("buildMod.mjs"));
+            expect(g).toMatch(/if \[ -z "\$proven" \]; then\n[^\n]*\n\s*out=\$\(node scripts\/releaseGateFirstStart\.mjs --ref "\$RELEASE" 2>&1\) \|\| \{[^\n]*exit 1; \}/);
             // Made again from the BASE's file, with main's rewrites, on the FIX's pin, and compared byte for byte.
             expect(g).toContain('git show "$BASE:installer/scripts/vencordRewrites.mjs" > "$FR/vencordRewrites.mjs"');
             expect(g).toContain('git show "$FIX:installer/vencord.pin.json" > "$FR/pin.json"');

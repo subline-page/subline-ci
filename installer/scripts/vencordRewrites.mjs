@@ -1491,25 +1491,21 @@ export const BADGES_OFF_PATH_REMOVED = [
     ""
 ].join("\n");
 
-export const BADGES_DIRECTORY_FIND_ANCHOR = [
-    String.raw`            find: "badge_directory_closed",`,
-    String.raw`            replacement: {`,
-    String.raw`                match: /(\i\.\i\.getBadges\((\i)\))(?=:\[\],\[\2\]\))/,`,
+/**
+ * Upstream's BlockPhoenix (aaf5302, a required _core plugin) keeps Discord from
+ * replacing itself with Discord Phoenix, where Vencord, and so Subline, does
+ * not run: Subline needs that part and ships it as it is. Its notice is cut:
+ * it says Vencord did it and opens a Vencord settings pane Subline does not
+ * have (brandSettings), so no reader could act on it.
+ */
+export const PHOENIX_NOTICE_ANCHOR = [
+    "        if (!settings.store.shownPhoenixNotice) {",
+    "            onceReady.then(showPhoenixNotice)",
+    "                .catch(err => logger.warn(\"Failed to check the Phoenix rollout\", err));",
+    "        }",
     ""
 ].join("\n");
-export const BADGES_DIRECTORY_FIND_FIXED = [
-    String.raw`            // Canary 698681: badge_directory_closed left the module that holds the BadgeDirectoryPanel and Modal stores; find by the panel and patch its (first) store only`,
-    String.raw`            find: 'location:"BadgeDirectoryPanel"',`,
-    String.raw`            replacement: {`,
-    String.raw`                match: /(\i\.\i\.getBadges\((\i)\))(?=:\[\],\[\2\]\),\{earnable:)/,`,
-    ""
-].join("\n");
-
-export const NOTRACK_SEND_ANCHOR = String.raw`                    match: /function \i\((\i),\i\){(?=let \i=Date\.now\(\))/,`;
-export const NOTRACK_SEND_FIXED = [
-    String.raw`                    // Canary 700193: the send function became async and reads requireSingleRequest from arguments before Date.now()`,
-    String.raw`                    match: /(?:async )?function \i\((\i),\i\){(?=let(?: \i=Date\.now\(\)|\{requireSingleRequest[^;]{0,120}?,\i=Date\.now\(\)))/,`
-].join("\n");
+export const PHOENIX_NOTICE_REMOVED = "        // Subline: no notice; it names Vencord and opens a settings pane Subline does not have.\n";
 
 export const UPSTREAM_PATCH_FIXES = [
     {
@@ -1531,16 +1527,10 @@ export const UPSTREAM_PATCH_FIXES = [
         to: BADGES_OFF_PATH_REMOVED
     },
     {
-        file: "src/plugins/_api/badges/index.tsx",
-        what: "BadgeAPI directory badges find (Canary 698681 moved badge_directory_closed to another module)",
-        from: BADGES_DIRECTORY_FIND_ANCHOR,
-        to: BADGES_DIRECTORY_FIND_FIXED
-    },
-    {
-        file: "src/plugins/_core/noTrack.ts",
-        what: "NoTrack send-function match (Canary 700193 made it async)",
-        from: NOTRACK_SEND_ANCHOR,
-        to: NOTRACK_SEND_FIXED
+        file: "src/plugins/_core/blockPhoenix.discordDesktop.tsx",
+        what: "BlockPhoenix's notice (it names Vencord and opens a Vencord settings pane)",
+        from: PHOENIX_NOTICE_ANCHOR,
+        to: PHOENIX_NOTICE_REMOVED
     }
 ];
 

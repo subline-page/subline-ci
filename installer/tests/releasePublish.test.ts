@@ -180,7 +180,7 @@ describe("W7 a red test stops it; a flake is named, not hidden", () => {
     it("the release suites are the plugin's and the installer's, with every exclusion named", () => {
         expect(RELEASE_SUITES.map(s => s.cwd)).toEqual(["src/userplugins/vcTranslate", "installer"]);
         expect(RELEASE_SUITES[0]!.exclude).toEqual([]);
-        for (const e of RELEASE_SUITES[1]!.exclude) expect(e).toMatch(/^\*\*\/tests\/(site\w*|compat|patchCheckWorkflow|patchFix|publicCiWorkflows|releasePublish|vencordWatch|release028Docs|copy)\.test\.ts$/);
+        for (const e of RELEASE_SUITES[1]!.exclude) expect(e).toMatch(/^\*\*\/tests\/(site\w*|compat|compatRepair|patchCheckWorkflow|patchFix|publicCiWorkflows|releasePublish|vencordWatch|release028Docs|copy)\.test\.ts$/);
     });
 });
 

@@ -43,19 +43,42 @@
 #      same shape patch-fix.yml makes, plus the add-on zip) told to the relay
 #      (track "compat"), which starts its publish by itself (owner decision
 #      2026-12-10: it only restores what worked). Nothing public until then.
-#      a check fails: one mail that says which and why. Nothing public.
+#
+# A REFUSED CANDIDATE REPAIRS ITSELF (2026-12-31; 2026-12-24: Vencord aaf5302
+# had reworded the badge code a live rewrite targets, the build stopped at
+# "found 0", and the run went straight to a person). Before a model is asked,
+# the rewrites come from main when main is pinned to the same Vencord commit,
+# else fit-rewrites skips the live fixes the new Vencord proves it has. When a
+# check still refuses the candidate, the run keeps the exact refusal (artifact
+# refusal-<run>) and starts this workflow again with attempt + 1:
+#   job repair     Claude Code repairs the build's rewrites of Vencord, and only
+#                  those files (scripts/compatRepair.mjs REPAIR_FILES), from the
+#                  refusal, the old and new Vencord source and Discord's code
+#   job candidate  from a fresh checkout of main: applies the repair to the live
+#                  release and runs EVERY check above again, plus the shipped
+#                  Vencord's behaviour, plus (not in a dry run) the first start
+#                  after a real Discord update on macOS and Windows
+#                  (scripts/firstStartRun.mjs): the rewrites hold the desktop
+#                  loader too, which the add-on's boot does not run
+# REPAIR_TRIES (3) repairs refused: ONE mail with the cause. A run that broke
+# for a reason of its own (GitHub, npm, Discord or the relay down, a refused
+# Claude login, the live release not building either) is a PIPELINE DEFECT:
+# a row on the owner page, no mail, no try, and vencord-watch.yml or the patch
+# check starts it again (reason boot-fail: nothing would, so it mails). Patches Discord broke for the live release too are the
+# Patch fix track's.
 # The relay starts patch-fix-publish.yml (by itself, or at the owner's press),
 # which checks everything again before anything is public.
 #
 # Never from main's code: the base is the live tag; main only lends its scripts
 # (copied before anything of the base runs). At most MAX_RUNS runs a UTC day.
-# Actions budget: about 10 min a run.
+# A repair try (title " try N") does not count.
 #
-# Secrets: WATCH_REPORT_SECRET, to the relay step only. Actions pinned to SHAs.
+# Secrets: each to the steps that need it only (WATCH_REPORT_SECRET to the relay
+# step, CLAUDE_CODE_OAUTH_TOKEN to the Claude step). Actions pinned to SHAs.
 
 name: Compat candidate
 
-run-name: "Compat candidate (${{ inputs.reason }}) ${{ inputs.vencord_commit && format('main {0}', inputs.vencord_commit) || inputs.vencord_tag }}${{ inputs.dry_run && ' dry run' || '' }}"
+run-name: "Compat candidate (${{ inputs.reason }}) ${{ inputs.vencord_commit && format('main {0}', inputs.vencord_commit) || inputs.vencord_tag }}${{ inputs.dry_run && ' dry run' || '' }}${{ inputs.feedback_run != '' && format(' try {0}', inputs.attempt) || '' }}"
 
 on:
   workflow_dispatch:
@@ -80,6 +103,14 @@ on:
         description: "Build and check only: no branch, no draft, no mail (also when the pin is already the newest)."
         type: boolean
         default: false
+      attempt:
+        description: "The try (set by a refused run)."
+        type: string
+        default: "1"
+      feedback_run:
+        description: "The refused run whose refusal this try repairs (set by that run)."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -97,23 +128,160 @@ env:
   RELAY_FIX_URL: https://relay.subline.page/v1/watch/fix
 
 jobs:
-  candidate:
-    name: Build the live release on the newest Vencord
+  repair:
+    name: Repair the rewrites (a refused try only)
+    if: inputs.feedback_run != ''
     runs-on: ubuntu-24.04
     # Always green: GitHub mails the owner every red run (owner decision
     # 2026-12-05). A failed step still shows red in the run and its summary.
     continue-on-error: true
     timeout-minutes: 90
     permissions:
-      # Code, branches and drafts are written to DEV_REPO with DEV_PUSH_TOKEN.
       contents: read
       actions: read
+    outputs:
+      go: ${{ steps.result.outputs.go }}
+      kind: ${{ steps.result.outputs.kind }}
+      why: ${{ steps.result.outputs.why }}
+      base: ${{ steps.refusal.outputs.base }}
+      commit: ${{ steps.refusal.outputs.commit }}
+    env:
+      ATTEMPT: ${{ inputs.attempt }}
+      FEEDBACK_RUN: ${{ inputs.feedback_run }}
+    steps:
+      - name: Check out main (the trusted scripts)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: surfer05/subline-dev
+          token: ${{ secrets.DEV_PUSH_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep only the client code in the work tree (never relay/ or docs/)
+        run: git sparse-checkout set --no-cone /installer/ /src/ /scripts/ /.github/scripts/ /package.json /tsconfig.json /relay/src/features.ts /docs/release-notes/
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: The last run's refusal
+        id: refusal
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          F="$RUNNER_TEMP/feedback"
+          printf '%s' "$FEEDBACK_RUN" | grep -Eq '^[0-9]+$' || { echo "why=feedback_run is not a run id." >> "$GITHUB_OUTPUT"; exit 1; }
+          gh run download "$FEEDBACK_RUN" -n "refusal-$FEEDBACK_RUN" -D "$F" || { echo "why=The refusal of run $FEEDBACK_RUN could not be read." >> "$GITHUB_OUTPUT"; exit 1; }
+          node -e 'const c=require(process.argv[1]);for(const k of ["base","commit","fromCommit"])if(!/^[0-9a-f]{40}$/.test(c[k]))process.exit(1);console.log("base="+c.base);console.log("commit="+c.commit);console.log("from_commit="+c.fromCommit);console.log("to="+c.to)' "$F/context.json" >> "$GITHUB_OUTPUT" \
+            || { echo "why=The refusal of run $FEEDBACK_RUN names no candidate." >> "$GITHUB_OUTPUT"; exit 1; }
+
+      - name: The refused candidate, both Vencords, and the brief
+        id: brief
+        if: steps.refusal.outcome == 'success'
+        continue-on-error: true
+        env:
+          BASE: ${{ steps.refusal.outputs.base }}
+          COMMIT: ${{ steps.refusal.outputs.commit }}
+          FROM_COMMIT: ${{ steps.refusal.outputs.from_commit }}
+          TO: ${{ steps.refusal.outputs.to }}
+        run: |
+          fail() { echo "why=$1" >> "$GITHUB_OUTPUT"; exit 1; }
+          T="$RUNNER_TEMP/trusted"; F="$RUNNER_TEMP/feedback"
+          mkdir -p "$T/installer/scripts"
+          cp -R scripts "$T/scripts"
+          cp installer/package.json "$T/installer/package.json"
+          cp installer/scripts/vencordRewrites.mjs "$T/installer/scripts/vencordRewrites.mjs"
+          (cd "$T" && npm install --no-save --no-package-lock --ignore-scripts typescript@5.9.3 >/dev/null) || fail "npm could not install the check tools."
+          echo "TRUSTED=$T" >> "$GITHUB_ENV"
+          git checkout --quiet --detach "$BASE" || fail "The live release ${BASE:0:7} is not in the dev repo."
+          node "$T/scripts/compat.mjs" pin --file installer/vencord.pin.json --version "$TO" --commit "$COMMIT"
+          if [ -s "$F/repair.patch" ]; then node "$T/scripts/compatRepair.mjs" apply --repo . --patch "$F/repair.patch" || fail "The refused repair does not apply to the live release."; fi
+          # Vencord's untouched source, old and new, for Claude to read. Nothing of it is run here or taken from here.
+          repo=$(node -p 'require("./installer/vencord.pin.json").repository')
+          mkdir -p compat-src; git init --quiet compat-src/new
+          git -C compat-src/new fetch --quiet --depth 1 "$repo" "$COMMIT" "$FROM_COMMIT" || fail "Vencord's source could not be fetched."
+          git -C compat-src/new checkout --quiet --detach "$COMMIT"
+          git -C compat-src/new worktree add --quiet --detach ../old "$FROM_COMMIT"
+          git -C compat-src/new diff "$FROM_COMMIT" "$COMMIT" -- src browser packages scripts package.json > compat-src/changes.diff
+          node "$T/scripts/compatRepair.mjs" patch --repo . --base "$BASE" --out "$RUNNER_TEMP/before.patch"
+          node "$T/scripts/compatRepair.mjs" brief --context "$F/context.json" --refusal "$F/refusal.md" --rewrites installer/scripts/vencordRewrites.mjs --main-rewrites "$T/installer/scripts/vencordRewrites.mjs" \
+            --vencord compat-src/new --trusted "$T" --bundles "$RUNNER_TEMP/bundles" --attempt "$ATTEMPT" --out "$RUNNER_TEMP/brief.md"
+          # The brief quotes upstream's code and build logs: a random end mark, so no text in it can end the output.
+          end="BRIEF_$(openssl rand -hex 16)"
+          { echo "brief<<$end"; cat "$RUNNER_TEMP/brief.md"; echo "$end"; } >> "$GITHUB_OUTPUT"
+
+      - name: Repair the rewrites (Claude Code)
+        id: agent
+        if: steps.brief.outcome == 'success'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Started by a refused run (actor github-actions): the action refuses bots unless listed.
+          allowed_bots: github-actions
+          github_token: ${{ github.token }}
+          prompt: ${{ steps.brief.outputs.brief }}
+          claude_args: >-
+            --model sonnet
+            --max-turns 80
+            --allowedTools "Read,Grep,Glob,Edit,Bash(node installer/scripts/buildMod.mjs),Bash(node installer/scripts/buildWeb.mjs),Bash(node --max-old-space-size=4096 ${{ env.TRUSTED }}/scripts/checkPatches.mjs:*)"
+
+      - name: The repair, or why there is none
+        id: result
+        if: always()
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+          AGENT: ${{ steps.agent.outcome }}
+          PIPE_WHY: ${{ steps.refusal.outputs.why || steps.brief.outputs.why }}
+          BRIEF: ${{ steps.brief.outcome }}
+          BASE: ${{ steps.refusal.outputs.base }}
+        run: |
+          out() { { echo "kind=$1"; echo "why=$2"; } >> "$GITHUB_OUTPUT"; echo "No repair ($1): $2" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          [ "$BRIEF" = success ] || out pipeline "${PIPE_WHY:-The repair could not be prepared (see the run log).}"
+          why=""
+          if [ "$AGENT" != success ]; then
+            why=$(node "$TRUSTED/scripts/patchFix.mjs" claude-why --file "$EXECUTION_FILE")
+            if node "$TRUSTED/scripts/patchFix.mjs" claude-refused --file "$EXECUTION_FILE"; then out pipeline "Claude's login was refused: $why"; fi
+          fi
+          node "$TRUSTED/scripts/compatRepair.mjs" patch --repo . --base "$BASE" --out "$RUNNER_TEMP/repair.patch"
+          # A Claude that stopped early (its turns ran out) may have left a whole repair: the checks judge it.
+          if [ ! -s "$RUNNER_TEMP/repair.patch" ] || cmp -s "$RUNNER_TEMP/before.patch" "$RUNNER_TEMP/repair.patch"; then out fix "Claude changed no rewrite. ${why:-It may say why in the run log.}"; fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+          { echo "The repair (try $ATTEMPT):"; echo '```diff'; head -c 20000 "$RUNNER_TEMP/repair.patch"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Hand the repair to the checks
+        if: steps.result.outputs.go == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: repair-${{ github.run_id }}
+          path: ${{ runner.temp }}/repair.patch
+          retention-days: 7
+
+  candidate:
+    name: Build the live release on the newest Vencord
+    needs: repair
+    # The repair job is skipped on a first try; one that failed is judged below.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    # Always green: GitHub mails the owner every red run (owner decision
+    # 2026-12-05). A failed step still shows red in the run and its summary.
+    continue-on-error: true
+    # Builds, tests and boots: about 25 min. The first start after a real Discord update (a repair only): 15 to 90.
+    timeout-minutes: 240
+    permissions:
+      # Code, branches and drafts are written to DEV_REPO with DEV_PUSH_TOKEN.
+      # actions: write starts the next try and the first-start run.
+      contents: read
+      actions: write
     env:
       REASON: ${{ inputs.reason }}
       WANT_TAG: ${{ inputs.vencord_tag }}
       WANT_COMMIT: ${{ inputs.vencord_commit }}
       # A drill is always a dry run: nothing is made, whatever dry_run says.
       DRY_RUN: ${{ inputs.dry_run || inputs.reason == 'drill' }}
+      ATTEMPT: ${{ inputs.attempt }}
+      FEEDBACK_RUN: ${{ inputs.feedback_run }}
     steps:
       - name: Check out main (the trusted scripts)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -150,10 +318,15 @@ jobs:
           # One gate line: name, ok (true/false), detail.
           cat > "$RUNNER_TEMP/gate.sh" <<'EOF'
           gate() { node -e 'const fs=require("fs");const [f,name,ok,detail]=process.argv.slice(1);const g=JSON.parse(fs.readFileSync(f,"utf8"));g.push({name,ok:ok==="true",detail:String(detail||"").slice(0,480)});fs.writeFileSync(f,JSON.stringify(g))' "$RUNNER_TEMP/gates.json" "$1" "$2" "${3:-}"; }
+          # A refusal the next try can repair: the candidate is wrong (kind fix). Without it a stop is a pipeline defect.
+          fix() { { echo "kind=fix"; echo "why=$1"; } >> "$GITHUB_OUTPUT"; exit 1; }
+          stop() { echo "why=$1" >> "$GITHUB_OUTPUT"; exit 1; }
+          # Is it the candidate, or this machine (npm, GitHub)? The live release's own build tells.
+          live_builds() { [ -d "$RUNNER_TEMP/base" ] || git worktree add --quiet --detach "$RUNNER_TEMP/base" "$BASE"; (cd "$RUNNER_TEMP/base" && node "installer/scripts/$1" > "$RUNNER_TEMP/build-base.log" 2>&1) || { tail -n 40 "$RUNNER_TEMP/build-base.log"; return 1; }; }
           EOF
 
       # Every check below may fail without failing the run (continue-on-error):
-      # a failed check is a result, mailed by "Tell the relay". The steps after
+      # a failed check is a result, judged by "What happened". The steps after
       # a failed one are skipped by their !contains(steps.*.outcome, 'failure').
       - name: At most MAX_RUNS runs a UTC day
         id: cap
@@ -163,10 +336,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           today=$(date -u +%F)
-          # A dry run (by hand, makes nothing) neither counts nor is capped.
-          [ "$DRY_RUN" != true ] || { echo "Dry run: not capped."; exit 0; }
-          n=$(gh api "repos/$GH_REPO/actions/workflows/compat-candidate.yml/runs?created=>=$today&per_page=100" --jq '[.workflow_runs[] | select(.display_title | contains("dry run") | not)] | length')
-          echo "Runs today, dry runs left out (this one included): $n"
+          # A dry run (by hand, makes nothing) neither counts nor is capped; a repair try belongs to the run that started it.
+          [ "$DRY_RUN" != true ] && [ -z "$FEEDBACK_RUN" ] || { echo "Dry run or repair try: not capped."; exit 0; }
+          n=$(gh api "repos/$GH_REPO/actions/workflows/compat-candidate.yml/runs?created=>=$today&per_page=100" --jq '[.workflow_runs[] | select(.display_title | (contains("dry run") or contains(" try ")) | not)] | length')
+          echo "Runs today, dry runs and repair tries left out (this one included): $n"
           if [ "$n" -gt "$MAX_RUNS" ]; then echo "why=The machine already built $MAX_RUNS candidates today (UTC)." >> "$GITHUB_OUTPUT"; exit 1; fi
 
       - name: The live release (the base)
@@ -249,7 +422,31 @@ jobs:
             fi
           done
 
-      - name: Make the candidate commits (the pin, then the version)
+      - name: The repair of this try
+        id: repair
+        if: env.FEEDBACK_RUN != '' && steps.vencord.outputs.nothing == '' && !contains(steps.*.outcome, 'failure')
+        continue-on-error: true
+        env:
+          GO: ${{ needs.repair.outputs.go }}
+          KIND: ${{ needs.repair.outputs.kind }}
+          WHY: ${{ needs.repair.outputs.why }}
+          FOR_BASE: ${{ needs.repair.outputs.base }}
+          FOR_COMMIT: ${{ needs.repair.outputs.commit }}
+          BASE: ${{ steps.base.outputs.sha }}
+          COMMIT: ${{ steps.vencord.outputs.commit }}
+        run: |
+          if [ "$GO" != true ]; then { echo "kind=${KIND:-pipeline}"; echo "why=${WHY:-The repair job stopped without a reason (see the run log).}"; } >> "$GITHUB_OUTPUT"; exit 1; fi
+          [ "$FOR_BASE" = "$BASE" ] && [ "$FOR_COMMIT" = "$COMMIT" ] || { echo "why=The repair is for another live release or another Vencord (one went live meanwhile)." >> "$GITHUB_OUTPUT"; exit 1; }
+      - name: Get the repair
+        id: repair_file
+        if: env.FEEDBACK_RUN != '' && steps.repair.outcome == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: repair-${{ github.run_id }}
+          path: ${{ runner.temp }}/repair
+
+      - name: Make the candidate commits (the pin and the rewrites, then the version)
         id: commits
         if: steps.vencord.outputs.nothing == '' && !contains(steps.*.outcome, 'failure')
         continue-on-error: true
@@ -267,17 +464,27 @@ jobs:
           cd "$N"
           G=(-c user.name="Subline compat" -c user.email="compat@users.noreply.github.com")
           node "$TRUSTED/scripts/compat.mjs" pin --file installer/vencord.pin.json --version "$TO" --commit "$COMMIT"
-          # The live release's own Vencord fixes the new Vencord already has (row 31, 2026-12-18: v1.15.22 has the
-          # chatButtons fix, so the live rewrite found 0 anchors and the build stopped). Each skip is proven on the new
-          # Vencord's untouched file (scripts/compat.mjs fit-rewrites); every other fix applies as before.
-          VS="$RUNNER_TEMP/vencord-src"; rm -rf "$VS"; git init --quiet "$VS"
-          git -C "$VS" fetch --quiet --depth 1 "$(node -p 'require("./installer/vencord.pin.json").repository')" "$COMMIT"
-          git -C "$VS" checkout --quiet --detach FETCH_HEAD
-          node "$TRUSTED/scripts/compat.mjs" fit-rewrites --rewrites installer/scripts/vencordRewrites.mjs --main-rewrites "$TRUSTED/installer/scripts/vencordRewrites.mjs" \
-            --vencord "$VS" --write > "$RUNNER_TEMP/fit-rewrites.txt"
-          cat "$RUNNER_TEMP/fit-rewrites.txt"
+          . "$RUNNER_TEMP/gate.sh"
+          repaired=""; how="the pin, and the live fixes it already has skipped"
+          if [ -n "$FEEDBACK_RUN" ]; then
+            # Claude's repair (job repair), judged by every check below. Only the build's rewrites are taken from it.
+            node "$TRUSTED/scripts/compatRepair.mjs" apply --repo . --patch "$RUNNER_TEMP/repair/repair.patch" || stop "The repair does not apply to the live release."
+            repaired="by Claude, repair $((ATTEMPT - 1))"; how="the pin, and the rewrites repaired $repaired"
+          elif node "$TRUSTED/scripts/compatRepair.mjs" adopt --repo . --main origin/main --commit "$COMMIT"; then
+            repaired="as main has them"; how="the pin, and the rewrites $repaired"
+          else
+            # The live release's own Vencord fixes the new Vencord already has (row 31, 2026-12-18: v1.15.22 has the
+            # chatButtons fix, so the live rewrite found 0 anchors and the build stopped). Each skip is proven on the new
+            # Vencord's untouched file (scripts/compat.mjs fit-rewrites); every other fix applies as before.
+            VS="$RUNNER_TEMP/vencord-src"; rm -rf "$VS"; git init --quiet "$VS"
+            git -C "$VS" fetch --quiet --depth 1 "$(node -p 'require("./installer/vencord.pin.json").repository')" "$COMMIT" || stop "Vencord's source could not be fetched."
+            git -C "$VS" checkout --quiet --detach FETCH_HEAD
+            node "$TRUSTED/scripts/compat.mjs" fit-rewrites --rewrites installer/scripts/vencordRewrites.mjs --main-rewrites "$TRUSTED/installer/scripts/vencordRewrites.mjs" \
+              --vencord "$VS" --write > "$RUNNER_TEMP/fit-rewrites.txt" || stop "compat.mjs fit-rewrites failed."
+            cat "$RUNNER_TEMP/fit-rewrites.txt"
+          fi
           git add installer/vencord.pin.json installer/scripts/vencordRewrites.mjs
-          git "${G[@]}" commit --quiet --allow-empty -m "Compat: Vencord $FROM -> $LABEL (the pin, and the live fixes it already has skipped)"
+          git "${G[@]}" commit --quiet --allow-empty -m "Compat: Vencord $FROM -> $LABEL ($how)"
           fix=$(git rev-parse HEAD)
           main_version=$(git -C "$GITHUB_WORKSPACE" show origin/main:package.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).version))')
           taken="$(git tag -l 'v*' | tr '\n' ' ') $(gh release list -R "$DEV_REPO" --limit 50 --json tagName --jq '.[].tagName' | tr '\n' ' ')"
@@ -287,7 +494,7 @@ jobs:
           node "$TRUSTED/scripts/compat.mjs" notes --version "$V" --from "$FROM" --to "$LABEL" > "docs/release-notes/v$V.md"
           git add package.json installer/package.json installer/scripts/webManifest.mjs src/userplugins/vcTranslate/buildStamp.ts "docs/release-notes/v$V.md"
           git "${G[@]}" commit --quiet -m "Subline $V: Subline $BASE_VERSION on Vencord $LABEL (release commit)"
-          { echo "version=$V"; echo "fix=$fix"; echo "release=$(git rev-parse HEAD)"; echo "branch=compat/live-$V"; } >> "$GITHUB_OUTPUT"
+          { echo "repaired=$repaired"; echo "version=$V"; echo "fix=$fix"; echo "release=$(git rev-parse HEAD)"; echo "branch=compat/live-$V"; } >> "$GITHUB_OUTPUT"
           echo "Subline $V = Subline $BASE_VERSION + Vencord $LABEL"
 
       - name: Build the mod and check every patch on the three channels
@@ -300,15 +507,17 @@ jobs:
           . "$RUNNER_TEMP/gate.sh"
           N="$RUNNER_TEMP/new"
           if ! (cd "$N" && node installer/scripts/buildMod.mjs > "$RUNNER_TEMP/build-mod.log" 2>&1); then
-            tail -n 40 "$RUNNER_TEMP/build-mod.log"
-            gate "The mod builds on the new Vencord" false "$(grep -m1 -iE 'error|fail' "$RUNNER_TEMP/build-mod.log" | head -c 400)"
-            echo "why=The mod did not build on the new Vencord: $(grep -m1 -iE 'error|fail' "$RUNNER_TEMP/build-mod.log" | head -c 300)" >> "$GITHUB_OUTPUT"; exit 1
+            tail -n 40 "$RUNNER_TEMP/build-mod.log"; cp "$RUNNER_TEMP/build-mod.log" "$RUNNER_TEMP/refused.log"
+            why=$(grep -m1 -iE 'error|fail' "$RUNNER_TEMP/build-mod.log" | head -c 400)
+            gate "The mod builds on the new Vencord" false "$why"
+            live_builds buildMod.mjs || stop "Neither the candidate nor the live release builds on this machine: $why"
+            fix "The mod did not build on the new Vencord: $why"
           fi
           gate "The mod builds on the new Vencord" true
-          bad=""
+          bad=""; unsure=""
           for ch in stable ptb canary; do
             set +e
-            node --max-old-space-size=4096 "$TRUSTED/scripts/checkPatches.mjs" --vencord "$N/installer/build/vencord" --channel "$ch" --json > "$RUNNER_TEMP/reports/patches-$ch.json"
+            node --max-old-space-size=4096 "$TRUSTED/scripts/checkPatches.mjs" --vencord "$N/installer/build/vencord" --channel "$ch" --bundle-dir "$RUNNER_TEMP/b/$ch" --json > "$RUNNER_TEMP/reports/patches-$ch.json"
             code=$?
             set -e
             build=$(node -p 'require(process.argv[1]).build ?? ""' "$RUNNER_TEMP/reports/patches-$ch.json" 2>/dev/null || true)
@@ -316,20 +525,24 @@ jobs:
             if [ "$code" = 0 ]; then gate "$name $build patch check" true
             else
               n=$(node -p '(require(process.argv[1]).rows||[]).filter(r=>r.active&&!r.ok).length' "$RUNNER_TEMP/reports/patches-$ch.json" 2>/dev/null || echo "?")
-              gate "$name $build patch check" false "$n patch(es) fail, or the check could not run (exit $code)"; bad="$bad $name"
+              gate "$name $build patch check" false "$n patch(es) fail, or the check could not run (exit $code)"; bad="$bad $name"; [ "$code" = 1 ] || unsure="$unsure $name"
             fi
           done
-          [ -z "$bad" ] || { echo "why=Patches fail on the new Vencord on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
+          live_builds buildMod.mjs || { gate "Behaviour gate (Subline unchanged, code parses)" false "the live release itself did not build here (a pipeline defect)"; stop "The live release did not build for the behaviour gate."; }
+          B="$RUNNER_TEMP/base"
+          if [ -n "$bad" ]; then
+            [ -z "$unsure" ] || stop "The patch check could not run on:$unsure."
+            # The same check on the live release: a patch Discord broke there too is the Patch fix track's work.
+            mkdir -p "$RUNNER_TEMP/reports/live"
+            for ch in stable ptb canary; do
+              node --max-old-space-size=4096 "$TRUSTED/scripts/checkPatches.mjs" --vencord "$B/installer/build/vencord" --channel "$ch" --bundle-dir "$RUNNER_TEMP/b/$ch" --json > "$RUNNER_TEMP/reports/live/patches-$ch.json" || [ $? = 1 ] || stop "The patch check could not run on the live release."
+            done
+            say=$(node "$TRUSTED/scripts/compatRepair.mjs" patch-verdict --base-dir "$RUNNER_TEMP/reports/live" --head-dir "$RUNNER_TEMP/reports" --out "$RUNNER_TEMP/reports/patches.json") || stop "Patches$bad: $say"
+            fix "Patches$bad: $say"
+          fi
           # The behavioural gate, as for a patch fix (scripts/patchFixGate.mjs compat): the live release built as it is,
           # against the candidate, on Discord's bundles of now: Subline's patches unchanged and hitting the same code,
           # every patched module parsing, every patch passing on Stable, PTB and Canary.
-          B="$RUNNER_TEMP/base-build"
-          git worktree add --quiet --detach "$B" "$BASE"
-          if ! (cd "$B" && node installer/scripts/buildMod.mjs > "$RUNNER_TEMP/build-base.log" 2>&1); then
-            tail -n 40 "$RUNNER_TEMP/build-base.log"
-            gate "Behaviour gate (Subline unchanged, code parses)" false "the live release itself did not build here (a pipeline defect)"
-            echo "why=The live release did not build for the behaviour gate." >> "$GITHUB_OUTPUT"; exit 1
-          fi
           set +e
           node --max-old-space-size=6144 "$TRUSTED/scripts/patchFixGate.mjs" compat --base-vencord "$B/installer/build/vencord" --head-vencord "$N/installer/build/vencord" \
             --bundle "stable=$RUNNER_TEMP/b/stable" --bundle "ptb=$RUNNER_TEMP/b/ptb" --bundle "canary=$RUNNER_TEMP/b/canary" --out "$RUNNER_TEMP/reports/compat-gate.json"
@@ -338,7 +551,8 @@ jobs:
           if [ "$code" != 0 ]; then
             why=$(node -p 'const r=require(process.argv[1]);(r.refusal?r.refusal.gate+": "+r.refusal.detail:r.problems.join("; ")).slice(0,400)' "$RUNNER_TEMP/reports/compat-gate.json" 2>/dev/null || echo "the gate could not run (exit $code)")
             gate "Behaviour gate (Subline unchanged, code parses)" false "$why"
-            echo "why=The behaviour gate refused the candidate: $why" >> "$GITHUB_OUTPUT"; exit 1
+            [ "$code" = 1 ] || stop "The behaviour gate could not run: $why"
+            fix "The behaviour gate refused the candidate: $why"
           fi
           gate "Behaviour gate (Subline unchanged, code parses)" true
           (cd "$N" && node installer/scripts/modRelease.mjs --out "$RUNNER_TEMP/draft")
@@ -349,6 +563,7 @@ jobs:
         continue-on-error: true
         env:
           V: ${{ steps.commits.outputs.version }}
+          BASE: ${{ steps.base.outputs.sha }}
           # The real relay round trip (bootCheck.mjs THE REAL RELAY): the CI install linked to the CI Discord account.
           SUBLINE_CI_INSTALL: ${{ secrets.SUBLINE_CI_INSTALL }}
           SUBLINE_CI_CODE: ${{ secrets.SUBLINE_CI_CODE }}
@@ -358,8 +573,11 @@ jobs:
           . "$RUNNER_TEMP/gate.sh"
           N="$RUNNER_TEMP/new"
           if ! (cd "$N/installer" && node scripts/buildWeb.mjs > "$RUNNER_TEMP/build-web.log" 2>&1); then
-            tail -n 40 "$RUNNER_TEMP/build-web.log"
-            gate "The add-on builds" false; echo "why=The browser add-on did not build on the new Vencord." >> "$GITHUB_OUTPUT"; exit 1
+            tail -n 40 "$RUNNER_TEMP/build-web.log"; cp "$RUNNER_TEMP/build-web.log" "$RUNNER_TEMP/refused.log"
+            why=$(grep -m1 -iE 'error|fail' "$RUNNER_TEMP/build-web.log" | head -c 300)
+            gate "The add-on builds" false "$why"
+            live_builds buildWeb.mjs || stop "Neither the candidate's nor the live release's add-on builds on this machine: $why"
+            fix "The browser add-on did not build on the new Vencord: $why"
           fi
           cp "$N/installer/build/web/subline-chromium-$V.zip" "$RUNNER_TEMP/draft/"
           # Boot what ships: the zip itself, unpacked.
@@ -380,10 +598,11 @@ jobs:
             # A FAIL is the candidate's; inconclusive twice (Discord down, the real relay down) is a pipeline defect of ours.
             [ "$code" = 1 ] && failed="$failed $name"
           done
-          if [ -n "$bad" ] && [ -z "$failed" ]; then echo "defect=true" >> "$GITHUB_OUTPUT"; fi
-          [ -z "$bad" ] || { echo "why=Discord did not start or translate (or could not be checked) with the candidate add-on on:$bad." >> "$GITHUB_OUTPUT"; exit 1; }
+          node "$TRUSTED/scripts/patchFix.mjs" boot --dir "$RUNNER_TEMP/reports" --out "$RUNNER_TEMP/reports/boot.json" > /dev/null || true
+          [ -z "$failed" ] || fix "Discord did not start or translate with the candidate add-on on:$failed. $(node -p 'require(process.argv[1]).why.slice(0,250)' "$RUNNER_TEMP/reports/boot.json" 2>/dev/null || true)"
+          [ -z "$bad" ] || stop "Discord with the candidate add-on could not be checked on:$bad."
 
-      - name: The plugin tests and the patch tests
+      - name: What the shipped Vencord does, and the unit tests (against the live release)
         id: tests
         if: steps.commits.outputs.version != '' && !contains(steps.*.outcome, 'failure')
         continue-on-error: true
@@ -391,39 +610,31 @@ jobs:
           BASE: ${{ steps.base.outputs.sha }}
         run: |
           . "$RUNNER_TEMP/gate.sh"
-          N="$RUNNER_TEMP/new"; O="$RUNNER_TEMP/base"
-          # The same tests on the live release itself: some plugin tests assume
-          # macOS or Windows and fail on this Linux runner for the live release
-          # too. Only a failure NEW on the candidate stops it. Some channelSync tests
-          # are timing-sensitive under load (docs/BACKLOG.md): each test gets two
-          # retries, so a flake is not read as a new failure.
-          git worktree add --quiet --detach "$O" "$BASE"
-          for d in "$N" "$O"; do
-            cp -R node_modules "$d/node_modules"
-            (cd "$d/src/userplugins/vcTranslate" && ../../../node_modules/.bin/vitest run --retry=2 --reporter=default --reporter=json --outputFile.json="$d/plugin-tests.json" > "$d/plugin-tests.log" 2>&1) || true
-            (cd "$d/installer" && ../node_modules/.bin/vitest run tests/checkPatches.test.ts tests/upstreamPatchFixes.test.ts --retry=2 --reporter=default --reporter=json --outputFile.json="$d/patch-tests.json" > "$d/patch-tests.log" 2>&1) || true
+          N="$RUNNER_TEMP/new"; O="$RUNNER_TEMP/base"; R="$RUNNER_TEMP/reports"
+          # main's behaviour tests run the candidate's own built Vencord, and the live release's: one section in Discord's
+          # settings, no themes, only today's plugins, notices that close (installer/tests/shippedVencord.ts).
+          for t in live:"$O" new:"$N"; do
+            (cd installer && SUBLINE_VENCORD_TREE="${t#*:}/installer/build/vencord" ../node_modules/.bin/vitest run tests/shippedVencord.test.ts tests/noticesFix.test.ts --reporter=default --reporter=json --outputFile.json="$R/shipped-${t%%:*}.json") || true
           done
-          tail -n 15 "$N/plugin-tests.log" "$N/patch-tests.log"
-          ok=1
-          for t in plugin-tests patch-tests; do
-            if ! out=$(node "$TRUSTED/scripts/compat.mjs" test-diff --base "$O/$t.json" --head "$N/$t.json"); then
-              # One more look, one test file at a time: timing tests flake when
-              # all files share the runner (drill 48811790497). A real failure
-              # fails again here and still stops the candidate.
-              echo "Running the candidate's $t again, one file at a time, to tell a timing flake from a real failure."
-              if [ "$t" = plugin-tests ]; then
-                (cd "$N/src/userplugins/vcTranslate" && ../../../node_modules/.bin/vitest run --retry=2 --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$N/$t-again.json" > "$N/$t-again.log" 2>&1) || true
-              else
-                (cd "$N/installer" && ../node_modules/.bin/vitest run tests/checkPatches.test.ts tests/upstreamPatchFixes.test.ts --retry=2 --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$N/$t-again.json" > "$N/$t-again.log" 2>&1) || true
-              fi
-              out=$(node "$TRUSTED/scripts/compat.mjs" test-diff --base "$O/$t.json" --head "$N/$t-again.json") || ok=0
-            fi
-            echo "$out"
-            shared=$(printf '%s\n' "$out" | grep -c '^fails on the live release too' || true)
-            added=$(printf '%s\n' "$out" | grep '^NEW failure' | head -n 3 | tr '\n' ';' || true)
-            if [ -z "$added" ]; then gate "$t: no new failure" true "$shared also fail on the live release (Linux runner)"; else gate "$t: no new failure" false "$added"; fi
-          done
-          [ "$ok" = 1 ] || { echo "why=Tests fail on the candidate that pass on the live release." >> "$GITHUB_OUTPUT"; exit 1; }
+          [ -s "$R/shipped-live.json" ] && [ -s "$R/shipped-new.json" ] || stop "The shipped-Vencord tests could not run."
+          if out=$(node "$TRUSTED/scripts/compat.mjs" test-diff --base "$R/shipped-live.json" --head "$R/shipped-new.json"); then gate "The shipped Vencord does what it did" true; echo "$out"
+          else
+            echo "$out"; added=$(printf '%s\n' "$out" | grep '^NEW failure' | head -n 3 | tr '\n' ';')
+            gate "The shipped Vencord does what it did" false "$added"; fix "The shipped Vencord does something wrong for a Subline user: $added"
+          fi
+          # The live release's own unit tests on both. Only a test that passed on the live release and fails on the
+          # candidate, 3 more runs of its file alone (timing flakes, drill 48811790497), stops it; an old test main has
+          # rewritten since, whose main version passes, does not (it can pin the wording a repair may change).
+          for d in "$N" "$O"; do cp -R node_modules "$d/node_modules"; done
+          set +e
+          node "$TRUSTED/scripts/testGate.mjs" --old "$O" --new "$N" --vitest "$GITHUB_WORKSPACE/node_modules/.bin/vitest" --main "$GITHUB_WORKSPACE" --base-ref "$BASE" --out "$R/tests.json"
+          code=$?
+          set -e
+          why=$(node -p 'const t=require(process.argv[1]);((t.blocking||[]).slice(0,3).join("; ")||t.why||"").slice(0,400)' "$R/tests.json" 2>/dev/null || echo "no result (exit $code)")
+          if [ "$code" = 0 ]; then gate "Unit tests: none that passed before fails" true; exit 0; fi
+          gate "Unit tests: none that passed before fails" false "$why"
+          [ "$code" = 1 ] || stop "The unit tests could not run: $why"
+          fix "Tests fail on the candidate that pass on the live release: $why"
 
       - name: Release gate (feed version = add-on version = build id)
         id: release_gate
@@ -441,14 +652,54 @@ jobs:
           fi
           echo "All checks pass: Subline $V (build $build)." | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Save the candidate's branch (the dev repo)
+        id: save
+        if: steps.commits.outputs.version != '' && env.DRY_RUN != 'true' && !contains(steps.*.outcome, 'failure')
+        continue-on-error: true
+        env:
+          PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
+          BRANCH: ${{ steps.commits.outputs.branch }}
+        run: |
+          # GitHub refuses github.token a NEW branch or tag whose workflow files differ
+          # from main (2026-11-10, run 42777859590): a branch on an older release
+          # always does. DEV_PUSH_TOKEN (Contents + Workflows write) may; without it
+          # the refusal is named, never "see the run log".
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
+          if ! git -C "$RUNNER_TEMP/new" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet --force "https://github.com/$DEV_REPO.git" "HEAD:refs/heads/$BRANCH" 2> "$RUNNER_TEMP/push.err"; then
+            cat "$RUNNER_TEMP/push.err"
+            if grep -q "without .workflows. permission" "$RUNNER_TEMP/push.err"; then echo "why=GitHub refused to save the branch: its workflow files differ from main, and the run's own token may not write workflow files. Set the secret DEV_PUSH_TOKEN of subline-page/subline-ci (Contents and Workflows: read and write, on surfer05/subline-dev)." >> "$GITHUB_OUTPUT"; else echo "why=GitHub refused the push: $(tail -n 1 "$RUNNER_TEMP/push.err" | cut -c1-200)" >> "$GITHUB_OUTPUT"; fi
+            exit 1
+          fi
+
+      - name: "A repair: the first start after a real Discord update (macOS, Windows)"
+        id: first_start
+        if: steps.commits.outputs.repaired != '' && steps.save.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FIRST_START_REPO: ${{ github.repository }}
+          RELEASE: ${{ steps.commits.outputs.release }}
+        run: |
+          . "$RUNNER_TEMP/gate.sh"
+          set +e
+          out=$(node scripts/firstStartRun.mjs --ref "$RELEASE" --out "$RUNNER_TEMP/reports/first-start.json")
+          code=$?
+          set -e
+          echo "$out"; why=$(printf '%s' "$out" | tail -n 1 | cut -c1-400)
+          if [ "$code" = 0 ]; then gate "First start after a real Discord update has Subline (macOS, Windows)" true; exit 0; fi
+          gate "First start after a real Discord update has Subline (macOS, Windows)" false "$why"
+          [ "$code" = 1 ] || stop "$why"
+          fix "$why"
+
       - name: The draft release (nothing public)
         id: draft
         if: steps.commits.outputs.version != '' && env.DRY_RUN != 'true' && !contains(steps.*.outcome, 'failure')
         continue-on-error: true
         env:
-          # The branch and the draft release: the dev repo.
+          # The draft release: the dev repo.
           GH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
-          PUSH_TOKEN: ${{ secrets.DEV_PUSH_TOKEN }}
           GH_REPO: ${{ env.DEV_REPO }}
           V: ${{ steps.commits.outputs.version }}
           BASE: ${{ steps.base.outputs.sha }}
@@ -466,47 +717,111 @@ jobs:
           id="live-$V-$GITHUB_RUN_ID"
           node -e 'const fs=require("fs");const [d,...a]=process.argv.slice(1);const k=["id","version","base","baseVersion","fixCommit","releaseCommit","branch","vencordFrom","vencordTo","vencordCommit"];fs.writeFileSync(d+"/candidate.json",JSON.stringify({track:"compat",...Object.fromEntries(k.map((x,i)=>[x,a[i]]))},null,2))' \
             "$D" "$id" "$V" "$BASE" "$BASE_VERSION" "$FIX" "$RELEASE" "$BRANCH" "$FROM" "$TO" "$VCOMMIT"
-          # GitHub refuses github.token a NEW branch or tag whose workflow files differ
-          # from main (2026-11-10, run 42777859590): a branch on an older release
-          # always does. DEV_PUSH_TOKEN (Contents + Workflows write) may; without it
-          # the refusal is named, never "see the run log".
-          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
-          echo "::add-mask::$auth"  # the token in base64: hidden in this public log too
-          if ! git -C "$RUNNER_TEMP/new" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet --force "https://github.com/$DEV_REPO.git" "HEAD:refs/heads/$BRANCH" 2> "$RUNNER_TEMP/push.err"; then
-            cat "$RUNNER_TEMP/push.err"
-            if grep -q "without .workflows. permission" "$RUNNER_TEMP/push.err"; then echo "why=GitHub refused to save the branch: its workflow files differ from main, and the run's own token may not write workflow files. Set the secret DEV_PUSH_TOKEN of subline-page/subline-ci (Contents and Workflows: read and write, on surfer05/subline-dev)." >> "$GITHUB_OUTPUT"; else echo "why=GitHub refused the push: $(tail -n 1 "$RUNNER_TEMP/push.err" | cut -c1-200)" >> "$GITHUB_OUTPUT"; fi
-            exit 1
-          fi
           gh release create "fix-$id" --draft --target "$RELEASE" --title "Compat $V: $BASE_VERSION on Vencord $LABEL (draft, not public until patch-fix-publish.yml)" \
-            --notes "Made by compat-candidate.yml. Published only by patch-fix-publish.yml (the relay starts it)." "$D"/*
+            --notes "Made by compat-candidate.yml. Published only by patch-fix-publish.yml (the relay starts it)." "$D"/* || { echo "why=GitHub refused the draft release." >> "$GITHUB_OUTPUT"; exit 1; }
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
-      - name: The verdict (the job summary)
+      - name: What happened (passed, nothing to do, a repair to try, a person, or a pipeline defect)
+        id: decide
         if: always()
         env:
           OK: ${{ job.status == 'success' && !contains(steps.*.outcome, 'failure') }}
           NOTHING: ${{ steps.vencord.outputs.nothing }}
-          WHY: ${{ steps.cap.outputs.why || steps.base.outputs.why || steps.vencord.outputs.why || steps.patches.outputs.why || steps.boot.outputs.why || steps.tests.outputs.why || steps.release_gate.outputs.why || steps.draft.outputs.why || 'The candidate run stopped. See the run log.' }}
+          # Only a step that says so refuses the candidate; any other stop is a defect of this track.
+          KIND: ${{ steps.repair.outputs.kind || steps.patches.outputs.kind || steps.boot.outputs.kind || steps.tests.outputs.kind || steps.first_start.outputs.kind || 'pipeline' }}
+          WHY: ${{ steps.cap.outputs.why || steps.base.outputs.why || steps.vencord.outputs.why || steps.repair.outputs.why || steps.commits.outputs.why || steps.patches.outputs.why || steps.boot.outputs.why || steps.tests.outputs.why || steps.release_gate.outputs.why || steps.save.outputs.why || steps.first_start.outputs.why || steps.draft.outputs.why || '' }}
+        run: node scripts/compatRepair.mjs decide --ok "$OK" --nothing "$NOTHING" --kind "$KIND" --why "$WHY" --attempt "$ATTEMPT" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Not a try (Claude login refused, or a pipeline defect)
+        # Read by vencord-watch.yml through the jobs API: keep this name (scripts/patchFix.mjs NOT_A_TRY_STEP).
+        if: always() && steps.decide.outputs.outcome == 'pipeline'
+        run: echo "A pipeline defect, not a verdict on the candidate."
+
+      - name: Keep the refusal for the next try
+        id: keep
+        if: always() && steps.decide.outputs.outcome == 'retry'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WHY: ${{ steps.decide.outputs.why }}
+          BASE: ${{ steps.base.outputs.sha }}
+          BASE_VERSION: ${{ steps.base.outputs.version }}
+          FROM: ${{ steps.vencord.outputs.from }}
+          FROM_COMMIT: ${{ steps.vencord.outputs.from_commit }}
+          TO: ${{ steps.vencord.outputs.to }}
+          LABEL: ${{ steps.vencord.outputs.label }}
+          COMMIT: ${{ steps.vencord.outputs.commit }}
+          REPAIRED: ${{ steps.commits.outputs.repaired }}
+        run: |
+          R="$RUNNER_TEMP/reports"
+          node -e 'const e=process.env;require("fs").writeFileSync(process.argv[1],JSON.stringify({base:e.BASE,baseVersion:e.BASE_VERSION,from:e.FROM,fromCommit:e.FROM_COMMIT,to:e.TO,label:e.LABEL,commit:e.COMMIT}))' "$RUNNER_TEMP/context.json"
+          # The rewrites this run was refused with, so the next repair goes on from them. A fit-rewrites block is made again, never kept.
+          : > "$RUNNER_TEMP/refused.patch"
+          if [ -n "$REPAIRED" ]; then node scripts/compatRepair.mjs patch --repo "$RUNNER_TEMP/new" --base "$BASE" --out "$RUNNER_TEMP/refused.patch"
+          elif [ -n "$FEEDBACK_RUN" ]; then
+            # Claude changed nothing this time: the refusal it was given goes on, with this run's reason on top.
+            gh run download "$FEEDBACK_RUN" -n "refusal-$FEEDBACK_RUN" -D "$RUNNER_TEMP/feedback"
+            cp "$RUNNER_TEMP/feedback/repair.patch" "$RUNNER_TEMP/refused.patch"; cp "$RUNNER_TEMP/feedback/refusal.md" "$RUNNER_TEMP/refused.log"
+          fi
+          node scripts/compatRepair.mjs refusal --out "$RUNNER_TEMP/refusal" --why "$WHY" --context "$RUNNER_TEMP/context.json" --patch "$RUNNER_TEMP/refused.patch" --log "$RUNNER_TEMP/refused.log" --patches "$R/patches.json" \
+            --gate "$R/compat-gate.json" --tests "$R/tests.json" --shipped "$R/shipped-new.json" --boot "$R/boot.json" --first-start "$R/first-start.json"
+      - name: Upload the refusal
+        id: kept
+        if: always() && steps.keep.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: refusal-${{ github.run_id }}
+          path: ${{ runner.temp }}/refusal/
+          retention-days: 7
+      - name: Start the next try
+        id: next
+        if: always() && steps.decide.outputs.outcome == 'retry'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEPT: ${{ steps.kept.outcome }}
+          TAG: ${{ steps.vencord.outputs.tag }}
+        run: |
+          [ "$KEPT" = success ] || { echo "The refusal could not be kept."; exit 1; }
+          # The same Vencord as this run: the commit, or the tag it resolved.
+          want=(-f vencord_commit="$WANT_COMMIT"); [ -n "$WANT_COMMIT" ] || want=(-f vencord_tag="$TAG")
+          gh workflow run compat-candidate.yml -f reason="$REASON" "${want[@]}" -f dry_run="$DRY_RUN" -f attempt="$((ATTEMPT + 1))" -f feedback_run="$GITHUB_RUN_ID"
+          echo "Refused: try $((ATTEMPT + 1)) repairs it." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: The verdict (the job summary)
+        if: always()
+        env:
+          OUTCOME: ${{ steps.decide.outputs.outcome }}
+          WHY: ${{ steps.decide.outputs.why }}
+          REPAIRED: ${{ steps.commits.outputs.repaired }}
         run: |
           dry=""
           [ "$DRY_RUN" != true ] || dry=" (dry run: no branch, no draft, no mail)"
           {
             echo "## Compat candidate ($REASON)$dry"
             echo ""
-            if [ "$OK" = true ] && [ -n "$NOTHING" ]; then echo "Nothing to build: $NOTHING"
-            elif [ "$OK" = true ]; then echo "PASS: every check passed."
-            else echo "FAIL: $WHY"; fi
+            [ -z "$REPAIRED" ] || echo "The rewrites of Vencord: repaired $REPAIRED."
+            case "$OUTCOME" in
+              nothing) echo "Nothing to build: $WHY" ;;
+              passed) echo "PASS: every check that ran passed."; [ "$DRY_RUN" != true ] || [ -z "$REPAIRED" ] || echo "Not checked in a dry run: the first start after a real Discord update (macOS, Windows), which a repair needs before it goes out." ;;
+              retry) echo "REFUSED, a repair is tried: $WHY" ;;
+              *) echo "FAIL ($OUTCOME): $WHY" ;;
+            esac
             echo ""
             node -e 'for (const g of JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))) console.log(`- ${g.ok ? "PASS" : "FAIL"} ${g.name}${g.detail ? ": " + g.detail.replace(/\n/g, " ") : ""}`)' "$RUNNER_TEMP/gates.json" 2>/dev/null || true
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Tell the relay
-        # A failed check was found and is mailed here, once: the run stays green.
-        # Only a relay that cannot be told turns it red (curl fails, no secret).
-        if: always() && (env.DRY_RUN != 'true' || inputs.reason == 'drill') && steps.vencord.outputs.waiting != 'true'
+        # A person hears of it only when the repairs are used up; a refusal that is
+        # being repaired is told to nobody (it is in this run's summary and artifact).
+        # Only a relay that cannot be told turns the step red (curl fails, no secret).
+        if: always() && (steps.decide.outputs.outcome != 'retry' || steps.next.outcome == 'failure') && (env.DRY_RUN != 'true' || inputs.reason == 'drill') && steps.vencord.outputs.waiting != 'true'
         env:
           WATCH_REPORT_SECRET: ${{ secrets.WATCH_REPORT_SECRET }}
-          OK: ${{ job.status == 'success' && !contains(steps.*.outcome, 'failure') }}
+          OUTCOME: ${{ steps.next.outcome == 'failure' && 'pipeline' || steps.decide.outputs.outcome || 'pipeline' }}
           CAND_ID: ${{ steps.draft.outputs.id }}
           V: ${{ steps.commits.outputs.version }}
           BASE_VERSION: ${{ steps.base.outputs.version }}
@@ -518,18 +833,17 @@ jobs:
           TO_ID: ${{ steps.vencord.outputs.toid }}
           LABEL: ${{ steps.vencord.outputs.label }}
           TO_COMMIT: ${{ steps.vencord.outputs.commit }}
-          NOTHING: ${{ steps.vencord.outputs.nothing }}
           CAPPED: ${{ steps.cap.outputs.why }}
-          BOOT_DEFECT: ${{ steps.boot.outputs.defect }}
+          REPAIRED: ${{ steps.commits.outputs.repaired }}
           # The first step that failed: with the live version and the Vencord
           # tag it makes the mail id, so a check that keeps failing mails once.
-          FAILED_AT: ${{ (steps.cap.outcome == 'failure' && 'cap') || (steps.base.outcome == 'failure' && 'base') || (steps.vencord.outcome == 'failure' && 'vencord') || (steps.commits.outcome == 'failure' && 'commits') || (steps.patches.outcome == 'failure' && 'patches') || (steps.boot.outcome == 'failure' && 'boot') || (steps.tests.outcome == 'failure' && 'tests') || (steps.release_gate.outcome == 'failure' && 'gate') || (steps.draft.outcome == 'failure' && 'draft') || 'setup' }}
-          WHY: ${{ steps.cap.outputs.why || steps.base.outputs.why || steps.vencord.outputs.why || steps.patches.outputs.why || steps.boot.outputs.why || steps.tests.outputs.why || steps.release_gate.outputs.why || steps.draft.outputs.why || 'The candidate run stopped. See the run log.' }}
+          FAILED_AT: ${{ (steps.cap.outcome == 'failure' && 'cap') || (steps.base.outcome == 'failure' && 'base') || (steps.vencord.outcome == 'failure' && 'vencord') || (steps.repair.outcome == 'failure' && 'repair') || (steps.commits.outcome == 'failure' && 'commits') || (steps.patches.outcome == 'failure' && 'patches') || (steps.boot.outcome == 'failure' && 'boot') || (steps.tests.outcome == 'failure' && 'tests') || (steps.release_gate.outcome == 'failure' && 'gate') || (steps.save.outcome == 'failure' && 'save') || (steps.first_start.outcome == 'failure' && 'first-start') || (steps.draft.outcome == 'failure' && 'draft') || 'setup' }}
+          WHY: "${{ steps.next.outcome == 'failure' && format('Pipeline defect: the next repair could not be started. The refusal: {0}', steps.decide.outputs.why) || steps.decide.outputs.why || 'The candidate run stopped. See the run log.' }}"
         run: |
           if [ "$REASON" = drill ]; then
             # The drill: the live release on the newest Vencord through every compat gate (fit-rewrites, build, patches,
             # behaviour gate, boot with translation, tests). Passed: the summary says so. Failed: a pipeline row, no mail.
-            if [ "$OK" = true ]; then echo "DRILL passed: the compat track builds and checks the live release on the newest Vencord." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+            if [ "$OUTCOME" = passed ] || [ "$OUTCOME" = nothing ]; then echo "DRILL passed: the compat track builds and checks the live release on the newest Vencord." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
             node scripts/patchFix.mjs event --kind human --track pipeline --id "drill-compat-$(date -u +%F)-$FAILED_AT" --target live --base-version "$BASE_VERSION" \
               --reason "DRILL: the compat track could not build and check the live release on the newest Vencord | $WHY" --gates "$RUNNER_TEMP/gates.json" > event.json
             [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
@@ -542,28 +856,30 @@ jobs:
             patch-fail) because="A Subline patch stopped applying for Subline $BASE_VERSION." ;;
             *) because="Started by hand." ;;
           esac
-          if [ "$OK" = true ] && [ -n "$NOTHING" ]; then
+          if [ "$OUTCOME" = nothing ]; then
             # Only Discord not starting needs to hear there is no newer Vencord:
             # a patch failure has its own mails (the relay's patch alarm, patch-fix).
             [ "$REASON" = boot-fail ] || { echo "Nothing to build; no mail."; exit 0; }
             node scripts/patchFix.mjs event --kind human --track compat --id "compat-none-$BASE_VERSION-v$TO_ID-$REASON" --target live \
-              --reason "$NOTHING | $because | So a newer Vencord cannot fix it yet. A person must look." > event.json
-          elif [ "$OK" = true ]; then
+              --reason "$WHY | $because | So a newer Vencord cannot fix it yet. A person must look." > event.json
+          elif [ "$OUTCOME" = passed ]; then
+            [ -z "$REPAIRED" ] || because="$because The build's rewrites of Vencord were repaired ($REPAIRED)."
             node -e 'const [f,fc,t,tc]=process.argv.slice(1);console.log(JSON.stringify([{plugin:"Vencord",what:"Vencord version (the pin)",old:`v${f} ${fc.slice(0,7)}`,new:`v${t} ${tc.slice(0,7)}`,stable:null,features:[]}]))' "$FROM" "$FROM_COMMIT" "$TO" "$TO_COMMIT" > changes.json
             node scripts/patchFix.mjs event --kind candidate --track compat --id "$CAND_ID" --target live --version "$V" --base-version "$BASE_VERSION" \
               --branch "$BRANCH" --commit "$RELEASE" --reason "$because" --changes changes.json --gates "$RUNNER_TEMP/gates.json" > event.json
           else
             # A run by hand shows its failure in the summary; it mails nothing.
             [ "$REASON" != manual ] || { echo "A run by hand: the failure is in the summary; no mail."; exit 0; }
+            # A pipeline defect is a row on the owner page, no mail; the repairs used up: one mail.
+            # boot-fail (Discord does not start for users) mails either way: nothing starts that run again.
+            track=compat; name=failed; [ "$OUTCOME" = pipeline ] && [ "$REASON" != boot-fail ] && { track=pipeline; name=pipeline; }
             # Once per live version, Vencord tag (or commit) and failing step; past the cap once a day.
             if [ -n "$CAPPED" ]; then id="compat-cap-$(date -u +%F)"
-            elif [ -n "$BASE_VERSION" ] && [ -n "$TO_ID" ]; then id="compat-failed-$BASE_VERSION-v$TO_ID-$FAILED_AT"
-            else id="compat-failed-$FAILED_AT-$(date -u +%F)"; fi
-            # Could not be checked (Discord down, the real relay down): a pipeline defect, shown on the owner page, no mail.
-            track=compat; [ "$BOOT_DEFECT" = true ] && [ "$FAILED_AT" = boot ] && track=pipeline
+            elif [ -n "$BASE_VERSION" ] && [ -n "$TO_ID" ]; then id="compat-$name-$BASE_VERSION-v$TO_ID-$FAILED_AT"
+            else id="compat-$name-$FAILED_AT-$(date -u +%F)"; fi
             node scripts/patchFix.mjs event --kind human --track "$track" --id "$id" --target live --base-version "$BASE_VERSION" \
               --reason "$WHY | $because" --gates "$RUNNER_TEMP/gates.json" > event.json
           fi
           [ -n "$WATCH_REPORT_SECRET" ] || { echo "::error::WATCH_REPORT_SECRET is not set: the relay was not told."; exit 1; }
           printf 'authorization: Bearer %s\n' "$WATCH_REPORT_SECRET" | curl --silent --show-error --fail-with-body --max-time 20 --retry 3 -H @- -H 'content-type: application/json' --data-binary @event.json "$RELAY_FIX_URL"
-          echo "The relay was told: it mails the owner once." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "The relay was told ($OUTCOME)." | tee -a "$GITHUB_STEP_SUMMARY"

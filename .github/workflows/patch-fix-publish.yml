@@ -14,11 +14,14 @@
 #   - patch: the fix commit changes only find/match text (patchFixGate diff);
 #     Stable's code exactly as before, patched code parses, every patch passes
 #     on all three channels (patchFixGate bundle).
-#     compat: the fix commit changes only installer/vencord.pin.json, and
-#     perhaps installer/scripts/vencordRewrites.mjs by exactly the machine
-#     block scripts/compat.mjs fit-rewrites makes again here (the live fixes
-#     the new Vencord already has, proven on its files); every patch passes
-#     on all three channels on the new Vencord.
+#     compat: the fix commit changes the Vencord pin and, of the rest, only
+#     the build's rewrites of Vencord (scripts/compatRepair.mjs files), never
+#     Subline's code; every patch passes on all three channels on the new
+#     Vencord and Subline's patches hit the same code. Rewrites changed by
+#     more than the machine block fit-rewrites makes again here (a repair)
+#     also need a passed first start after a real Discord update for exactly
+#     this code (scripts/releaseGateFirstStart.mjs): they hold the desktop
+#     loader, which the add-on's boot does not run.
 #   - both: the release commit after the fix changes only the version (feed
 #     and add-on), the stamp and the notes; Discord STARTS with the add-on zip
 #     that ships, on Stable, PTB and Canary (scripts/bootCheck.mjs); and the
@@ -170,6 +173,9 @@ jobs:
           RELEASE: ${{ steps.draft.outputs.release }}
           VERSION: ${{ steps.draft.outputs.version }}
           TRACK: ${{ steps.draft.outputs.track }}
+          # Reads this repo's first-start verdicts (a compat repair).
+          GH_TOKEN: ${{ github.token }}
+          FIRST_START_REPO: ${{ github.repository }}
         run: |
           mkdir -p gate
           git cat-file -e "$RELEASE^{commit}" && git cat-file -e "$FIX^{commit}" || { echo "why=The fix commits are not in this repo." >> "$GITHUB_OUTPUT"; exit 1; }
@@ -178,9 +184,12 @@ jobs:
           [ -z "$extra" ] || { echo "why=The release commit changes more than the version: $extra" >> "$GITHUB_OUTPUT"; exit 1; }
           [ -f "$FILES/subline-chromium-$VERSION.zip" ] || { echo "why=The draft has no add-on zip subline-chromium-$VERSION.zip: a release goes out everywhere or not at all." >> "$GITHUB_OUTPUT"; exit 1; }
           if [ "$TRACK" = compat ]; then
+            out=$(node scripts/compatRepair.mjs files --repo . --base "$BASE" --head "$FIX") || { echo "why=The compat fix commit is refused: $out" >> "$GITHUB_OUTPUT"; exit 1; }
+            echo '[]' > gate/gates.json
             changed=$(git diff --name-only "$BASE" "$FIX" | tr '\n' ' ' | sed 's/ $//')
+            proven=""; [ "$changed" = installer/vencord.pin.json ] && proven=true
             if [ "$changed" = "installer/scripts/vencordRewrites.mjs installer/vencord.pin.json" ]; then
-              # The rewrites may change only by the machine block, made again here from the base's file on the new Vencord.
+              # Only the machine block? Made again here from the base's file on the new Vencord.
               VS="$RUNNER_TEMP/vencord-src"; FR="$RUNNER_TEMP/fit"; rm -rf "$VS" "$FR"; mkdir -p "$FR"; git init --quiet "$VS"
               git show "$FIX:installer/vencord.pin.json" > "$FR/pin.json"
               git -C "$VS" fetch --quiet --depth 1 "$(node -p 'require(process.argv[1]).repository' "$FR/pin.json")" "$(node -p 'require(process.argv[1]).commit' "$FR/pin.json")"
@@ -188,14 +197,16 @@ jobs:
               git show "$BASE:installer/scripts/vencordRewrites.mjs" > "$FR/vencordRewrites.mjs"
               node scripts/compat.mjs fit-rewrites --rewrites "$FR/vencordRewrites.mjs" --main-rewrites installer/scripts/vencordRewrites.mjs \
                 --vencord "$VS" --write
-              git show "$FIX:installer/scripts/vencordRewrites.mjs" | cmp -s - "$FR/vencordRewrites.mjs" \
-                || { echo "why=The compat fix commit changes the Vencord fixes by more than the proven machine block." >> "$GITHUB_OUTPUT"; exit 1; }
-            elif [ "$changed" != installer/vencord.pin.json ]; then
-              echo "why=The compat fix commit changes more than the Vencord pin: $changed" >> "$GITHUB_OUTPUT"; exit 1
+              if git show "$FIX:installer/scripts/vencordRewrites.mjs" | cmp -s - "$FR/vencordRewrites.mjs"; then proven=true; fi
+            fi
+            if [ -z "$proven" ]; then
+              # A repair (compat-candidate.yml): real macOS and Windows must have started Discord with exactly this code after a real update.
+              out=$(node scripts/releaseGateFirstStart.mjs --ref "$RELEASE" 2>&1) || { echo "$out"; echo "why=The rewrites of Vencord were repaired, and $(printf '%s' "$out" | grep 'first-start gate' | tail -n 1 | cut -c1-300)" >> "$GITHUB_OUTPUT"; exit 1; }
+              echo "$out"
+              node -e 'const fs=require("fs");const f="gate/gates.json";const g=JSON.parse(fs.readFileSync(f,"utf8"));g.push({name:"First start after a real Discord update has Subline (macOS, Windows)",ok:true,detail:""});fs.writeFileSync(f,JSON.stringify(g))'
             fi
             git worktree add --quiet --detach "$RUNNER_TEMP/new" "$RELEASE"
             (cd "$RUNNER_TEMP/new" && node installer/scripts/buildMod.mjs > build.log 2>&1) || { tail -n 30 "$RUNNER_TEMP/new/build.log"; echo "why=The candidate did not build." >> "$GITHUB_OUTPUT"; exit 1; }
-            echo '[]' > gate/gates.json
             bad=""
             for ch in stable ptb canary; do
               set +e

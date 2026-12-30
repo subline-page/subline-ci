@@ -15,6 +15,10 @@
  *
  * Worst case first: the unfixed upstream leaves the last notice on screen
  * after its X, and loses a notice put up right after a popNotice.
+ *
+ * "Fixed" is the Notices.tsx a build ships (shippedVencord.ts: this checkout's
+ * build, or a compat candidate's), else the build's fix on the fixture: how
+ * the fix is worded, and whether upstream has it itself, does not matter.
  */
 
 import { readFileSync } from "node:fs";
@@ -24,13 +28,15 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { canonicalize } from "../../scripts/checkPatches.mjs";
-import { fixUpstreamPatches, NOTICES_POP_ANCHOR, NOTICES_POP_FIXED, UPSTREAM_PATCH_FIXES } from "../scripts/vencordRewrites.mjs";
+import { fixUpstreamPatches } from "../scripts/vencordRewrites.mjs";
+import { treeFile } from "./shippedVencord";
 
 const ts = createRequire(join(import.meta.dirname, "..", "package.json"))("typescript");
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, "fixtures", name), "utf8");
 
 const NOTICES = fixture("Notices.pinned.tsx.txt");
 const NOTICES_API = fixture("noticesApi.pinned.ts.txt");
+const SHIPPED = treeFile("src/api/Notices.tsx") ?? fixUpstreamPatches("src/api/Notices.tsx", NOTICES);
 const STORE = JSON.parse(fixture("noticeStore.discord.json")) as { handlers: string; recomputeHead: string; };
 
 type Action = { type: string;[k: string]: unknown; };
@@ -110,7 +116,7 @@ function patchedStore(): string {
 
 function harness({ fixed }: { fixed: boolean; }) {
     const dispatcher = makeDispatcher();
-    const source = fixed ? fixUpstreamPatches("src/api/Notices.tsx", NOTICES) : NOTICES;
+    const source = fixed ? SHIPPED : NOTICES;
     const N = load(source, "Notices.tsx", {
         "@components/ErrorBoundary": { default: Object.assign(() => null, { wrap: (f: unknown) => f }) },
         "@utils/misc": { isObject: (o: unknown) => typeof o === "object" && o !== null && !Array.isArray(o) },
@@ -140,23 +146,6 @@ function harness({ fixed }: { fixed: boolean; }) {
 async function settle() {
     for (let i = 0; i < 20; i++) await Promise.resolve();
 }
-
-describe("the build's fix to Vencord's Notices", () => {
-    it("is one anchored rewrite of the pinned src/api/Notices.tsx", () => {
-        expect(UPSTREAM_PATCH_FIXES.filter(f => f.file === "src/api/Notices.tsx")).toEqual([{ file: "src/api/Notices.tsx", what: "Notices dismissNotice and popNotice", from: NOTICES_POP_ANCHOR, to: NOTICES_POP_FIXED }]);
-        expect(NOTICES.split(NOTICES_POP_ANCHOR).length - 1).toBe(1);
-        const out = fixUpstreamPatches("src/api/Notices.tsx", NOTICES);
-        expect(out).toContain("FluxDispatcher.dispatch({ ...notice, type: \"NOTICE_DISMISS\" })");
-        expect(out).not.toContain("{ type: \"NOTICE_DISMISS\", ...notice }");
-        // Everything else in the file is upstream's.
-        expect(out.replace(NOTICES_POP_FIXED, NOTICES_POP_ANCHOR)).toBe(NOTICES);
-    });
-
-    it("a pin that moved the code fails the build instead of shipping without the fix", () => {
-        const moved = NOTICES.replace("        currentNotice = undefined;\n        await dismissNotice(notice);", "        await dismissNotice(notice);");
-        expect(() => fixUpstreamPatches("src/api/Notices.tsx", moved)).toThrow(/expected exactly one Notices dismissNotice and popNotice, found 0/);
-    });
-});
 
 describe("unfixed upstream (why the fix exists)", () => {
     it("the X on the only notice leaves it on Discord's bar: the dismiss goes out as type VencordNotice", async () => {

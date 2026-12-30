@@ -200,10 +200,8 @@ describe("ci/public/workflows (run in subline-page/subline-ci)", () => {
         expect(sync).toContain('[ -d "$OUT/relay" ] && stop');
     });
     it("a new test failure gets one more run, one file at a time, before it refuses a fix (timing flakes, drill 48811790497)", () => {
-        const { source } = load("compat-candidate.yml");
-        expect(source).toContain("--no-file-parallelism");
-        expect(source).toContain("-again.json");
-        // patch-fix.yml: scripts/testGate.mjs, up to 3 more runs of a newly failing file alone.
+        // scripts/testGate.mjs, up to 3 more runs of a newly failing file alone.
+        expect(load("compat-candidate.yml").source).toContain('node "$TRUSTED/scripts/testGate.mjs"');
         expect(load("patch-fix.yml").source).toContain("node scripts/testGate.mjs");
         const gate = readFileSync(join(ROOT, "scripts", "testGate.mjs"), "utf8");
         expect(gate).toContain('["--no-file-parallelism"]');

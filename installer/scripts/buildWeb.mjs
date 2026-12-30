@@ -31,7 +31,7 @@
  * The desktop build and this one share build/vencord: run one at a time.
  */
 
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -275,10 +275,21 @@ function verify(dir, manifest, stamp) {
     }
 }
 
+/** Every file under dir, as { "sub/name": bytes }. */
+function filesOf(dir, sub = "") {
+    const out = {};
+    for (const entry of readdirSync(join(dir, sub), { withFileTypes: true })) {
+        const rel = sub ? `${sub}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) Object.assign(out, filesOf(dir, rel));
+        else out[rel] = readFileSync(join(dir, rel));
+    }
+    return out;
+}
+
+/** Packed with fflate, a runtime dependency of Vencord (its packer zip-local left upstream in 1.15.23). */
 async function zipDir(dir, zipPath) {
-    const { default: Zip } = await import(pathToFileURL(join(VENCORD_DIR, "node_modules", "zip-local", "main.js")).href);
-    rmSync(zipPath, { force: true });
-    Zip.sync.zip(dir).compress().save(zipPath);
+    const { zipSync } = await import(pathToFileURL(join(VENCORD_DIR, "node_modules", "fflate", "esm", "index.mjs")).href);
+    writeFileSync(zipPath, zipSync(filesOf(dir), { level: 9 }));
     return statSync(zipPath).size;
 }
 

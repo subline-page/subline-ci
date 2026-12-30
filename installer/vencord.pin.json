@@ -18,6 +18,6 @@
         "version at that commit, and the next tag (a higher version) contains it."
     ],
     "repository": "https://github.com/Vendicated/Vencord.git",
-    "commit": "d2ca11f59747f1c4fb7c10a3fee62c2ef40186f2",
-    "version": "1.15.22"
+    "commit": "39263b01c71bc93d0c31dab5df4d28dfc99f29aa",
+    "version": "1.15.23"
 }

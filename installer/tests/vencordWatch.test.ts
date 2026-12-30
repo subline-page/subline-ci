@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { NOT_A_TRY_STEP } from "../../scripts/patchFix.mjs";
 import * as watch from "../../scripts/vencordWatch.mjs";
 import { commitsText, decide, EXIT, giveUpEvent, isShippedFile, judgeBrief, JUDGE_TRIES, MAX_JUDGE, parseVerdicts, pluginTarget, readRecord, replayReport, report, seenShas, shipCheck, shippedCommits, targetInKind, toJudge, writeRecord } from "../../scripts/vencordWatch.mjs";
 
@@ -419,6 +420,10 @@ describe("the workflow", () => {
         expect(run).toContain('main) want=(-f vencord_commit="$ref"); key="main $ref"');
         expect(run).toContain('gh workflow run compat-candidate.yml -f reason=vencord-urgent "${want[@]}"');
         expect(run).toContain('contains(\\"(vencord-urgent) $key\\")');
+        // Counted by its newest run; one that ended in a pipeline defect (the marker both fix tracks use) decided nothing.
+        expect(run).toContain(`select(.name == "${NOT_A_TRY_STEP}" and .conclusion == "success")`);
+        const compat = readFileSync(join(import.meta.dirname, "..", "..", "ci", "public", "workflows", "compat-candidate.yml"), "utf8");
+        expect(compat).toContain(`- name: ${NOT_A_TRY_STEP}\n`);
         expect(run.indexOf("urgent-plan")).toBeLessThan(run.indexOf("gh workflow run"));
         // Could not plan: the step fails (no candidate); an unknown kind stops.
         expect(run).toMatch(/\[ "\$code" != 2 \] \|\| exit 1/);

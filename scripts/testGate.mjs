@@ -61,7 +61,7 @@ export const RELEASE_INSTALLER_EXCLUDE = [
     "site", "siteAutodeploy", "siteDemo", "sitePages", "siteTry",
     // The CI workflow files (ci/public/workflows/) and the relay's fixes.ts: the
     // tooling that makes a release, checked on every dev run, not shipped.
-    "compat", "patchCheckWorkflow", "patchFix", "publicCiWorkflows", "releasePublish", "vencordWatch",
+    "compat", "compatRepair", "patchCheckWorkflow", "patchFix", "publicCiWorkflows", "releasePublish", "vencordWatch",
     // docs/ (only release notes are in the checkout).
     "release028Docs", "copy"
 ].map(n => `**/tests/${n}.test.ts`);
